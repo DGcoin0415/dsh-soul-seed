@@ -335,6 +335,26 @@ export function createHandoff({ cfg: raw, readFile = readSource, sessionCwd: ses
         + `，工作区 ${t.workspace}，本会话 ${path.basename(file)}`
         + `${mirrorMode ? '，并更新最近一份' : ''}${mode === 'direct' ? '，rename 失败改直接写' : ''}）`,
       )
+      // 同一次压缩里顺手往 shared/折叠.md 追一条节点（失败只记日志，不影响交接）
+      try {
+        let relHandoff = path.relative(t.workspace || '', file)
+        if (!relHandoff || relHandoff.startsWith('..') || path.isAbsolute(relHandoff)) {
+          relHandoff = path.join('shared', '交接', path.basename(file))
+        }
+        out.fold = appendFold({
+          workspace: t.workspace,
+          sessionId: sid,
+          handoffText: text,
+          at: input.at || Date.now(),
+          sessionFile: relHandoff.split(path.sep).join('/'),
+          config: raw,
+        })
+        if (out.fold && out.fold.ok === false) {
+          appendHandoffLog(cfg.handoffLogFile, `写折叠节点失败：${out.fold.reason || out.fold.reason_code || '未知'}`)
+        }
+      } catch (e) {
+        appendHandoffLog(cfg.handoffLogFile, `写折叠节点失败：${String(e?.message || e)}`)
+      }
       return out
     } catch (e) {
       appendHandoffLog(cfg.handoffLogFile, `会话 ${input.sessionId || '?'} 写交接失败：${String(e?.message || e)}`)

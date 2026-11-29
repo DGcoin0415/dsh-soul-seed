@@ -25,6 +25,7 @@ import { TRIM_DEFAULTS, installTrim, makePlaceholderMessage } from './lib/trim.m
 import { installSafeAppend } from './lib/safe-append.mjs'
 import { METER_DEFAULTS, createMeter } from './lib/meter.mjs'
 import { HANDOFF_DEFAULTS, installHandoff, buildHandoffText } from './lib/handoff.mjs'
+import { FOLD_DEFAULTS, appendFoldNode, searchFolds, healthFold } from './lib/folds.mjs'
 import { BOOT_DEFAULTS, installBoot, buildBrief } from './lib/boot.mjs'
 import { ALARM_DEFAULTS, installAlarm, alarmPaths } from './lib/alarm.mjs'
 import {
@@ -66,6 +67,9 @@ export {
   messageChars,
   makePlaceholderMessage,
   buildHandoffText,
+  appendFoldNode,
+  searchFolds,
+  healthFold,
   buildBrief,
   alarmPaths,
 }
@@ -88,6 +92,7 @@ export function resolveConfig(config = {}) {
     ...IDLE_DEFAULTS,
     ...METER_DEFAULTS,
     ...HANDOFF_DEFAULTS,
+    ...FOLD_DEFAULTS,
     ...BOOT_DEFAULTS,
     ...ALARM_DEFAULTS,
     ...src,
@@ -140,6 +145,29 @@ export function resolveConfig(config = {}) {
   cfg.inboxDir = cfg.inboxDir || ap.inbox
 
   return cfg
+}
+
+/**
+ * 插件自检：折叠节点最近写入时间 + 检索是否可用。
+ * 只读、不写文件、不抛异常；配置缺省时跟现有 workspace 解析走（不写死路径）。
+ * @param {object} config cordis.patch.yml 里 config: 那一块（可省略）
+ * @returns {object} healthFold 的结果（ok / lastFoldAt / lastWriteAt / searchable / files / note）
+ */
+export function health(config = {}) {
+  const out = {
+    ok: false, foldFile: '', foldNodes: 0, lastFoldAt: '', lastWriteAt: '',
+    searchable: false, files: 0, note: '',
+  }
+  try {
+    const cfg = resolveConfig(config)
+    // workspaceExplicit=false 时传空串，让模块按会话 cwd / 默认 ws 解析，跟别的模块保持一致
+    const fold = healthFold({ workspace: cfg.workspaceExplicit ? cfg.workspace : '', config: cfg })
+    Object.assign(out, fold || {})
+    out.ok = Boolean(fold && fold.ok)
+  } catch (e) {
+    out.note = `health 失败：${String(e?.message || e)}`
+  }
+  return out
 }
 
 /**

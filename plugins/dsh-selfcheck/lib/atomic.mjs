@@ -1,6 +1,14 @@
 // 原子写：先写同目录临时文件再 rename，避免写一半断电/崩溃留下半截文件。
 // （写法照 dsh-misa-soul/lib/backup.mjs 的 atomicWrite。）
+//
+// 导出契约（调用方按名字用，改名前先 grep 全目录）：
+//   atomicWrite(file, text)      —— 写文本，返回 true
+//   writeAtomic(file, text)      —— atomicWrite 的别名（lib/boot.mjs 按这个名引用）
+//   atomicWriteJson(file, obj)   —— 序列化对象后原子写（带缩进，末尾换行）
+//   appendLine(file, line)       —— 追加一行
+//   getUserId()                  —— 稳定的当前用户标识，取不到给兜底值
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 export function atomicWrite(file, text) {
@@ -15,6 +23,38 @@ export function atomicWrite(file, text) {
     try { fs.rmSync(tmp, { force: true }) } catch {}
     throw err
   }
+}
+
+// 别名：boot.mjs 里 import 的是 writeAtomic。
+export const writeAtomic = atomicWrite
+
+export function atomicWriteJson(file, obj) {
+  const text = JSON.stringify(obj, null, 2) + '\n'
+  return atomicWrite(file, text)
+}
+
+let cachedUserId = null
+
+/** 稳定标识：优先系统用户名；取不到依次退环境变量、兜底常量。结果缓存在进程内。 */
+export function getUserId() {
+  if (cachedUserId) return cachedUserId
+  const clean = (v) => {
+    if (typeof v !== 'string') return ''
+    const s = v.trim()
+    if (!s || s.length > 128) return ''
+    return s
+  }
+  let id = ''
+  try {
+    const info = os.userInfo()
+    id = clean(info && info.username)
+  } catch {}
+  if (!id) id = clean(process.env.USERNAME)
+  if (!id) id = clean(process.env.USER)
+  if (!id) id = clean(process.env.LOGNAME)
+  if (!id) id = 'unknown-user'
+  cachedUserId = id
+  return cachedUserId
 }
 
 export function appendLine(file, line) {

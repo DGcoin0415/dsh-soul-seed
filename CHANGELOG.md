@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 0.19.0 — 2026-11-29
+
+### `plugins/` 全部覆盖到本机最新，新增 `dsh-tracks`
+
+- 更新 `plugins/dsh-slim-context`：新增 `lib/folds.mjs`（压缩时自动往 `shared/折叠.md` 追加折叠节点，并支持只读检索折叠页／交接／历史）与 `selftest-folds.mjs`（临时目录自测，不碰真实数据）。
+- 更新 `plugins/dsh-selfcheck`：修 `lib/atomic.mjs`（统一原子写／追加行、补齐 `atomicWriteJson`，写一半崩溃不留半截文件）。
+- 新增 `plugins/dsh-tracks/`：把工作区 `shared/资料/运维.md` 的「固定轨道」接成 `track` 工具（列表／看一条／搜／补一条／记一次运行），纯本地文本，带 `OPTIONAL.md`。
+- `plugins/README.md` 清单表补 `dsh-tracks` 一行。
+- 其余 10 个插件内容与本机在跑的版本逐文件对齐；每个目录都带 `OPTIONAL.md`。
+- 不含任何运行态数据：无 `state/`、日志、缓存、`.env`、密钥、账本、记忆、聊天记录、`node_modules`。
+- 版本 0.18.0 → 0.19.0。
+
 ## 0.18.0 — 2026-11-29
 
 ### 新增 `plugins/`：本机 11 个自研插件改成「可选安装」

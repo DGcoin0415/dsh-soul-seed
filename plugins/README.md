@@ -14,6 +14,7 @@
 | `dsh-alert-feed` | 把已有的告警记录每轮喂给模型，机械告警只回一句 | 可选 | 工作区 `state/` 与日志（`DSH_ALERT_FEED_HOME` 可改） |
 | `dsh-tool-gate` | 工具分组开关：按需打开/收回一大组工具，省上下文 | 可选 | 本目录自带 `tool-groups.json`（`DSH_TOOL_GATE_DIR` 可改） |
 | `dsh-selfcheck` | 自检工具：扫空转、查路径、查 BOM、看目录树 | 可选 | 工作区里的 `scan.mjs` / `path-check.mjs` / `bom-check.mjs` / `tree.mjs` |
+| `dsh-tracks` | 把工作区运维页的「固定轨道」接成 `track` 工具：列、看、搜、补一条、记一次运行 | 可选 | 工作区 `shared/资料/运维.md` 与 `shared/轨道运行.md`（`DSH_TRACK_FILE` / `DSH_TRACK_LOG_FILE` 可改），纯本地文本 |
 | `dsh-yuyu-world` | 接 yuyuworld.app 的 MCP，提供一个 `yuyu` 工具（看状态、去某地、做事、说话） | 可选（只对玩"鱼的世界"的人有意义） | 能访问 `yuyuworld.app`；写操作要 `FW_KEY` 环境变量 |
 
 每个插件目录下都有一份 `OPTIONAL.md`，写明它依赖什么、怎么改路径。

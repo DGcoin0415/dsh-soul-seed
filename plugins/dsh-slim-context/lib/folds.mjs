@@ -95,11 +95,13 @@ export function resolveFoldPaths({ workspace = '', config = {} } = {}) {
     foldFile: cfg.foldFile ? path.resolve(cfg.foldFile) : path.join(base.workspace, 'shared', '折叠.md'),
     handoffDir: cfg.foldHandoffDir ? path.resolve(cfg.foldHandoffDir) : base.handoffDir,
     historyDir: cfg.foldHistoryDir ? path.resolve(cfg.foldHistoryDir) : path.join(base.workspace, 'shared', '历史'),
-    logFile: cfg.foldLogFile ? path.resolve(cfg.foldLogFile) : base.handoffLogFile,
+    logFile: cfg.foldLogFile ? path.resolve(cfg.foldLogFile) : path.join(base.workspace, 'state', 'folds.log'),
   }
 }
 
-function appendFoldLog(logFile, text) {
+function appendFoldLog(logFile, text, log) {
+  // 先给调用方传进来的 ctx.logger（可选，测试/宿主日志），再写自己的日志文件；两处都失败也不炸
+  try { if (typeof log === 'function') log(text) } catch {}
   if (!logFile) return
   try {
     fs.mkdirSync(path.dirname(logFile), { recursive: true })
@@ -207,10 +209,22 @@ export function buildFoldNode({ sessionId = '', handoffText = '', at = Date.now(
   const origin = sessionFile
     ? String(sessionFile).replace(/\\/g, '/')
     : `shared/交接/${sid}.md`
+  // 小补：把「定了什么」和「下一步」单独揪出来，检索时更好命中（2026-11-29 master 定）
+  const pickLine = (re) => {
+    for (const raw of String(handoffText || '').split(/\r?\n/)) {
+      const line = raw.replace(/^[-*>\s]+/, '').trim()
+      if (line && re.test(line)) return clip(line, 90)
+    }
+    return ''
+  }
+  const decided = pickLine(/^(决定|定了|确定|改成|实现|加了|做了|写进|补了)/)
+  const nextStep = pickLine(/^(下一步|接着|接下来|待办|还剩|没完)/)
   return [
     `- [${stamp}] 会话 ${sid}｜压缩第 ${seq} 次`,
     `  摘要：${summary}`,
     `  关键词：${keywordText}`,
+    ...(decided ? [`  定的事：${decided}`] : []),
+    ...(nextStep ? [`  下一步：${nextStep}`] : []),
     `  原文：${origin}；会话日志按关键词搜`,
   ].join('\n')
 }
@@ -238,9 +252,23 @@ function maxFoldSeq(text, sid) {
  * 往折叠页追加一条节点。
  * 去重按「会话短号 + 分钟级时间戳」；失败只记日志，返回 { ok:false, reason }，不抛。
  */
+export function appendFoldNode({
+  workspace,
+  sessionId,
+  handoffText,
+  at,
+  sessionFile,
+  config,
+  logFile,
+  log,
+  retries = 1,
+} = {}) {
+  return appendFold({ workspace, sessionId, handoffText, at, sessionFile, config, logFile, log, retries })
+}
+
 export function appendFold({
   workspace = '', sessionId = '', handoffText = '', at = Date.now(),
-  seq = 0, sessionFile = '', config = {}, logFile = '',
+  seq = 0, sessionFile = '', config = {}, logFile = '', log = null,
 } = {}) {
   let paths = null
   try {
@@ -258,7 +286,7 @@ export function appendFold({
     try {
       if (fs.existsSync(paths.foldFile)) existing = fs.readFileSync(paths.foldFile, 'utf8')
     } catch (e) {
-      appendFoldLog(logPath, `读折叠页失败，按新建处理：${String(e?.message || e)}`)
+      appendFoldLog(logPath, `读折叠页失败，按新建处理：${String(e?.message || e)}`, log)
     }
 
     const head = `- [${stamp}] 会话 ${sid}｜压缩第 `
@@ -275,11 +303,11 @@ export function appendFold({
     }
     const needsNl = existing.length > 0 && !existing.endsWith('\n')
     fs.appendFileSync(paths.foldFile, `${needsNl ? '\n' : ''}${node}\n`, 'utf8')
-    appendFoldLog(logPath, `会话 ${sid} 追加折叠节点（第 ${nextSeq} 次，${node.length} 字，文件 ${paths.foldFile}）`)
+    appendFoldLog(logPath, `会话 ${sid} 追加折叠节点（第 ${nextSeq} 次，${node.length} 字，文件 ${paths.foldFile}）`, log)
     return { ok: true, appended: true, seq: nextSeq, file: paths.foldFile, node }
   } catch (e) {
     const reason = String(e?.message || e)
-    appendFoldLog((paths && paths.logFile) || logFile, `追加折叠节点失败：${reason}`)
+    appendFoldLog((paths && paths.logFile) || logFile, `追加折叠节点失败：${reason}`, log)
     return { ok: false, appended: false, reason, file: paths ? paths.foldFile : '' }
   }
 }
