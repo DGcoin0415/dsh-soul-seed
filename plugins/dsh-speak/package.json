@@ -1,0 +1,34 @@
+{
+  "name": "dsh-speak",
+  "version": "0.1.0",
+  "description": "说话规矩每轮注入：运行时读 shared/资料/说话规矩.md（5 秒缓存），一处改、每轮生效。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "Speak Rules",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-speak",
+    "deepseek-harness",
+    "prompt",
+    "persona"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

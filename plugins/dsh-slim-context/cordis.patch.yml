@@ -1,0 +1,129 @@
+# dsh-slim-context bundle patch（四合一）
+# 上下文管家唯一配置处：裁剪 / 测量 / 交接 / 首轮注入 / 告警的开关和阈值都在这。
+# 每个 enableXxx 都能单独改 false 关掉，关掉一个不影响别的模块。
+#
+# 2026-11-28 master 定（四合一）：把 dsh-ctx-alert / dsh-boot-brief / @local/dsh-compact-self
+# 三块并进来；旧插件只停用、不删。保留四块能力：测量 / 兜底裁剪 / 新会话首轮 / 交接。
+#
+# 压缩规则（master 20:34 定）：
+#   真实占用到 70% 才动手 → 一次压到 45% 左右 → 压完低于 45% 就彻底不动 →
+#   等占用再涨回 70% 才压下一次（迟滞在 trim.mjs 里，不会每轮都压）。
+#   每次真的压完（落了 surface 替换），交接模块写一次 shared/交接.md。
+- insert:
+    - id: slim-context
+      name: 'dsh-slim-context'
+      config:
+        enabled: true             # 总开关；false = 整个插件什么都不做
+        enableTrim: true          # 兜底压缩：真实占用到 70% 才动老工具输出，日常单条压缩交给 save-token
+        enableMeter: true         # 真实占用测量（兜底靠它；交接不直接依赖它）
+        enableHandoff: true       # 只在压缩后写一次交接（照 shared/接续.md 的写法）
+        enableBoot: true          # 新会话第一轮注入没完的活
+        enableAlarm: false        # 告警停掉（2026-11-28 master 定）；代码留着，默认只写日志
+        enableIdleArchive: true   # 闲置/事件结束就归档老对话（2026-11-28 master 定）
+        workspace: ''             # 空 = 按会话自己的工作区（session.header.cwd）解析；取不到才回退 ~/.dsh/im
+
+        # ---------------- 裁剪（lib/trim.mjs） ----------------
+        # mode: off       一刀不裁
+        #       emergency 只有真实占用 ≥ pressureStartPct 才兜底压最老的工具输出（默认）
+        #       turns     老的固定轮数+字数模式，只作最后兜底，默认不启用
+        mode: 'emergency'
+        pressureStartPct: 70      # 起裁线 70%：留够一次大工具输出的余量，再晚就容易被拒
+        pressureTargetPct: 45     # 一次压到 45% 左右就停；低于 45% 后不反复压，涨回 70% 才再压
+        digestChars: 200          # 被压的工具输出留前多少字（带一行说明）
+        keepSystem: true          # system 提示词 + 每轮注入块（根页/规矩/记忆）全留
+        keepRecentTurns: true     # mode=turns 时的硬保底：最近 K 轮不许被字数规则砍
+        recentTurns: 8
+        maxChars: 0               # 默认 0 = 关。只在 mode=turns 下当旧式的固定字数预算
+        keepLastTool: true        # 最近一次工具调用 + 结果成对保留（兜底也不动）
+        keepCurrentUser: true     # 当前这轮的 user 消息不留掉
+        maxMessages: 0            # >0 再按「最多 N 条」硬砍；0 = 关
+        toolDigest: true          # mode=turns 时被裁的工具输出留一行摘要
+        placeholder: true         # mode=turns 时裁剪位置插索引式占位
+        archive: true             # 被压的原工具输出先写 jsonl，再落 surface 替换
+        notify: true              # 动手时打一行日志
+        onlyOnTurnStart: true     # 只在每轮第一步动手，工具循环中途不动
+        dryRun: false             # true = 只算不改（调试用）
+        archiveDir: 'C:\Users\Administrator\.dsh\slim-context'
+
+        # ---------------- 稳定前缀模板（lib/prefix.mjs，2026-11-28 21:13 定） ----------------
+        # 模板 = 开头的 system prompt + 每轮注入块（根页/说话规矩/人设卡/记忆），顺序固定；
+        # 压缩只动模板之后的对话区，占位也只进对话区；占位文案确定性（不带时间戳/随机 id），
+        # 同一段内容压两次字节一致，缓存前缀不会被占位本身打断。工具定义不在 messages 里，
+        # 靠「模板永远在最前、压缩不插队」保证顺序。
+        stablePrefixTemplate: true     # 稳定前缀模板总开关；false = 占位仍按老逻辑（不保证字节稳定）
+        prefixTemplateMaxChars: 12000  # 模板最多算多少字符，超了只取前段（整条切）
+
+        # ---------------- 闲置 / 事件结束归档（lib/idle.mjs） ----------------
+        # 三条触发都只归档「最近 idleKeepTurns 轮以外」的更老整段：
+        #   1. 任务.md 某条从 进行中/待办 → 已完成（mtime + 内容 diff，不调模型）
+        #   2. 当前轮 user 说「好了/搞定了/办完了/完事了/结束了/就这么定了」且本轮动过工具
+        #   3. 闲置 idleArchiveMinutes 分钟没再问（兜底）
+        # 当前轮、最近一组工具调用+结果、system、注入块永远不动；原文进 dropped-*.jsonl，
+        # 原位留索引占位；同一段内容只归档一次（state 里记水位线）。
+        idleArchiveMinutes: 20     # 闲置兜底分钟数；0 = 闲置这条关（事件两条照旧）
+        idleKeepTurns: 2           # 保留最近几轮真人对话
+        idleOnTaskDone: true       # 触发 1：任务.md 某条办完
+        idleOnDoneWords: true      # 触发 2：主人明说办完
+        idleDoneWords: ['好了', '搞定了', '办完了', '完事了', '结束了', '就这么定了']
+        idleTasksFile: ''          # 空 = <workspace>/任务.md
+        idleStateFile: ''          # 空 = <workspace>/state/idle-archive.json
+
+        # ---------------- 工具批次归档（lib/idle.mjs，2026-11-28 21:10 定） ----------------
+        # 一个真人轮里工具链太长（只有 1 个真人轮的长任务）时，按「工具批次」归档：
+        # 当前轮里跑完的工具调用 ≥ toolBatchMinCalls 次，或工具输出累计 ≥ toolBatchMinChars 字，
+        # 就把较老的那段（assistant tool-call + tool 结果成对）归档，保留最近 toolBatchKeep 对。
+        enableToolBatchArchive: true   # 工具批次归档总开关
+        toolBatchMinCalls: 8           # 跑完的工具调用够几次就动手
+        toolBatchMinChars: 30000       # 或工具输出累计够多少字也动手；0 = 只按次数
+        toolBatchKeep: 3               # 最近几对「tool-call + 结果」完整保留
+
+        # ---------------- 测量（lib/meter.mjs） ----------------
+        windowTokens: 1048576     # 窗口 token；会话里有 request/context 时优先用会话的
+        sessionsRoot: ''          # 空 = ~/.dsh/sessions
+        meterFileTtlMs: 20000
+        meterWindowTtlMs: 60000
+        meterHistoryTtlMs: 60000
+
+        # ---------------- 交接（lib/handoff.mjs） ----------------
+        # 旧的 60% 起每 5% 分档逻辑和 state/handoff-buckets.json 已删；
+        # 现在只有一条触发：裁剪真的落了 surface 替换之后写一次。
+        handoffOnCompress: true        # 只在压缩后写；false = 不写
+        handoffFile: ''                # 空 = <workspace>/shared/交接.md
+        handoffLogFile: ''             # 空 = <workspace>/state/handoff.log
+        handoffTasksFile: ''           # 空 = <workspace>/任务.md
+        handoffContinuityFile: ''      # 空 = <workspace>/shared/接续.md
+        handoffUserMessages: 3         # 摘当前会话最近几条用户话
+        handoffMaxLines: 8
+        handoffLineChars: 120
+        handoffMaxSourceChars: 20000   # 每份来源最多拼多少字
+
+        # ---------------- 新会话首轮（lib/boot.mjs） ----------------
+        bootMaxLines: 6
+        bootLineChars: 90
+        bootSeenKeepDays: 7
+        bootRepeatWindowMs: 60000
+        bootTasksFile: ''         # 空 = <workspace>/任务.md
+        bootContinuityFile: ''    # 空 = <workspace>/shared/接续.md
+        bootSeenFile: ''          # 空 = <workspace>/state/boot-brief-seen.json
+
+        # ---------------- 告警（lib/alarm.mjs；默认停用） ----------------
+        # enableAlarm: false 时整块不挂，不写状态、不写日志、不推送。
+        # 就算显式改成 true，alarmPush 也默认 false，只写日志。
+        alarmMaxRounds: 1         # 压缩轮上限（只用于选文案档位）
+        alarmDropPoints: 15       # 占用一次回落多少点算压缩一轮
+        alarmPenultPct: 70        # 倒数第二档阈值
+        alarmLastPct: 60          # 最后一档阈值
+        alarmAbsolutePct: 90      # 绝对线；0 = 关
+        alarmCheckEveryMin: 1     # 每分钟兜底检查
+        alarmActiveHours: 2       # 只看最近多少小时内动过的会话
+        alarmKeepSamples: 30
+        alarmKeepSessions: 40
+        alarmWriteHistory: false  # 告警停用后不再往 shared/历史 追加
+        alarmPush: false          # 不推送（2026-11-28 master 定）
+        alarmPushSession: ''      # 空 = 投回发起会话（只有 alarmPush=true 才有意义）
+        alarmTick: false          # 告警停用，不再每分钟兜底
+        alarmBootScan: false      # 告警停用，开机不扫老会话
+        alarmStateFile: ''        # 空 = <workspace>/state/ctx-alert.json
+        alarmLogFile: ''          # 空 = <workspace>/state/ctx-alert.log
+        alarmHistoryDir: ''       # 空 = <workspace>/shared/历史
+        inboxDir: ''              # 空 = <workspace>/.notify-outbox

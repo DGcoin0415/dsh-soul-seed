@@ -1,0 +1,6 @@
+- insert:
+    - id: agent-watch
+      name: dsh-agent-watch
+      config:
+        intervalMs: 120000
+        slowMinutes: 20

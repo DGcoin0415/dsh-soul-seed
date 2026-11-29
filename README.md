@@ -334,7 +334,7 @@ dsh plugin --profile desktop add "link:<仓库>/tools/22-notify"
 dsh plugin --profile desktop add "link:<仓库>/tools/23-ctx-alert"
 ```
 
-`dsh-tool-gate` 不在本仓库，见上面「工具分组、按需开放」一节。
+完整可选插件集合（11 个，每个带 `OPTIONAL.md`）在 [`plugins/`](plugins/README.md)，装了才生效、卸载不影响本体；`tools/` 下那 4 个是旧位置，内容已并入 `plugins/`。
 
 ## 插件契约（给想改的人）
 

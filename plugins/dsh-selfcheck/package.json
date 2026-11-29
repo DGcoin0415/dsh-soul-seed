@@ -1,0 +1,35 @@
+{
+  "name": "dsh-selfcheck",
+  "version": "0.1.0",
+  "private": true,
+  "description": "把 im 下的四个自检脚本（scan/path/bom/tree）包成一个 selfcheck 工具，并每天定时跑一遍留档。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "Self Check",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-selfcheck",
+    "deepseek-harness",
+    "selfcheck"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

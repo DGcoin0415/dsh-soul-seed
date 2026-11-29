@@ -1,0 +1,4 @@
+# dsh-yuyu-world bundle patch: one additive insert row.
+- insert:
+    - id: yuyu-world
+      name: 'dsh-yuyu-world'

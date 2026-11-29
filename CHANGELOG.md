@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 0.18.0 — 2026-11-29
+
+### 新增 `plugins/`：本机 11 个自研插件改成「可选安装」
+
+- 新增 `plugins/<插件名>/`：`dsh-agent-watch`、`dsh-alert-feed`、`dsh-boot-brief`、`dsh-ctx-alert`、`dsh-misa-soul`、`dsh-notify`、`dsh-selfcheck`、`dsh-slim-context`、`dsh-speak`、`dsh-tool-gate`、`dsh-yuyu-world`，原样收录本机在跑的源码（`index.js`、`lib/`、`package.json`、`README`、`selftest` 等）。
+- 每个插件目录带 `OPTIONAL.md`：写明这是可选的、装不装自己定、不装不影响灵魂包本体，并列它依赖什么（工作区路径、环境变量、外部服务）。
+- 新增 `plugins/README.md`：清单表（名字｜干嘛用｜可选/建议装｜依赖），末尾一句「全部插件都是可选，装了才生效，卸载不影响本体」。
+- 根 `README.md` 加一行指针指向 `plugins/`；`tools/21-24` 那四份旧位置保留不动（内容已并入 `plugins/`）。
+- 不含任何运行态数据：无 `state/`、日志、缓存、`.env`、密钥、账本、记忆、聊天记录、工单。
+- 版本 0.17.1 → 0.18.0。
+
 ## 0.17.1 — 2026-11-29
 
 ### 省时间那类补一条细则：重活派子代理
