@@ -76,3 +76,5 @@
 
 改 `cordis.patch.yml` 里 `slim-context` 的 `config`，改完重启 DSH 生效。
 想立刻停：`enabled: false`。
+
+> 2026-11-30 补充：折叠归档的提炼口径另见 `FILTER-RULES.md`（8 块、流水账判定、句打分），规则式与模型共用同一份。

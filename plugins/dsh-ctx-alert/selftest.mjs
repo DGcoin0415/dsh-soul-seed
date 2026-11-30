@@ -15,9 +15,19 @@ import zlib from 'node:zlib'
 import { paths as cfgPaths, normalize, DEFAULTS } from './lib/config.mjs'
 import { measure, findSessionFile, scanSessionFile } from './lib/measure.mjs'
 import { createEngine } from './lib/engine.mjs'
-import { readState } from './lib/store.mjs'
+import { readState, readJsonSafe, compressNowPath } from './lib/store.mjs'
 import { thresholdForRound, stepRound, decide, alertKey } from './lib/rounds.mjs'
 import { writeHandoff, findSection } from './lib/handoff.mjs'
+import { pickMainRounds, subagentHint, costVerdict } from './lib/cost.mjs'
+
+// 自测不碰真实的 ~/.dsh/slim-context/compress-now.json：指到临时目录，跑完删掉
+const markTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-alert-mark-'))
+process.env.DSH_SLIM_COMPRESS_NOW = path.join(markTmp, 'compress-now.json')
+process.on('exit', () => {
+  try {
+    fs.rmSync(markTmp, { recursive: true, force: true })
+  } catch {}
+})
 
 let fails = 0
 let passes = 0
@@ -93,42 +103,42 @@ if (!targets.length) {
 
 // ------------------------------------------------------------ 2. 判定逻辑
 console.log('\n【2】轮次 / 阈值 / 绝对线 / 去重')
-const CD = normalize({}) // 线上默认：maxRounds=1, penult=70, last=60, absolute=72
+const CD = normalize({}) // 线上默认：maxRounds=1, penult/last=70, absolute=72
 check('默认 maxRounds=1', CD.maxRounds === 1)
-check('默认 penult=70 / last=60 / absolute=72', CD.penultRoundPct === 70 && CD.lastRoundPct === 60 && CD.absolutePct === 72)
-check('默认：第0轮=倒数第二轮（70）', thresholdForRound(0, CD)?.threshold === 70 && thresholdForRound(0, CD)?.kind === 'penult')
-check('默认：第1轮=最后一轮（60）', thresholdForRound(1, CD)?.threshold === 60 && thresholdForRound(1, CD)?.kind === 'last')
-check('默认：第5轮还按最后一轮算', thresholdForRound(5, CD)?.threshold === 60)
+check('默认 penult=70 / last=70 / absolute=72', CD.penultRoundPct === 70 && CD.lastRoundPct === 70 && CD.absolutePct === 72)
+check('默认：第0轮=70% 线（还没压过，stagnant）', thresholdForRound(0, CD)?.threshold === 70 && thresholdForRound(0, CD)?.kind === 'stagnant')
+check('默认：第1轮=70% 线（压过了，handoff）', thresholdForRound(1, CD)?.threshold === 70 && thresholdForRound(1, CD)?.kind === 'handoff')
+check('默认：第5轮还按 handoff 算', thresholdForRound(5, CD)?.threshold === 70 && thresholdForRound(5, CD)?.kind === 'handoff')
 
 const C3 = normalize({ maxRounds: 3 })
-check('maxRounds=3 第0轮不告警（老配置也能跑）', thresholdForRound(0, C3) === null)
-check('maxRounds=3 第1轮不告警', thresholdForRound(1, C3) === null)
-check('maxRounds=3 第2轮=倒数第二轮（70）', thresholdForRound(2, C3)?.threshold === 70 && thresholdForRound(2, C3)?.kind === 'penult')
-check('maxRounds=3 第3轮=最后一轮（60）', thresholdForRound(3, C3)?.threshold === 60)
+check('maxRounds=3 第0轮也按 70% 线（stagnant）', thresholdForRound(0, C3)?.threshold === 70 && thresholdForRound(0, C3)?.kind === 'stagnant')
+check('maxRounds=3 第1轮也按 70% 线（stagnant）', thresholdForRound(1, C3)?.threshold === 70 && thresholdForRound(1, C3)?.kind === 'stagnant')
+check('maxRounds=3 第2轮=70% 线（stagnant）', thresholdForRound(2, C3)?.threshold === 70 && thresholdForRound(2, C3)?.kind === 'stagnant')
+check('maxRounds=3 第3轮=70% 线（handoff）', thresholdForRound(3, C3)?.threshold === 70 && thresholdForRound(3, C3)?.kind === 'handoff')
 const C5 = normalize({ maxRounds: 5 })
-check('maxRounds=5 第4轮是倒数第二轮（70）', thresholdForRound(4, C5)?.threshold === 70)
-check('maxRounds=5 第5轮是最后一轮（60）', thresholdForRound(5, C5)?.threshold === 60)
+check('maxRounds=5 第4轮是 70% 线（stagnant）', thresholdForRound(4, C5)?.threshold === 70 && thresholdForRound(4, C5)?.kind === 'stagnant')
+check('maxRounds=5 第5轮是 70% 线（handoff）', thresholdForRound(5, C5)?.threshold === 70 && thresholdForRound(5, C5)?.kind === 'handoff')
 
 // 绝对线：不看轮次
-check('绝对线：71.9% 还是轮次线（penult 70）', decide(0, 71.9, CD)?.kind === 'penult')
+check('绝对线：71.9% 还是轮次线（stagnant 70）', decide(0, 71.9, CD)?.kind === 'stagnant')
 check('绝对线：72% 就升级成绝对线', decide(0, 72, CD)?.kind === 'absolute' && decide(0, 72, CD)?.threshold === 72)
 check('绝对线：第3轮 73% 也报（不看轮次）', decide(3, 73, CD)?.kind === 'absolute')
 check('绝对线：第9轮 75.6% 还报', decide(9, 75.6, CD)?.kind === 'absolute')
 check('绝对线绝对键跟轮次键不冲突', alertKey(0, 72, 'absolute') === 'abs:72' && alertKey(0, 70) === '0:70')
-// 轮次线不管的轮次（maxRounds=3 的第 0/1 轮），绝对线照样兜住 —— 这就是它的用处
+// maxRounds 不再影响 70% 线：第 0 轮照常报，72% 再升级成绝对线
 check(
-  'maxRounds=3 时第0轮本来不告警，但 72% 靠绝对线兜住',
-  decide(0, 71, C3) === null && decide(0, 72, C3)?.kind === 'absolute',
+  'maxRounds=3 时第0轮照常按 70% 线报，72% 升级绝对线',
+  decide(0, 71, C3)?.kind === 'stagnant' && decide(0, 72, C3)?.kind === 'absolute',
   `71%=${JSON.stringify(decide(0, 71, C3))} 72%=${JSON.stringify(decide(0, 72, C3))}`,
 )
-check('绝对线可以关（absolutePct=0）', decide(0, 90, normalize({ absolutePct: 0 }))?.kind === 'penult')
+check('绝对线可以关（absolutePct=0）', decide(0, 90, normalize({ absolutePct: 0 }))?.kind === 'stagnant')
 check('关掉绝对线后 60% 不报', decide(0, 60, normalize({ absolutePct: 0 })) === null)
 
 // 轮次线
 check('第0轮 69.9% 不报', decide(0, 69.9, CD) === null)
-check('第0轮 70% 报倒数第二轮', decide(0, 70, CD)?.kind === 'penult')
+check('第0轮 70% 报 70% 线（stagnant）', decide(0, 70, CD)?.kind === 'stagnant')
 check('第1轮 59% 不报', decide(1, 59, CD) === null)
-check('第1轮 60% 报换会话', decide(1, 60, CD)?.kind === 'last')
+check('第1轮 70% 报换会话（handoff）', decide(1, 70, CD)?.kind === 'handoff')
 
 let st = stepRound({ round: 0, peak: 71 }, 20, CD)
 check('回落 51 点算压缩 +1 轮', st.compressed && st.round === 1 && st.peak === 20)
@@ -168,6 +178,7 @@ const curve = [
   [50, 1],
   [61, 1],
   [63, 1],
+  [70.5, 1],
 ]
 const results = []
 for (const [pct, expectRound] of curve) {
@@ -184,11 +195,11 @@ for (const r of results) {
 }
 const alerts = pushed.map((p) => p.text)
 check(
-  '一共只提醒 3 次（70% 轮次线、72% 绝对线、61% 换会话）',
+  '一共只提醒 3 次（70% 轮次线、72% 绝对线、70.5% 压过后换会话）',
   alerts.length === 3,
   `实际 ${alerts.length} 次：${alerts.map((t) => t.slice(0, 24)).join(' | ')}`,
 )
-check('第一次是「还没压过，别再扛重活」', /还没压过/.test(alerts[0] || '') && /别再扛重活/.test(alerts[0] || ''), alerts[0])
+check('第一次是「压不动了，别再扛新活」', /最近两轮压不下去/.test(alerts[0] || '') && /别再扛新活/.test(alerts[0] || ''), alerts[0])
 check('第二次是绝对线「压不动了」', /压不动/.test(alerts[1] || '') && /停手/.test(alerts[1] || ''), alerts[1])
 check('第三次是「已压过，换新会话」', /已压过/.test(alerts[2] || '') && /换条新会话/.test(alerts[2] || ''), alerts[2])
 check('72.5% 之后 75% 没有重复报绝对线', results.filter((r) => r.pct === 75).every((r) => !r.alerted))
@@ -252,11 +263,16 @@ console.log('\n【2c】按会话文件补量（装之前压缩过的会话也能
       return { ok: true, channel: '会话（自测假推）', reason: '' }
     },
   })
+  process.env.DSH_SLIM_COMPRESS_NOW = path.join(ws2, 'compress-now.json')
   const r2 = await engine2.sample(sid, m2)
   check('补量后记到第 2 轮（不是从 0 数起）', r2.round === 2, `第 ${r2.round} 轮`)
   check('第 2 轮 72% 命中绝对线', r2.alerted && r2.kind === 'absolute' && pushed2.length === 1, pushed2[0] || '没告警')
+  check('绝对线也写交接（不只是 70% 线）', !!(r2.handoff && r2.handoff.ok), r2.handoff ? r2.handoff.reason : '没写交接')
+  const mark2 = readJsonSafe(compressNowPath(), null)
+  check('绝对线也写压缩标记', !!mark2 && mark2.pct === 72 && mark2.level === 'absolute', mark2 ? `${mark2.pct}% ${mark2.level}` : '没写标记')
   const r3 = await engine2.sample(sid, m2)
   check('绝对线同一档不重复告警', !r3.alerted && pushed2.length === 1, r3.skipped || '')
+
   try {
     fs.rmSync(tmpSessions, { recursive: true, force: true })
     fs.rmSync(ws2, { recursive: true, force: true })
@@ -317,7 +333,7 @@ console.log('\n【3b】到 70% 自动写交接（只补一行、幂等、可关�
     },
   })
   const o1 = await engineH.sample('session-hit00003', { pct: 71, source: 'selftest' })
-  check('第 0 轮 71% 命中 70% 那条线', o1.alerted && o1.kind === 'penult', `kind=${o1.kind} 线=${o1.threshold}`)
+  check('第 0 轮 71% 命中 70% 那条线', o1.alerted && o1.kind === 'stagnant', `kind=${o1.kind} 线=${o1.threshold}`)
   check('同一次顺手写了交接', Boolean(o1.handoff?.ok && o1.handoff?.added), o1.handoff?.reason || '')
   check('推送照旧发出去', pushedH.length === 1)
   const o2 = await engineH.sample('session-hit00003', { pct: 73, source: 'selftest' })
@@ -353,6 +369,61 @@ console.log('\n【3b】到 70% 自动写交接（只补一行、幂等、可关�
     fs.rmSync(wsH, { recursive: true, force: true })
     fs.rmSync(wsOff, { recursive: true, force: true })
   } catch {}
+}
+
+// ------------------------------------ 3c. 费用告警只算主会话（子代理剔掉）
+console.log('\n【3c】费用告警剔子代理（默认开、判不准退回不剔）')
+{
+  // ① 假账：主会话每轮几分钱，两轮里混着子代理那几路（每路几毛）
+  const rounds = [
+    { turn: 1, cost: 0.01, calls: 1, subCost: 0, subCalls: 0 },
+    { turn: 2, cost: 0.91, calls: 2, subCost: 0.9, subCalls: 1 },
+  ]
+  const picked = pickMainRounds(rounds, { excludeSubagents: true, subagentMaxRatio: 0.5 })
+  const mainAvg = picked.keep.reduce((a, r) => a + (Number(r.cost) || 0), 0) / Math.max(1, picked.keep.length)
+  const rawAvg = rounds.reduce((a, r) => a + r.cost, 0) / rounds.length
+  check(
+    '①子代理的账剔掉后，均值回到主会话真值（≈¥0.01，原来 ≈¥0.47）',
+    !picked.reverted && Math.abs(mainAvg - 0.01) < 0.005 && rawAvg > 0.4 && picked.droppedCost === 0.9,
+    `剔前均值 ¥${rawAvg.toFixed(2)} → 剔后 ¥${mainAvg.toFixed(4)}，剔了 ${picked.droppedRounds} 轮 / ¥${picked.droppedCost}`,
+  )
+
+  // ①b 告警文案要带口径说明（只算主会话）
+  const vText = costVerdict({
+    rounds: [{ cost: 0.8, calls: 2 }, { cost: 0.9, calls: 2 }],
+    pct: 10,
+    cfg: { rounds: 2, thresholdCny: 0.5, callsPerRoundHigh: 99 },
+    turn: 10,
+    excludeNote: '子代理已剔除',
+  })
+  check(
+    '①b告警文案带「只算主会话，子代理已剔除」',
+    vText.alert && String(vText.text).includes('（只算主会话，子代理已剔除）'),
+    String(vText.text || '').slice(0, 60),
+  )
+
+  // ② 判不准：剔完只剩 25%，低于保护线 50% → 退回不剔、不报错
+  const risky = [{ turn: 1, cost: 0.4, calls: 1, weakCost: 0.3, weakCalls: 1 }]
+  let threw = false
+  let r2 = null
+  try {
+    r2 = pickMainRounds(risky, { excludeSubagents: true, subagentMaxRatio: 0.5 })
+  } catch {
+    threw = true
+  }
+  const h1 = subagentHint({ event: { data: { agent: 'subagent-reviewer' } }, sid: 's1' })
+  const h2 = subagentHint({ event: { data: { usage: { totalTokens: 10 } } }, sid: 's1' })
+  const weakRisky = [{ turn: 1, cost: 0.4, calls: 1, weakCost: 0.3, weakCalls: 1 }]
+  const r3 = pickMainRounds(weakRisky, { excludeSubagents: true, subagentMaxRatio: 0.5 })
+  // 强判断（带 agent 标记）是确定的，不受保护线限制：子代理占八成开销是常态
+  const strongDominant = [{ turn: 1, cost: 0.4, calls: 2, subCost: 0.3, subCalls: 1 }]
+  const r4 = pickMainRounds(strongDominant, { excludeSubagents: true, subagentMaxRatio: 0.5 })
+  check(
+    '②判不准时退回不剔、不报错，也认得准子代理标记',
+    !threw && r2?.reverted && r2.keep === risky && r2.keep[0].cost === 0.4 && r2.note.includes('保护线') && h1.isSub && h1.sure && !h2.isSub
+      && r3?.weakReverted && r3.keep[0].cost === 0.4 && !r4.reverted && r4.keep[0].cost === 0.1,
+    `reverted=${r2?.reverted} note=${r2?.note || '-'} / 标记判断 isSub=${h1.isSub} / 弱判退回=${r3?.weakReverted} / 强判断照剔 cost=${r4.keep[0].cost}`,
+  )
 }
 
 // ------------------------------------------------- 4. 插件本体能不能加载
@@ -399,7 +470,7 @@ try {
     const st = readState(cfgPaths(process.env.DSH_CTX_ALERT_HOME).state)
     const row = st.sessions[currentId]
     check('状态文件记下这个会话', !!row, row ? `round=${row.round} lastPct=${row.lastPct}` : '没记')
-    check('13% 上下不该告警', !r?.alerted)
+    check('占用低于线时不告警', !(Number(r?.pct) < 60 && r?.alerted), `当前 ${r?.pct}%`)
   }
 } catch (e) {
   check('加载插件', false, String(e?.message || e))

@@ -24,7 +24,13 @@ const DEFAULTS = {
   // add 时「来源」缺省值
   source: 'dsh-tracks',
   // summary 截断长度
-  summaryLen: 80
+  summaryLen: 80,
+  // 每轮把「## 硬约束」小节注入提示
+  injectHardRules: true,
+  // 注入时加的标题（别注入空标题）
+  hardRulesTitle: '## 硬约束（每轮必看）',
+  // 注入文本总长上限（字符，含标题），超了截断并加 …
+  maxChars: 900
 }
 
 // ---------- 路径与配置（都按调用时解析，测试可临时改环境变量） ----------
@@ -135,6 +141,109 @@ function findSection(lines) {
 }
 
 const TOP_ITEM = /^-\s+\S/
+
+// ---------- 硬约束（每轮注入） ----------
+
+// 注入状态：给 health() 看，也给自测断言。
+const INJECT_STATE = { lastReadAt: null, lastLines: 0, lastChars: 0, lastOk: false, lastError: '' }
+
+function findHardSection(lines) {
+  let start = -1
+  for (let i = 0; i < lines.length; i++) {
+    if (/^##\s*硬约束/.test(lines[i])) { start = i; break }
+  }
+  if (start < 0) return null
+  let end = lines.length
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^##\s/.test(lines[i])) { end = i; break }
+  }
+  return { start, end }
+}
+
+// 只取「- 」开头的行，连标题拼成一段；整段超长截断补 …。
+export function extractHardRules(lines, maxChars = DEFAULTS.maxChars, title = DEFAULTS.hardRulesTitle) {
+  const sec = findHardSection(Array.isArray(lines) ? lines : [])
+  if (!sec) return { ok: false, error: '没找到「## 硬约束」小节', lines: [], count: 0, text: '', chars: 0, truncated: false }
+  const picked = []
+  for (let i = sec.start + 1; i < sec.end; i++) {
+    const line = lines[i]
+    if (/^-\s+/.test(line)) picked.push(line.replace(/\s+$/, ''))
+  }
+  const limit = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0 ? Math.floor(Number(maxChars)) : DEFAULTS.maxChars
+  const head = String(title == null ? DEFAULTS.hardRulesTitle : title).trim()
+  let text = picked.join('\n')
+  if (text && head) text = `${head}\n\n${text}`
+  const truncated = text.length > limit
+  if (truncated) text = text.slice(0, Math.max(1, limit - 1)) + '…'
+  return { ok: true, section: sec, lines: picked, count: picked.length, text, chars: text.length, maxChars: limit, truncated }
+}
+
+function hardCfg(override) {
+  const cfg = { ...readConfig(), ...(override && typeof override === 'object' ? override : {}) }
+  const n = Number(cfg.maxChars)
+  return {
+    enabled: cfg.injectHardRules !== false,
+    title: String(cfg.hardRulesTitle || DEFAULTS.hardRulesTitle).trim() || DEFAULTS.hardRulesTitle,
+    maxChars: Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULTS.maxChars
+  }
+}
+
+// 读一次轨道文件并抽出硬约束。读不出只记日志、返回 ok:false，绝不抛。
+export function readHardRules(override) {
+  const cfg = hardCfg(override)
+  const file = trackFile()
+  if (!cfg.enabled) {
+    INJECT_STATE.lastError = ''
+    INJECT_STATE.lastOk = false
+    INJECT_STATE.lastLines = 0
+    return { ok: false, enabled: false, file, title: cfg.title, lines: [], count: 0, text: '', chars: 0, maxChars: cfg.maxChars, truncated: false, readAt: INJECT_STATE.lastReadAt, error: '注入已关' }
+  }
+  try {
+    const ex = extractHardRules(loadLines(file), cfg.maxChars, cfg.title)
+    INJECT_STATE.lastReadAt = stamp()
+    INJECT_STATE.lastLines = ex.ok ? ex.count : 0
+    INJECT_STATE.lastChars = ex.ok ? ex.chars : 0
+    INJECT_STATE.lastOk = !!ex.ok
+    INJECT_STATE.lastError = ex.ok ? '' : ex.error
+    if (!ex.ok) pluginLog(`硬约束没抽到（${file}）：${ex.error}`)
+    return {
+      ok: !!ex.ok,
+      enabled: true,
+      file,
+      title: cfg.title,
+      lines: ex.lines,
+      count: ex.count,
+      text: ex.text,
+      chars: ex.chars,
+      maxChars: cfg.maxChars,
+      truncated: !!ex.truncated,
+      readAt: INJECT_STATE.lastReadAt,
+      error: ex.ok ? undefined : ex.error
+    }
+  } catch (err) {
+    // 文件没了 / 读不出：静默跳过，只记日志
+    const msg = String((err && err.message) || err)
+    INJECT_STATE.lastReadAt = stamp()
+    INJECT_STATE.lastLines = 0
+    INJECT_STATE.lastChars = 0
+    INJECT_STATE.lastOk = false
+    INJECT_STATE.lastError = msg
+    pluginLog(`硬约束读取失败（${file}）：${msg}`)
+    return { ok: false, enabled: true, file, title: cfg.title, lines: [], count: 0, text: '', chars: 0, maxChars: cfg.maxChars, truncated: false, readAt: INJECT_STATE.lastReadAt, error: msg }
+  }
+}
+
+// 要注入的那段文本：标题 + 正文；没内容就返回空串（不注入空标题）。
+export function hardRulesPrompt(override) {
+  try {
+    const r = readHardRules(override)
+    if (!r.ok || !r.text) return ''
+    return r.text
+  } catch (err) {
+    pluginLog(`硬约束拼装失败：${(err && err.stack) || err}`)
+    return ''
+  }
+}
 
 // 去掉括注（全角/半角，含嵌套一层）再取冒号前那截。
 export function trackNameOf(head) {
@@ -395,8 +504,32 @@ export function health() {
     pluginLog(`health 读运行记录失败: ${String((err && err.message) || err)}`)
   }
 
-  const text = `${exists ? '轨道文件在' : '轨道文件不在'}｜${count} 条｜最近运行：${lastLog || '没有记录'}${error ? `｜${error}` : ''}`
-  return { ok: !error, tracks: count, exists, trackFile: file, logFile: lf, lastLog, error: error || undefined, text }
+  let inject = { enabled: false, lastLines: 0, lastReadAt: null, lastError: '' }
+  try {
+    const hc = hardCfg()
+    inject = { enabled: hc.enabled, lastLines: INJECT_STATE.lastLines, lastReadAt: INJECT_STATE.lastReadAt, lastError: INJECT_STATE.lastError }
+  } catch (err) {
+    pluginLog(`health 读注入配置失败: ${String((err && err.message) || err)}`)
+  }
+
+  const injectText = inject.enabled
+    ? `注入开：${inject.lastLines} 行，读于 ${inject.lastReadAt || '还没读'}${inject.lastError ? `（上次失败：${inject.lastError}）` : ''}`
+    : '注入关'
+  const text = `${exists ? '轨道文件在' : '轨道文件不在'}｜${count} 条｜最近运行：${lastLog || '没有记录'}｜${injectText}${error ? `｜${error}` : ''}`
+  return {
+    ok: !error,
+    tracks: count,
+    exists,
+    trackFile: file,
+    logFile: lf,
+    lastLog,
+    injectHardRules: inject.enabled,
+    injectLines: inject.lastLines,
+    injectReadAt: inject.lastReadAt,
+    injectError: inject.lastError || undefined,
+    error: error || undefined,
+    text
+  }
 }
 
 export const selfCheck = health
@@ -454,4 +587,34 @@ export function apply(ctx) {
       pluginLog(`注册 track 工具失败：${(err && err.stack) || err}`)
     }
   })
+
+  // 每轮把轨道文件里的「## 硬约束」塞进系统提示：照 dsh-speak 的 systemPrompt.section。
+  try {
+    ctx.inject(['systemPrompt'], (promptCtx) => {
+      try {
+        const prompt = promptCtx.get('systemPrompt')
+        if (!prompt || typeof prompt.section !== 'function') return
+        // 5 秒缓存，同一轮里拼多次提示只读一次文件。
+        let cache = null
+        const text = () => {
+          try {
+            if (cache && Date.now() - cache.at < 5000) return cache.text
+            cache = { text: hardRulesPrompt(), at: Date.now() }
+            return cache.text
+          } catch (err) {
+            pluginLog(`硬约束注入失败：${(err && err.stack) || err}`)
+            return ''
+          }
+        }
+        promptCtx.effect(
+          () => prompt.section({ name: 'dsh-tracks-hard-rules', order: 166, text }),
+          'dsh-tracks: 硬约束每轮注入'
+        )
+      } catch (err) {
+        pluginLog(`接 systemPrompt 失败：${(err && err.stack) || err}`)
+      }
+    })
+  } catch (err) {
+    pluginLog(`挂 systemPrompt 注入没成：${(err && err.stack) || err}`)
+  }
 }

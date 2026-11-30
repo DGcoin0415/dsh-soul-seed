@@ -597,7 +597,7 @@ const asm = apply(asmCtx.ctx, {
   alarmBootScan: false,
   archiveDir: path.join(tmpAsm, 'archive'),
 })
-eq('装配 · 默认挂六项（五块模块 + 安全写入口，告警关）', Object.keys(asm.modules).sort(), ['appender', 'boot', 'handoff', 'idle', 'meter', 'trim'])
+eq('装配 · 默认挂七项（六块模块 + 安全写入口，告警关）', Object.keys(asm.modules).sort(), ['appender', 'boot', 'foldRounds', 'handoff', 'idle', 'meter', 'trim'])
 eq('装配 · 默认不挂告警', Boolean(asm.modules.alarm), false)
 
 const asmSession = makeSurfaceSession(bigConversation(24, 40000), 'session-asm-1')
@@ -894,6 +894,57 @@ check('压缩代价 · 模板占比 > 0', costA.templateShare > 0)
 // ================================================================
 for (const dir of tmpDirs) {
   try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+}
+
+// ================================================================ 18. 正文百分比（pctBody，不含固定注入模板）
+try {
+  const { bodyFromTemplateShare, measure, normalizeMeter } = await import('./lib/meter.mjs')
+  const bodyResults = []
+  const bcheck = (name, ok, detail) => bodyResults.push({ name, ok, detail })
+
+  // ① 默认开时 pctBody < pct：模板占 40% 时总 50% -> 正文 37.5%
+  {
+    const total = { pct: 50 }
+    const r = bodyFromTemplateShare(100000, 200000, 0.4)
+    bcheck('pctBody < pct（模板 40%、总 50%）', r.pctBody < total.pct, `pctBody=${r.pctBody} pct=${total.pct}`)
+    bcheck('pctBody 数值符合折算（37.5）', Math.abs(r.pctBody - 37.5) < 1e-9, `pctBody=${r.pctBody}`)
+    bcheck('tokensBody/windowBody 同步扣模板', r.tokensBody === 60000 && r.windowBody === 160000, `${r.tokensBody}/${r.windowBody}`)
+  }
+
+  // ② 模板占比越大，差越多
+  {
+    const small = bodyFromTemplateShare(100000, 200000, 0.2).pctBody
+    const big = bodyFromTemplateShare(100000, 200000, 0.6).pctBody
+    const gapSmall = 50 - small
+    const gapBig = 50 - big
+    bcheck('模板占比越大差越多', gapBig > gapSmall && gapSmall > 0, `gap(20%)=${gapSmall.toFixed(2)} gap(60%)=${gapBig.toFixed(2)}`)
+  }
+
+  // ③ 拿不到 surface / ratio 无效时回退等于 pct
+  {
+    const noSession = measure({})
+    bcheck('无 surface 时 measure 回退 pctBody=pct', noSession.pctBody === noSession.pct, `pctBody=${noSession.pctBody} pct=${noSession.pct}`)
+    const r0 = bodyFromTemplateShare(1000, 2000, 0)
+    bcheck('ratio 无效时 body 等于总占比', r0.pctBody === 50, `pctBody=${r0.pctBody}`)
+  }
+
+  // ④ 配置 pctExcludeTemplate=false 时两者相等（归一化后关闭）
+  {
+    const on = normalizeMeter({})
+    const off = normalizeMeter({ pctExcludeTemplate: false })
+    bcheck('默认 pctExcludeTemplate=true', on.pctExcludeTemplate === true, `value=${on.pctExcludeTemplate}`)
+    bcheck('可配置 pctExcludeTemplate=false', off.pctExcludeTemplate === false, `value=${off.pctExcludeTemplate}`)
+    const offMeasure = measure({ cfg: { pctExcludeTemplate: false } })
+    bcheck('配置 false 时 pctBody === pct', offMeasure.pctBody === offMeasure.pct, `pctBody=${offMeasure.pctBody} pct=${offMeasure.pct}`)
+  }
+
+  const bad = bodyResults.filter((x) => !x.ok)
+  for (const r of bodyResults) check(`[正文百分比] ${r.name}`, r.ok, r.detail)
+  console.log(`正文百分比用例：${bodyResults.length - bad.length}/${bodyResults.length} 通过`)
+  if (bad.length) process.exitCode = 1
+} catch (e) {
+  console.log('正文百分比用例异常：', e && e.message)
+  process.exitCode = 1
 }
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败（压缩 ${DEFAULTS.pressureStartPct}%→${DEFAULTS.pressureTargetPct}%，maxChars=${DEFAULTS.maxChars}，交接=压缩后写，告警默认关）`)

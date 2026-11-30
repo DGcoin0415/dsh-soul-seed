@@ -1,2 +1,4 @@
-- id: dsh-tracks
-  name: dsh-tracks
+# dsh-tracks bundle patch: one additive insert row.
+- insert:
+    - id: tracks
+      name: 'dsh-tracks'

@@ -148,32 +148,35 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
       return out
     }
     const pct = Number(m?.pct)
-    const window = Number(m?.window) || 0
-    const tokens = Number(m?.tokens) || 0
-    if (!Number.isFinite(pct)) {
+    const pctBody = Number.isFinite(Number(m?.pctBody)) ? Number(m.pctBody) : pct
+    const window = Number(m?.windowBody ?? m?.window) || 0
+    const tokens = Number(m?.tokensBody ?? m?.tokens) || 0
+    if (!Number.isFinite(pctBody)) {
       stats.skipped += 1
       out.reason = '读不到真实占用'
       return out
     }
     out.pct = pct
-    stats.lastPct = pct
+    out.pctBody = pctBody
+    stats.lastPct = pctBody
+    stats.lastTotalPct = Number.isFinite(pct) ? pct : stats.lastTotalPct
 
     const st = stateFor(session.id)
     if (!st.armed) {
-      if (pct < cfg.pressureStartPct) {
+      if (pctBody < cfg.pressureStartPct) {
         st.armed = true
         st.rearmedAt = Date.now()
-        logLine(`会话 ${String(session.id ?? '').slice(-8)} 占用 ${pct}% 已落回起裁线 ${cfg.pressureStartPct}% 以下，重新武装`)
+        logLine(`会话 ${String(session.id ?? '').slice(-8)} 正文 ${pctBody}% / 总 ${pct}% 已落回起裁线 ${cfg.pressureStartPct}% 以下，重新武装`)
       } else {
         stats.skippedHysteresis += 1
-        out.reason = `压过一次，等占用落回 ${cfg.pressureStartPct}% 以下再重新武装`
+        out.reason = `压过一次，等正文落回 ${cfg.pressureStartPct}% 以下再重新武装`
         return out
       }
     }
 
-    if (pct < cfg.pressureStartPct || !window || !tokens) {
+    if (pctBody < cfg.pressureStartPct || !window || !tokens) {
       stats.skipped += 1
-      out.reason = pct < cfg.pressureStartPct ? '还没到起裁线' : '缺窗口或 token 数'
+      out.reason = pctBody < cfg.pressureStartPct ? '还没到起裁线' : '缺窗口或 token 数'
       return out
     }
 
@@ -230,8 +233,8 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
 
     // 估算压完还剩多少（用同一份 surface 的字/token 比例；真实值下一轮由 meter 给）
     const afterPct = window > 0 && charsPerToken > 0
-      ? Math.max(0, Math.round((pct - (savedChars / charsPerToken) / window * 100) * 10) / 10)
-      : pct
+      ? Math.max(0, Math.round((pctBody - (savedChars / charsPerToken) / window * 100) * 10) / 10)
+      : pctBody
     out.trimmed = !cfg.dryRun && replaced > 0
     out.pruned = replaced
     out.savedChars = savedChars
@@ -249,12 +252,12 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
       st.armed = false
       st.trims += 1
       st.lastTrimAt = Date.now()
-      st.lastPct = pct
+      st.lastPct = pctBody
       st.lastAfterPct = afterPct
     }
 
     const line = `[slim-context] 兜底压缩 ${replaced} 条工具输出，腾出约 ${savedChars} 字`
-      + `（真实占用 ${pct}% → 估算 ${afterPct}%，窗口 ${window}，目标 ${cfg.pressureTargetPct}%）`
+      + `（正文 ${pctBody}% → 估算 ${afterPct}%，总 ${pct}%，窗口 ${window}，目标 ${cfg.pressureTargetPct}%）`
       + (out.hitTarget ? '' : '（可压的老工具输出不够，压到没得压为止）')
       + (cfg.dryRun ? '（dryRun，没真改）' : '')
     if (cfg.notify) {

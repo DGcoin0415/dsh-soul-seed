@@ -35,6 +35,16 @@ import { startPages } from './lib/pages.mjs'
 import { startAutoContinue } from './lib/autocontinue.mjs'
 import { readConfig as readCardConfig, loadCard, listCards, readMemory, renderMemory } from './lib/card.mjs'
 
+// 因果边：记忆写入成功后顺手打一条线；任何失败都静默，不影响 soul 工具本身
+async function recordSoulCausal(kind, title, source) {
+  try {
+    const { recordEvent } = await import('../../lib/causal-client.mjs')
+    await recordEvent({ kind, title, source })
+  } catch {
+    // 因果线不可用就不打，记忆照常
+  }
+}
+
 const SECTION_NAME = 'misa-soul'
 const SECTION_ORDER = 140
 const TOOL_NAME = 'soul'
@@ -718,6 +728,7 @@ export function apply(ctx) {
 
         if (action === 'note') {
           const { file, stamp } = appendHistory(input.text)
+          await recordSoulCausal('soul.note', input.text, 'soul:note')
           return { message: `已记到 ${file}（${stamp}）` }
         }
 
@@ -750,6 +761,7 @@ export function apply(ctx) {
           const person = ensurePerson(ledger, input.key, input.name)
           person.affinity = clamp((person.affinity ?? 50) + (Number(input.delta) || 0), 0, 100)
           saveLedger(ledger)
+          await recordSoulCausal('soul.person', `${person.name || input.key} 好感 → ${person.affinity}`, 'soul:person-bump')
           return { message: `${person.name || input.key} 好感 → ${person.affinity}` }
         }
 
@@ -761,6 +773,7 @@ export function apply(ctx) {
           if (input.label) person.mood = input.label
           if (input.intent) person.intent = input.intent
           saveLedger(ledger)
+          await recordSoulCausal('soul.person', `${person.name || input.key} 心情 → ${next}${input.label ? `（${input.label}）` : ''}`, 'soul:person-mood')
           const grudged = isGrudge(ledger, person)
           return {
             message: `${person.name || input.key} 心情 → ${next}${input.label ? `（${input.label}）` : ''}` +

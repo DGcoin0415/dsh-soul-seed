@@ -46,9 +46,9 @@ export const DEFAULTS = {
   windowTokens: 1048576,
   /** 一次回落多少个百分点算压缩一轮 */
   dropPoints: 15,
-  /** 最后一轮（round >= maxRounds）到多少才告警 */
-  lastRoundPct: 60,
-  /** 倒数第二轮（round == maxRounds-1）到多少才告警 */
+  /** 70% 单线：压过之前（round < maxRounds）叫 stagnant，压过之后叫 handoff */
+  lastRoundPct: 70,
+  /** 兼容旧配置：没写 lastRoundPct 时拿它当 70% 线 */
   penultRoundPct: 70,
   /** 绝对线：不看轮次，占用到这条线就告警（0 = 关） */
   absolutePct: 72,

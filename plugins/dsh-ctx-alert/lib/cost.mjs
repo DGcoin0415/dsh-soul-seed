@@ -9,12 +9,16 @@ import os from 'node:os'
 
 export const COST_DEFAULTS = {
   enabled: true,
-  rounds: 5,
+  rounds: 1,
   thresholdCny: 0.5,
   callsPerRoundHigh: 6,
   contextPctForContext: 40,
   // 会话开头这几轮不报：新会话缓存是冷的，头几轮一定贵（2026-11-29 master 定）
   guardRounds: 3,
+  // 只算主会话这一轮的账，子代理那几路剔掉（2026-11-30 master 定）
+  excludeSubagents: true,
+  // 保护线：剔完剩不到这个比例就当判错了，退回不剔（2026-11-30 master 定）
+  subagentMaxRatio: 0.5,
   // 每百万 token 的价（元）：按 deepseek-flash 现价，变了直接改配置
   pricePerMillion: { input: 4, cacheRead: 0.4, output: 16 },
 }
@@ -36,6 +40,8 @@ export function normalizeCost(raw) {
   c.thresholdCny = num(c.thresholdCny, COST_DEFAULTS.thresholdCny, 0)
   c.callsPerRoundHigh = num(c.callsPerRoundHigh, COST_DEFAULTS.callsPerRoundHigh, 1)
   c.contextPctForContext = num(c.contextPctForContext, COST_DEFAULTS.contextPctForContext, 0)
+  c.excludeSubagents = c.excludeSubagents !== false
+  c.subagentMaxRatio = num(c.subagentMaxRatio, COST_DEFAULTS.subagentMaxRatio, 0)
   const p = raw?.pricePerMillion || {}
   c.pricePerMillion = {
     input: price(p.input ?? COST_DEFAULTS.pricePerMillion.input),
@@ -60,8 +66,143 @@ export function costOfUsage(usage, p = COST_DEFAULTS.pricePerMillion) {
   return Number.isFinite(v) ? v : 0
 }
 
-/** 读三个插件的真实状态，用来判断链条断在哪 */
-export function readChainHints(workspace = path.join(os.homedir(), '.dsh', 'im')) {
+/**
+ * 判断这条 usage 记录是不是子代理那一轮（2026-11-30 master 定：只算主会话的账）。
+ *
+ * 判法（从强到弱，判不准就不剔）：
+ *   1. 记录里带 agent / role / kind / source / subagent 这类字段，值里出现 subagent、child、delegate、spawn；
+ *   2. 记录里的 sessionId / session.id 跟当前会话不是同一个（子代理跑在别的会话里）；
+ *   3. 带 parentSessionId / parentId 并且指向当前会话；
+ *   4. 弱判断：同一会话里轮次号比上一条还小（轮次 id 不连续，像是另一条流）。
+ * @returns {{isSub:boolean, sure:boolean, why:string}}
+ */
+export function subagentHint({ session = null, event = null, sid = '', lastTurn = null } = {}) {
+  const no = { isSub: false, sure: false, why: '' }
+  try {
+    const d = event?.data || {}
+    const s = session && typeof session === 'object' ? session : {}
+    const str = (v) => (typeof v === 'string' ? v.trim() : '')
+    const flags = [
+      d.agentName, d.agent, d.agentId, d.subagent, d.subagentName, d.subagentId,
+      d.parentAgent, d.role, d.kind, d.source,
+      s.agentName, s.agent, s.kind, s.role,
+    ]
+    for (const v of flags) {
+      if (v === true) return { isSub: true, sure: true, why: '记录带 subagent 标记' }
+      const t = str(v)
+      if (!t) continue
+      if (/^(sub|child|delegate|spawn)/i.test(t) || /subagent|child-?session|delegated/i.test(t)) {
+        return { isSub: true, sure: true, why: `记录带标记 ${t.slice(0, 32)}` }
+      }
+    }
+    const own = [str(d.sessionId), str(d.sessionID), str(d.session?.id), str(d.session)]
+      .filter(Boolean)
+    if (own.length && sid && own.every((x) => x !== String(sid))) {
+      return { isSub: true, sure: true, why: `归属会话 ${own[0].slice(0, 20)} 不是当前会话` }
+    }
+    const parents = [str(d.parentSessionId), str(d.parentId), str(s.parentSessionId), str(s.parentId)]
+      .filter(Boolean)
+    if (parents.length && parents.some((x) => x === String(sid))) {
+      return { isSub: true, sure: true, why: '带父会话标记' }
+    }
+    const turn = Number(d.turn)
+    if (Number.isFinite(turn) && Number.isFinite(Number(lastTurn)) && turn < Number(lastTurn)) {
+      return { isSub: true, sure: false, why: `轮次 ${turn} 比上一轮 ${lastTurn} 小，像是另行` }
+    }
+    return no
+  } catch {
+    return no
+  }
+}
+
+/**
+ * 只留主会话的账：把每轮里子代理那部分剔掉。
+ * 两类：
+ *   - subCost / subCalls：强判断（记录带 agent / parent / 会话标记），可靠，直接剔；
+ *     子代理占掉八成开销是常态，所以强判断不受保护线限制。
+ *   - weakCost / weakCalls：弱判断（同一会话里轮次号回退），不可靠；
+ *     剔完如果主会话剩不到 subagentMaxRatio，就退回不剔并说明原因。
+ */
+export function pickMainRounds(rounds, cfg = {}) {
+  const res = { keep: rounds, droppedRounds: 0, droppedCalls: 0, droppedCost: 0, droppedSureCost: 0, droppedWeakCost: 0, totalCost: 0, ratio: 1, reverted: false, weakReverted: false, note: '' }
+  try {
+    const c = { ...COST_DEFAULTS, ...cfg }
+    const arr = Array.isArray(rounds) ? rounds : []
+    res.keep = arr
+    if (!arr.length) return res
+    if (c.excludeSubagents === false) return res
+    let total = 0, sure = 0, weak = 0, sureCalls = 0, weakCalls = 0
+    for (const r of arr) {
+      const cost = Math.max(0, Number(r?.cost) || 0)
+      const calls = Math.max(0, Number(r?.calls) || 0)
+      const s = Math.max(0, Math.min(cost, Number(r?.subCost) || 0))
+      const w = Math.max(0, Math.min(cost - s, Number(r?.weakCost) || 0))
+      total += cost
+      sure += s
+      weak += w
+      sureCalls += Math.max(0, Math.min(calls, Number(r?.subCalls) || 0))
+      weakCalls += Math.max(0, Math.min(calls, Number(r?.weakCalls) || 0))
+    }
+    res.totalCost = total
+    if (!(sure > 0 || weak > 0)) return res
+    const maxRatio = Number(c.subagentMaxRatio)
+    const keptIfAll = total > 0 ? (total - sure - weak) / total : 1
+    if (weak > 0 && Number.isFinite(maxRatio) && keptIfAll < maxRatio) {
+      res.weakReverted = true
+      res.reverted = true
+      res.note = `弱判断剔完只剩 ${Math.round(keptIfAll * 100)}% 的账，低于保护线 ${Math.round(maxRatio * 100)}%，弱判断的子代理账先不剔`
+      // 退回不剔：主会话原样保留（强判断仍照剔，但弱判断这笔账一分不动）
+      res.droppedSureCost = sure
+      res.droppedWeakCost = 0
+      res.droppedCost = sure
+      res.droppedCalls = sureCalls
+      res.droppedRounds = arr.filter((r) => (Number(r?.subCost) || 0) > 0).length
+      res.ratio = total > 0 ? (total - sure) / total : 1
+      if (!(sure > 0)) {
+        res.keep = arr
+        return res
+      }
+      weak = 0
+      weakCalls = 0
+    }
+    res.droppedSureCost = sure
+    res.droppedWeakCost = weak
+    res.droppedCost = sure + weak
+    res.droppedCalls = sureCalls + weakCalls
+    res.droppedRounds = arr.filter((r) => (Number(r?.subCost) || 0) > 0 || (Number(r?.weakCost) || 0) > 0).length
+    res.ratio = total > 0 ? (total - res.droppedCost) / total : 1
+    res.keep = arr.map((r) => {
+      const cost = Math.max(0, Number(r?.cost) || 0)
+      const calls = Math.max(0, Number(r?.calls) || 0)
+      const s = Math.max(0, Math.min(cost, Number(r?.subCost) || 0))
+      const w = res.weakReverted ? 0 : Math.max(0, Math.min(cost - s, Number(r?.weakCost) || 0))
+      const subCalls = Math.max(0, Math.min(calls, Number(r?.subCalls) || 0))
+      const weakCallsN = res.weakReverted ? 0 : Math.max(0, Math.min(calls - subCalls, Number(r?.weakCalls) || 0))
+      const next = { ...r, cost: +(cost - s - w).toFixed(6), calls: calls - subCalls - weakCallsN }
+      delete next.subCost
+      delete next.subCalls
+      delete next.weakCost
+      delete next.weakCalls
+      return next
+    }).filter((r) => (Number(r.cost) || 0) > 0 || (Number(r.calls) || 0) > 0)
+    if (!res.keep.length) {
+      // 主会话一分不剩，说明判断错了：退回原样
+      res.keep = arr
+      res.reverted = true
+      res.note = '剔完主会话一分不剩，判断可能错了，这次按原样统计'
+      return res
+    }
+    if (!(res.note && res.weakReverted)) res.note = `已剔除 ${res.droppedRounds} 轮里的子代理调用`
+    return res
+  } catch {
+    res.keep = rounds
+    res.reverted = true
+    res.note = '剔除子代理时出错，这次按原样统计'
+    return res
+  }
+}
+
+/** 读三个插件的真实状态，用来判断链条断在哪 */export function readChainHints(workspace = path.join(os.homedir(), '.dsh', 'im')) {
   const hints = {}
   // 1) 咱的剔除归档：slim-context 日志尾部
   try {
@@ -113,10 +254,14 @@ export function fmtCny(n) {
  * 判定 + 生成告警文案
  * @returns {{alert:boolean, level:string|null, avgCny:number, avgCalls:number, sampled:number, text:string, chain:object}}
  */
-export function costVerdict({ rounds, pct, cfg = {}, hints = {}, turn = null }) {
+export function costVerdict({ rounds, pct, cfg = {}, hints = {}, turn = null, excludeNote = '' }) {
   const c = { ...COST_DEFAULTS, ...cfg }
   const list = Array.isArray(rounds) ? rounds.filter((r) => Number(r.calls) > 0) : []
-  const sampled = Math.min(list.length, Math.max(1, Number(c.rounds) || 5))
+  // rounds<=1 时按「单轮」判：只看最近一轮的实际花费，不再用几轮平均（2026-11-30 master 定）
+  const singleTurn = (Number(c.rounds) || 5) <= 1
+  const sampled = singleTurn
+    ? Math.min(list.length, 1)
+    : Math.min(list.length, Math.max(1, Number(c.rounds) || 5))
   const use = list.slice(-sampled)
   const totalCost = use.reduce((s, r) => s + (Number(r.cost) || 0), 0)
   const totalCalls = use.reduce((s, r) => s + (Number(r.calls) || 0), 0)
@@ -137,7 +282,7 @@ export function costVerdict({ rounds, pct, cfg = {}, hints = {}, turn = null }) 
   if (turn != null && guard > 0 && Number(turn) <= guard) {
     return { alert: false, level: null, avgCny, avgCalls, sampled, text: '', chain, guard: `会话第 ${turn} 轮，前 ${guard} 轮不报（缓存冷）` }
   }
-  if (!c.enabled || sampled < Math.max(2, Math.min(3, c.rounds)) || avgCny - Number(c.thresholdCny || 0.5) < 0.02) {
+  if (!c.enabled || sampled < (singleTurn ? 1 : Math.max(2, Math.min(3, c.rounds))) || avgCny - Number(c.thresholdCny || 0.5) < 0.02) {
     return { alert: false, level: null, avgCny, avgCalls, sampled, text: '', chain }
   }
 
@@ -163,10 +308,14 @@ export function costVerdict({ rounds, pct, cfg = {}, hints = {}, turn = null }) 
     advice = '查模型档位和输出长度（reasoningEffort / 单轮工具回传太多）。'
   }
 
+  const subNote = excludeNote ? `（只算主会话，${excludeNote}）` : ''
+  const head = singleTurn
+    ? `[费用告警] 这一轮花了 ${fmtCny(avgCny)}（${avgCalls.toFixed(0)} 次调用），超过 ${fmtCny(c.thresholdCny)} 的线。`
+    : `[费用告警] 最近 ${sampled} 轮平均 ${fmtCny(avgCny)}/轮，超过 ${fmtCny(c.thresholdCny)} 的线。`
   const text =
-    `[费用告警] 最近 ${sampled} 轮平均 ${fmtCny(avgCny)}/轮，超过 ${fmtCny(c.thresholdCny)} 的线。` +
-    `${reason}。${advice}` +
+    head +
+    `${reason}。${advice}${subNote}` +
     `（链条：${chain.platform}；${chain.slim}；${chain.toolGate}）`
 
-  return { alert: true, level, avgCny, avgCalls, sampled, text, chain }
+  return { alert: true, level, avgCny, avgCalls, sampled, text, chain, subNote }
 }

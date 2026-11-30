@@ -3,7 +3,7 @@
  *
  * 功能（master 2026-11-28 定）：
  *   1. 每 intervalMs（默认 2 分钟）检查各会话直接派生出来的子代理；某个子代理
- *      连续运行超过 slowMinutes（默认 20 分钟），给它的父会话提一条醒——让主
+ *      连续运行超过 slowMinutes（默认 13 分钟），给它的父会话提一条醒——让主
  *      代理去问进度、判断是不是卡住了。
  *   2. 首轮把子代理规矩（五条 + 「子代理搞不定就自己接手」+「验收必须看反馈」
  *      +「跑得久不等于卡住」）注入系统提示（只注入根会话的第一轮，之后不重复）。
@@ -21,10 +21,40 @@ import path from 'node:path'
 import { RULES_TEXT } from './lib/rules.mjs'
 import { createWatcher, normalizeConfig, DEFAULTS } from './lib/watch.mjs'
 import { createRepeatTracker, signatureOf, argsPreview, REPEAT_DEFAULTS } from './lib/repeat.mjs'
+import { createLedger, normalizeLedgerConfig, LEDGER_DEFAULTS } from './lib/ledger.mjs'
 
 export const name = 'dsh-agent-watch'
 /** 需要 Agent 注册表；sessionQuery / subagents / systemPrompt 在 apply 里按需取。 */
 export const inject = ['agents']
+
+/** 最近一次 apply 挂上的台账快照函数（自检用）；没挂上就回空账。 */
+let runtimeLedgerHealth = null
+
+/**
+ * 插件自检（2026-11-29 master 定）：台账条数、running 条数、最后通知时间。
+ * 全包 try/catch，失败只回 ok:false，不抛。
+ */
+export function health() {
+  try {
+    const snapshot = typeof runtimeLedgerHealth === 'function' ? runtimeLedgerHealth() : null
+    const count = Number.isFinite(snapshot?.count) ? snapshot.count : 0
+    const running = Number.isFinite(snapshot?.running) ? snapshot.running : 0
+    return {
+      ok: true,
+      ledger: {
+        path: snapshot?.ledgerPath ?? null,
+        count,
+        running,
+        needsDecision: Number.isFinite(snapshot?.needsDecision) ? snapshot.needsDecision : 0,
+        lastNotifyAt: snapshot?.lastNotifyAt ?? null,
+        lastError: snapshot?.lastError ?? null,
+      },
+      summary: `台账 ${count} 条，running ${running} 条，最后通知 ${snapshot?.lastNotifyAt ?? '还没有'}`,
+    }
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) }
+  }
+}
 
 const RULES_SECTION_ORDER = 166
 
@@ -106,6 +136,8 @@ function currentTurn(ctx, agent) {
 
 export function apply(ctx, config = {}) {
   const cfg = normalizeConfig(config)
+  // 规矩是否也注入子代理（默认开；2026-11-30 master 定）
+  const injectToChildren = config.injectToChildren !== false
   // _now 只给自测注入时钟用，正常配置不要传。
   const clock = typeof config._now === 'function' ? config._now : () => Date.now()
   let stopped = false
@@ -157,12 +189,163 @@ export function apply(ctx, config = {}) {
     const minutes = Math.max(1, Math.round(elapsedMs / 60_000))
     const text = `[子代理看护] 子代理「${name}」已经连续运行 ${minutes} 分钟（提醒阈值 ${cfg.slowMinutes} 分钟）。`
       + '跑得久不等于卡住：先看它刚改的文件 mtime 有没有在动、子会话日志最后几条是不是 step/start + 请求已接受（在等模型）或正常 tool/call；'
-      + '确认在推进就让它继续，别一看久就掐。只有报错循环、文件长时间不动又不在等模型、或同一处改来改去反复回滚，才判卡住，掐掉并自己接手修。'
+      + '确认在推进就让它继续，别一看久就掐；要看进度就自己看这几样，别发消息问它——它忙着不会回，问一句还打断它、白烧一轮。'
+      + '只有报错循环、文件长时间不动又不在等模型、或同一处改来改去反复回滚，才判卡住，掐掉并自己接手修。'
     const message = noticeMessage(text)
     if (liveParent.status === 'idle') liveParent.followup(message)
     else liveParent.inject(message)
     info(ctx, `提醒 ${parent.id}：子代理 ${name} 已运行 ${minutes} 分钟`)
     return true
+  }
+
+  // ------------------------------------------------ 子代理起止台账（2026-11-29 定）
+  // 开跑写「开始」、跑完补「结束」；有开始没结束的一律标 needs-decision 并报给
+  // 主会话，由 master 决定要不要重跑——绝不自动重派。
+  const ledgerCfg = normalizeLedgerConfig({ ...config, ...(config.dshAgentWatch ?? {}) })
+  const loopLog = path.join(os.homedir(), '.dsh', 'im', 'watch-loop.log')
+  // 本进程（DSH）的启动时刻：早于它的 running 记录，多半被翻身/重启杀掉了。
+  const bootAt = (() => {
+    try {
+      const up = typeof process.uptime === 'function' ? process.uptime() : 0
+      return clock() - up * 1000
+    } catch {
+      return undefined
+    }
+  })()
+
+  function readTail(file, maxBytes = 64 * 1024) {
+    try {
+      const stat = fs.statSync(file)
+      const size = stat.size
+      const start = Math.max(0, size - maxBytes)
+      const fd = fs.openSync(file, 'r')
+      try {
+        const buffer = Buffer.alloc(size - start)
+        fs.readSync(fd, buffer, 0, buffer.length, start)
+        return buffer.toString('utf8')
+      } finally {
+        fs.closeSync(fd)
+      }
+    } catch {
+      return ''
+    }
+  }
+
+  /** 查中断证据：循环日志、registry 状态、DSH 重启。拿不到的就空着。 */
+  async function collectEvidence(record) {
+    const ev = {}
+    try {
+      const names = [record?.name, record?.id].filter((v) => typeof v === 'string' && v !== '')
+      const text = readTail(loopLog)
+      if (text !== '') {
+        const lines = text.split(/\r?\n/).filter((line) => {
+          if (line.trim() === '') return false
+          return names.some((name) => line.includes(name))
+        })
+        const autoStop = lines.filter((line) => line.includes('auto-stop'))
+        if (autoStop.length > 0) {
+          ev.loop = true
+          ev.lastLogLine = autoStop[autoStop.length - 1]
+          ev.errorLines = [...autoStop.slice(-3)]
+        } else if (lines.length > 0) {
+          const last = lines[lines.length - 1]
+          ev.lastLogLine = last
+          if (last.includes('count=')) {
+            ev.loop = true
+            ev.errorLines = [...lines.slice(-3)]
+          }
+        }
+      }
+    } catch (error) {
+      warn(ctx, '读循环日志失败', error)
+    }
+    try {
+      const live = service(ctx, 'agents')?.get?.(record?.agentId ?? record?.id)
+      if (live !== undefined && live !== null) {
+        if (typeof live.status === 'string' && live.status !== 'running') ev.lastStatus = live.status
+        if (live.status === 'error' || live.status === 'failed') ev.failed = true
+        const message = live.lastError?.message ?? live.error?.message
+        if (typeof message === 'string' && message.trim() !== '') {
+          ev.failed = true
+          ev.errorLines = [...(Array.isArray(ev.errorLines) ? ev.errorLines : []), message.trim()]
+        }
+      }
+    } catch {
+      // registry 读不到不算异常
+    }
+    try {
+      const startMs = Date.parse(record?.start ?? '')
+      if (Number.isFinite(bootAt) && Number.isFinite(startMs) && startMs < bootAt - 5000) {
+        ev.restarted = true
+        ev.note = '本轮 DSH 启动晚于该子代理开始，疑似被重启/翻身杀掉'
+      }
+    } catch {
+      // 同上
+    }
+    return ev
+  }
+
+  /** 发台账通知：优先主会话 inbox（现有提醒通道），再试 notify 服务，最后只记日志。 */
+  async function notifyLedger(record, text) {
+    try {
+      const notifyLog = path.join(path.dirname(ledgerCfg.ledgerPath), 'notify.log')
+      try {
+        fs.mkdirSync(path.dirname(notifyLog), { recursive: true })
+        fs.appendFileSync(notifyLog, `${new Date(clock()).toISOString()} ${text.replace(/\n/g, ' | ')}\n`, 'utf8')
+      } catch (error) {
+        warn(ctx, '写 notify.log 失败', error)
+      }
+      const targetId = record?.rootId || record?.parentId
+      const live = targetId === undefined || targetId === '' ? undefined : service(ctx, 'agents')?.get?.(targetId)
+      if (live !== undefined && live !== null) {
+        const message = noticeMessage(text)
+        if (live.status === 'idle') live.followup(message)
+        else live.inject(message)
+        return true
+      }
+      const push = service(ctx, 'notify')
+      if (push !== undefined && typeof push.push === 'function') {
+        await push.push({ text })
+        return true
+      }
+      warn(ctx, `台账通知没送出去（${record?.id}），只记了 notify.log`)
+      return false
+    } catch (error) {
+      warn(ctx, '发台账通知失败', error)
+      return false
+    }
+  }
+
+  const ledger = createLedger({
+    config: ledgerCfg,
+    now: clock,
+    notify: notifyLedger,
+    evidence: collectEvidence,
+    logger: loggerOf(ctx),
+  })
+  let lastLedgerAt = 0
+
+  /** 每个父会话对应的根会话，通知要落到 master 说话那条。 */
+  function rootIdOf(parentId) {
+    try {
+      const agent = service(ctx, 'agents')?.get?.(parentId)
+      const root = agent === undefined ? undefined : rootOf(agent)
+      return root?.id ?? root?.session?.header?.id ?? parentId
+    } catch {
+      return parentId
+    }
+  }
+
+  async function syncLedger(scan) {
+    if (!ledgerCfg.enabled) return
+    const at = Number.isFinite(scan?.at) ? scan.at : clock()
+    if (lastLedgerAt !== 0 && at - lastLedgerAt < ledgerCfg.checkEverySec * 1000) return
+    lastLedgerAt = at
+    const items = (Array.isArray(scan?.items) ? scan.items : []).map((item) => ({
+      ...item,
+      rootId: item?.rootId ?? rootIdOf(item?.parentId),
+    }))
+    await ledger.sync(items, { sweep: scan?.complete !== false })
   }
 
   const watcher = createWatcher({
@@ -176,6 +359,7 @@ export function apply(ctx, config = {}) {
     listChildren,
     readRun,
     remind,
+    onScan: syncLedger,
     logger: loggerOf(ctx),
   })
 
@@ -190,7 +374,6 @@ export function apply(ctx, config = {}) {
     autoStop: config.repeatAutoStop !== false,
   }
   const repeat = createRepeatTracker({ limit: repeatCfg.limit })
-  const loopLog = path.join(os.homedir(), '.dsh', 'im', 'watch-loop.log')
 
   function appendLoopLog(line) {
     try {
@@ -291,7 +474,8 @@ export function apply(ctx, config = {}) {
             try {
               const agent = assembly?.agent
               if (agent === undefined || agent === null) return ''
-              if (!isRootAgent(scoped, agent)) return ''
+              // 2026-11-30 master 定：子代理也要看到这套规矩（它们才会自己按 10 分钟收手）。
+              if (!isRootAgent(scoped, agent) && injectToChildren === false) return ''
               const turn = currentTurn(scoped, agent)
               return turn !== undefined && turn <= 1 ? RULES_TEXT : ''
             } catch {
@@ -343,9 +527,30 @@ export function apply(ctx, config = {}) {
     warn(ctx, '重复检测没挂上', error)
   }
 
+  const ledgerHealth = () => {
+    try {
+      return ledger.snapshot()
+    } catch (error) {
+      warn(ctx, '台账 snapshot 失败', error)
+      return null
+    }
+  }
+  runtimeLedgerHealth = ledgerHealth
+
   return {
     checkOnce: () => watcher.checkOnce(),
-    config: () => ({ ...cfg, repeatEnabled: repeatCfg.enabled, repeatLimit: repeatCfg.limit }),
+    config: () => ({
+      ...cfg,
+      repeatEnabled: repeatCfg.enabled,
+      repeatLimit: repeatCfg.limit,
+      ledgerEnabled: ledgerCfg.enabled,
+      stuckMin: ledgerCfg.stuckMin,
+      checkEverySec: ledgerCfg.checkEverySec,
+      ledgerPath: ledgerCfg.ledgerPath,
+      ledgerNotify: ledgerCfg.notify,
+      rerunHint: ledgerCfg.rerunHint,
+    }),
+    ledgerHealth,
     stop: () => {
       stopped = true
     },

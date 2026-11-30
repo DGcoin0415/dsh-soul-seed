@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { apply, _internals } from './index.js'
 import { createWatcher } from './lib/watch.mjs'
 import { RULES_BULLETS, RULES_TEXT } from './lib/rules.mjs'
+import { createLedger, normalizeLedgerConfig } from './lib/ledger.mjs'
 
 const MIN = 60_000
 const T0 = 1_700_000_000_000
@@ -337,10 +338,11 @@ async function wiringCases() {
       harness.ctx.get('agents').get('p1').session.turnBoundary.lastTurn = 1
     })
 
-    await check('首轮注入：子代理（非根）不注入', async () => {
+    await check('首轮注入：子代理也注入（2026-11-30 master 定）', async () => {
       const childAgent = { id: 'c1', root: harness.ctx.get('agents').get('p1') }
       const text = harness.sections[0].text({ agent: childAgent })
-      assert(text === '', '子代理不应拿到主会话规矩')
+      assert(text.includes('超过 10 次'), '子代理应拿到空转规矩')
+      assert(text.includes('10 分钟直接叫停'), '子代理应拿到「10 分钟叫停」')
     })
 
     await check('配置：默认值与非法值回退', async () => {
@@ -365,9 +367,127 @@ async function wiringCases() {
   }
 }
 
+// ---------------------------------------------------------------- 起止台账
+async function ledgerCases() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-ledger-'))
+  try {
+    const item = (id, since) => ({
+      parentId: 'p1',
+      rootId: 'p1',
+      child: { id, name: `lead/${id}`, label: `台账测试 ${id}` },
+      run: { running: true, since },
+    })
+
+    await check('台账：子代理开跑写一条 running + 开始', async () => {
+      const pathA = path.join(dir, 'a.jsonl')
+      const appends = []
+      const ledger = createLedger({
+        config: normalizeLedgerConfig({ ledgerPath: pathA, stuckMin: 30 }),
+        now: () => T0,
+        notify: async (_record, text) => { appends.push(text); return true },
+        evidence: async () => null,
+      })
+      const r = await ledger.sync([item('c1', T0)])
+      assert(r.added === 1, `应新增 1 条，实际 ${r.added}`)
+      const rec = ledger.snapshot().records.find((x) => x.id === 'c1')
+      assert(rec?.status === 'running', `状态应为 running，实际 ${rec?.status}`)
+      assert(rec?.start === new Date(T0).toISOString(), `开始时间不对：${rec?.start}`)
+      assert(rec?.end === null, 'running 不应有 end')
+      const lines = fs.readFileSync(pathA, 'utf8').trim().split(/\r?\n/)
+      const last = JSON.parse(lines[lines.length - 1])
+      assert(last.id === 'c1' && last.status === 'running', '台账最后一行应是 c1 的 running 记录')
+      assert(appends.length === 0, '开跑不应发通知')
+    })
+
+    await check('台账：正常跑完补 end 与 done', async () => {
+      const pathB = path.join(dir, 'b.jsonl')
+      const ledger = createLedger({
+        config: normalizeLedgerConfig({ ledgerPath: pathB, stuckMin: 30 }),
+        now: () => T0,
+        notify: async () => true,
+        evidence: async () => null,
+      })
+      await ledger.sync([item('c2', T0)])
+      const t1 = T0 + 5 * MIN
+      const ledgerAtEnd = createLedger({
+        config: normalizeLedgerConfig({ ledgerPath: pathB, stuckMin: 30 }),
+        now: () => t1,
+        notify: async () => true,
+        evidence: async () => null,
+      })
+      const r = await ledgerAtEnd.sync([{ ...item('c2', T0), run: { running: false } }])
+      assert(r.closed === 1, `应补结束 1 条，实际 ${r.closed}`)
+      const rec = ledgerAtEnd.snapshot().records.find((x) => x.id === 'c2')
+      assert(rec?.status === 'done', `状态应为 done，实际 ${rec?.status}`)
+      assert(typeof rec?.end === 'string' && rec.end !== '', '正常结束应写 end')
+      const all = fs.readFileSync(pathB, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line))
+      assert(all.some((x) => x.id === 'c2' && x.status === 'done' && x.end), '台账文件里应有 done + end 的追加行')
+    })
+
+    await check('台账：超时未结束 → needs-decision，且只通知一次', async () => {
+      const pathC = path.join(dir, 'c.jsonl')
+      const notices = []
+      let clock = T0
+      const ledger = createLedger({
+        config: normalizeLedgerConfig({ ledgerPath: pathC, stuckMin: 30 }),
+        now: () => clock,
+        notify: async (_record, text) => { notices.push(text); return true },
+        evidence: async () => ({ failed: false }),
+      })
+      await ledger.sync([item('c3', T0)])
+      clock = T0 + 31 * MIN
+      const first = await ledger.sync([], { sweep: true })
+      assert(first.decisions === 1, `应标 1 条 needs-decision，实际 ${first.decisions}`)
+      const rec = ledger.snapshot().records.find((x) => x.id === 'c3')
+      assert(rec?.status === 'needs-decision', `状态应为 needs-decision，实际 ${rec?.status}`)
+      assert(String(rec?.reason).startsWith('[timeout]'), `原因应为 timeout：${rec?.reason}`)
+      assert(notices.length === 1, `应通知 1 次，实际 ${notices.length}`)
+      assert(notices[0].includes('上次原因：timeout'), `通知应带上原因：${notices[0]}`)
+      assert(notices[0].includes('是否循环：否'), `通知应写是否循环：${notices[0]}`)
+      assert(notices[0].includes('建议改法：'), `通知应带建议改法：${notices[0]}`)
+      const second = await ledger.sync([], { sweep: true })
+      assert(second.decisions === 0, '第二次不应重复标记')
+      assert(notices.length === 1, `同一 run 只通知一次，实际 ${notices.length}`)
+    })
+
+    await check('台账：循环中断 → 原因 loop，通知带「是否循环：是」和「建议改法」', async () => {
+      const pathD = path.join(dir, 'd.jsonl')
+      const notices = []
+      let clock = T0
+      const ledger = createLedger({
+        config: normalizeLedgerConfig({ ledgerPath: pathD, stuckMin: 30, rerunHint: true }),
+        now: () => clock,
+        notify: async (_record, text) => { notices.push(text); return true },
+        evidence: async () => ({ loop: true, errorLines: ['同一命令反复重试 6 次仍失败'] }),
+      })
+      await ledger.sync([item('c4', T0)])
+      clock = T0 + 10 * MIN
+      const r = await ledger.sync([], { sweep: true })
+      assert(r.decisions === 1, `应标 1 条 needs-decision，实际 ${r.decisions}`)
+      const rec = ledger.snapshot().records.find((x) => x.id === 'c4')
+      assert(String(rec?.reason).startsWith('[loop]'), `原因应为 loop：${rec?.reason}`)
+      assert(notices.length === 1, `应通知 1 次，实际 ${notices.length}`)
+      assert(notices[0].includes('是否循环：是'), `循环通知必须写「是否循环：是」：${notices[0]}`)
+      assert(notices[0].includes('建议改法：') && notices[0].includes('别原样重跑'), `循环通知必须带建议改法：${notices[0]}`)
+      assert(notices[0].includes('反复重试'), `通知应带最后错误行：${notices[0]}`)
+    })
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+  }
+}
+
 async function rulesSourceCase() {
-  await check('前五条与 根页补充.md 原文逐字一致，后面依次是接手、验收、久跑、循环、忙就派五条', async () => {
-    assert(RULES_BULLETS.length === 10, `应为 10 条（五条＋接手＋验收＋久跑＋循环＋忙就派），实际 ${RULES_BULLETS.length}`)
+  await check('前五条与 根页补充.md 原文逐字一致，后面依次是空转、告警、接手、验收、久跑、循环、忙就派七条', async () => {
+    assert(RULES_BULLETS.length === 13, `应为 13 条（五条＋空转＋告警＋接手＋验收＋久跑＋循环＋忙就派＋卡住别问），实际 ${RULES_BULLETS.length}`)
+    const idle = RULES_BULLETS[10]
+    assert(idle.includes('超过 10 次') && idle.includes('没有任何改动'), '空转条应写明同一文件读超 10 次且无改动')
+    assert(idle.includes('10 分钟直接叫停'), '空转条应写明超 10 分钟叫停')
+    const alertHook = RULES_BULLETS[11]
+    assert(alertHook.includes('费用告警') || alertHook.includes('上下文告警'), '告警条应写明费用/上下文告警')
+    assert(alertHook.includes('子代理') && alertHook.includes('叫停'), '告警条应写明先看子代理、空转叫停')
+    const stuckNoAsk = RULES_BULLETS[12]
+    assert(stuckNoAsk.includes('别先发消息问') && stuckNoAsk.includes('自己接手'), '卡住条应写明别问它、直接看、自己接手')
+
     const takeover = RULES_BULLETS[5]
     assert(takeover.includes('同一个子代理对同一处问题试了两轮'), '接手条应写清「什么算搞不定」')
     assert(takeover.includes('别再转派给下一个子代理'), '接手条应写明不再往下转派')
@@ -417,6 +537,7 @@ console.log('')
 await rulesSourceCase()
 await coreCases()
 await wiringCases()
+await ledgerCases()
 
 console.log('')
 console.log(`结果：${passed} 通过，${failed} 失败`)

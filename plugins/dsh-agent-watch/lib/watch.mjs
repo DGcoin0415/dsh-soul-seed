@@ -12,7 +12,7 @@
 
 export const DEFAULTS = Object.freeze({
   intervalMs: 120_000,
-  slowMinutes: 20,
+  slowMinutes: 13,
 })
 
 const MIN_INTERVAL_MS = 10_000
@@ -52,6 +52,7 @@ function warn(logger, message, error) {
  * @param {(parentId: string) => Promise<object[]>|object[]} options.listChildren 该会话的直接子代理条目（带 id / name / mode）
  * @param {(parentId: string, child: object) => Promise<{running: boolean, since?: number}>|{running: boolean, since?: number}} options.readRun 读子代理真实运行状态和本轮开始时间
  * @param {(parent: object, child: object, info: {elapsedMs: number, since: number}) => Promise<boolean>|boolean} options.remind 给父会话提一条醒
+ * @param {(scan: {at:number, complete:boolean, items:Array<{parentId:string, child:object, run:object}>}) => Promise<void>|void} [options.onScan] 每轮把观察到的子代理交给台账；complete=false 表示这轮有读失败
  * @param {object} [options.logger]
  */
 export function createWatcher({
@@ -61,12 +62,14 @@ export function createWatcher({
   listChildren,
   readRun,
   remind,
+  onScan,
   logger = undefined,
 }) {
   if (!Number.isFinite(slowMs) || slowMs <= 0) throw new TypeError('slowMs must be a positive number')
   for (const [name, fn] of Object.entries({ listParents, listChildren, readRun, remind })) {
     if (typeof fn !== 'function') throw new TypeError(`${name} must be a function`)
   }
+  if (onScan !== undefined && typeof onScan !== 'function') throw new TypeError('onScan must be a function')
 
   /** key = 父会话::子代理；value = 已被提醒过的那一轮 since */
   const reminded = new Map()
@@ -82,6 +85,8 @@ export function createWatcher({
     if (busy) return { checked: 0, running: 0, slow: 0, reminded: [], errors: 0, skipped: 'busy' }
     busy = true
     const result = { checked: 0, running: 0, slow: 0, reminded: [], errors: 0 }
+    /** 这一轮观察到的全部本地子代理（含已停的），交给台账对账 */
+    const observed = []
     try {
       const parents = await settle(listParents())
       const parentIds = new Set()
@@ -114,8 +119,10 @@ export function createWatcher({
           if (run === null || run === undefined || run.running !== true) {
             // 跑完 / 失败 / 被杀 / 已 idle：这一轮不再提醒，也清掉旧记录。
             reminded.delete(key)
+            observed.push({ parentId: parent.id, child, run: run ?? {} })
             continue
           }
+          observed.push({ parentId: parent.id, child, run })
           seen.add(key)
           result.running += 1
           if (!Number.isFinite(run.since)) continue
@@ -152,6 +159,15 @@ export function createWatcher({
       for (const key of reminded.keys()) {
         const parentId = key.slice(0, key.indexOf('::'))
         if (!parentIds.has(parentId)) reminded.delete(key)
+      }
+      if (typeof onScan === 'function') {
+        try {
+          await settle(onScan({ at: now(), complete: result.errors === 0, items: observed }))
+        } catch (error) {
+          // 台账出错不能影响看护主流程
+          result.errors += 1
+          warn(logger, '对账台账失败', error)
+        }
       }
       return result
     } finally {

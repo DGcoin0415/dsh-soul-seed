@@ -13,8 +13,9 @@ import {
   pushSample,
   recordAlert,
   shortId,
+  writeCompressNow,
 } from './store.mjs'
-import { stepRound, decide, thresholdForRound, composeAlert } from './rounds.mjs'
+import { stepRound, thresholdForRound, composeAlert } from './rounds.mjs'
 import { historyFromFile } from './measure.mjs'
 import { writeHandoff } from './handoff.mjs'
 
@@ -84,7 +85,23 @@ export function createEngine({ P, getCfg, getAgents, push }) {
       appendLog(P.log, `会话 ${shortId(sid)} 占用回落（${rec.recent.at(-2)?.pct ?? '?'}% → ${pct}%），记第 ${step.round} 轮压缩`)
     }
 
-    const pick = decide(step.round, pct, cfg)
+    // 2026-11-30 master 定：
+    //   ① 上下文：占用 ≥ lastRoundPct（默认 70%）且最近两轮没往下掉才发；
+    //      压过之前叫 stagnant，压过之后（round >= maxRounds）叫 handoff；
+    //   ② 绝对线：占用 ≥ absolutePct（默认 72%）随时发，是独立一档；
+    //   ③ 同一轮同一档只发一次，档位变了（70%线→72%绝对线）才再发。
+    const prev = rec.recent.at(-2)
+    const threshold = Number(cfg.lastRoundPct) || 70
+    const absolutePct = Number(cfg.absolutePct) > 0 ? Number(cfg.absolutePct) : 0
+    const notDeclining = !prev || pct >= Number(prev.pct)
+    const maxRounds = Math.max(1, Number(cfg.maxRounds) || 1)
+    const lineKind = step.round >= maxRounds ? 'handoff' : 'stagnant'
+    let pick = null
+    if (absolutePct && pct >= absolutePct) {
+      pick = { kind: 'absolute', threshold: absolutePct, key: `absolute:${absolutePct}` }
+    } else if (pct >= threshold && notDeclining) {
+      pick = { kind: lineKind, threshold, key: `${lineKind}:${step.round}` }
+    }
     if (!pick) {
       save(state, cfg)
       return out
@@ -94,7 +111,7 @@ export function createEngine({ P, getCfg, getAgents, push }) {
     const key = pick.key
     if (rec.alerts[key]) {
       save(state, cfg)
-      out.skipped = pick.kind === 'absolute' ? '绝对线提醒过了' : '这一轮这一档提醒过了'
+      out.skipped = '这一轮压不动已经提醒过了'
       return out
     }
 
@@ -116,14 +133,17 @@ export function createEngine({ P, getCfg, getAgents, push }) {
       channel: '',
     }
     recordAlert(state, entry, cfg)
+    // 通知压缩插件：不用等它自己的 70% 阈值，该强制折一轮了。写失败只记日志。
+    const mark = writeCompressNow({ pct, level: pick.kind })
+    if (!mark.ok) appendLog(P.log, `写压缩联动标记失败（不影响告警）：${mark.reason}`)
     save(state, cfg) // 先落状态，推送失败也不会重复提醒
 
     out.alerted = true
     out.text = text
 
-    // 到 70%（第 0 轮那条线）顺手写交接：只补一行，幂等，不调模型
+    // 每条上下文告警都顺手写交接（70% 压不动 / 72% 绝对线都一样）：只补一行，幂等，不调模型
     let handoff = null
-    if (cfg.writeHandoff && pick.kind === 'penult' && step.round === 0) {
+    if (cfg.writeHandoff) {
       try {
         // 行里写的是「这条线」（70%），不是实测的 71% —— 按 master 要的原文
         handoff = writeHandoff({ file: P.handoff, sessionId: sid, pct: pick.threshold, at: entry.at })
@@ -164,7 +184,7 @@ export function createEngine({ P, getCfg, getAgents, push }) {
     save(state2, cfg)
 
     const stamp = new Date(entry.at)
-    const kindLabel = pick.kind === 'absolute' ? '绝对线' : pick.kind === 'last' ? '最后一轮' : '倒数第二轮'
+    const kindLabel = pick.kind === 'stagnant' ? '压不动' : pick.kind === 'absolute' ? '绝对线' : pick.kind === 'handoff' || pick.kind === 'last' ? '已压过·换会话' : '压不动'
     const historyLine =
       `${beijingStampLocal(stamp)}：上下文告警（${kindLabel}）——会话 ${entry.shortSid}，第 ${step.round} 轮（上限 ${cfg.maxRounds}），` +
       `真实占用 ${pct}%，阈值 ${pick.threshold}%；${r.ok ? `已推回原会话（${r.channel}）` : `没推出去：${r.reason}`}` +

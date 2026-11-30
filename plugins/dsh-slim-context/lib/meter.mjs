@@ -18,6 +18,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { splitStablePrefix } from './prefix.mjs'
+import { readSurface } from './surface.mjs'
 
 const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd]
 const USAGE_RE =
@@ -29,6 +31,7 @@ export const METER_DEFAULTS = {
   meterFileTtlMs: 20000,      // 会话文件读取缓存
   meterWindowTtlMs: 60000,    // 窗口缓存
   meterHistoryTtlMs: 60000,   // 占用曲线缓存
+  pctExcludeTemplate: true,   // 界面百分比是否扣掉每轮固定注入模板（根页/说话规矩/人设卡/记忆），只算对话正文
 }
 
 export function normalizeMeter(config = {}) {
@@ -41,6 +44,7 @@ export function normalizeMeter(config = {}) {
   cfg.meterFileTtlMs = Math.max(1000, Number(cfg.meterFileTtlMs) || METER_DEFAULTS.meterFileTtlMs)
   cfg.meterWindowTtlMs = Math.max(1000, Number(cfg.meterWindowTtlMs) || METER_DEFAULTS.meterWindowTtlMs)
   cfg.meterHistoryTtlMs = Math.max(1000, Number(cfg.meterHistoryTtlMs) || METER_DEFAULTS.meterHistoryTtlMs)
+  cfg.pctExcludeTemplate = cfg.pctExcludeTemplate !== false
   return cfg
 }
 
@@ -206,6 +210,48 @@ export function clampPct(tokens, window) {
 }
 
 /**
+ * 当前 surface 里「固定注入模板」占全文字数的比例。
+ * 模板 = 开头连续 system / 注入块（根页、说话规矩、人设卡、记忆那些），
+ * 切法跟 prefix.mjs 压缩时一致；拿不到 surface 或全文为空返回 null（调用方回退总占用）。
+ * @returns {{ratio:number, templateChars:number, totalChars:number}|null}
+ */
+/**
+ * 纯函数：按模板占比折算正文占用。ratio 是模板字数 / 全文surface字数（0~1）。
+ * 模板那份 token 从 tokens 和 window 各扣一次；ratio 无效时原样返回。
+ */
+export function bodyFromTemplateShare(tokens, window, ratio) {
+  const t = Number(tokens) || 0
+  const w = Number(window) || 0
+  const r = Number(ratio) || 0
+  if (!(t > 0) || !(w > 0) || !(r > 0 && r < 1)) {
+    return { pctBody: clampPct(t, w), tokensBody: t, windowBody: w }
+  }
+  const templateTokens = Math.round(t * r)
+  const tokensBody = Math.max(0, t - templateTokens)
+  const windowBody = Math.max(1, w - templateTokens)
+  return { pctBody: clampPct(tokensBody, windowBody), tokensBody, windowBody }
+}
+
+export function templateShare(session) {
+  if (!session) return null
+  try {
+    const entries = readSurface(session)
+    const messages = entries.map((e) => e.message).filter(Boolean)
+    if (!messages.length) return null
+    const prefix = splitStablePrefix(messages)
+    const totalChars = prefix.templateChars + prefix.restChars
+    if (!(totalChars > 0) || !(prefix.templateChars > 0)) return null
+    return {
+      ratio: prefix.templateChars / totalChars,
+      templateChars: prefix.templateChars,
+      totalChars,
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
  * 算真实占用。
  * @param {object} opts
  * @param {object} opts.session   会话对象（可能是 undefined）
@@ -287,7 +333,28 @@ export function measure(opts = {}) {
     window = (session && windowFromContext(session, cfg)) || Number(cfg.windowTokens || 0) || 1048576
   }
 
-  return { pct: clampPct(tokens, window), tokens, window, source }
+  const pct = clampPct(tokens, window)
+  // 正文百分比：模板（根页/AGENTS/说话规矩/人设卡/记忆）字数按比例折成 token，
+  // 从 tokens 和 window 里各扣掉那份，只看对话正文占多少。拿不到 surface 就回退总占用。
+  let templateRatio = 0
+  if (cfg.pctExcludeTemplate && tokens > 0) {
+    try {
+      const share = templateShare(session)
+      const ratio = Number(share?.ratio) || 0
+      if (ratio > 0 && ratio < 1) templateRatio = ratio
+    } catch { /* 读不到就回退 */ }
+  }
+  const body = bodyFromTemplateShare(tokens, window, templateRatio)
+  return {
+    pct,
+    pctBody: body.pctBody,
+    tokens,
+    tokensBody: body.tokensBody,
+    window,
+    windowBody: body.windowBody,
+    templateRatio,
+    source,
+  }
 }
 
 /**

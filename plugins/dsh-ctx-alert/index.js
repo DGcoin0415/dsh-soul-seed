@@ -21,11 +21,44 @@ import { measure } from './lib/measure.mjs'
 import { createEngine } from './lib/engine.mjs'
 import { pushAlert } from './lib/push.mjs'
 import { appendLog, readState, shortId } from './lib/store.mjs'
-import { costOfUsage, costVerdict, readChainHints, fmtCny } from './lib/cost.mjs'
+import {
+  costOfUsage,
+  costVerdict,
+  readChainHints,
+  fmtCny,
+  pickMainRounds,
+  subagentHint,
+} from './lib/cost.mjs'
 
 export const name = 'dsh-ctx-alert'
 
 const CFG_TTL_MS = 5000
+
+// 费用口径的体检数据（只算主会话以后，剔了多少、最后告警多少，都记这儿）
+const costHealth = {
+  at: null,
+  sessionId: null,
+  subagentRatio: null,
+  droppedRounds: 0,
+  droppedCost: 0,
+  reverted: false,
+  avgCny: null,
+  sampled: 0,
+  alerted: false,
+  level: null,
+  lastAlertAt: null,
+  lastAlertCny: null,
+  lastAlertLevel: null,
+}
+
+/** 体检：上次数剔除比例 + 最后一次告警值（selftest / 面板都能读） */
+export function health() {
+  try {
+    return { ok: true, ...costHealth }
+  } catch {
+    return { ok: false }
+  }
+}
 
 export function apply(ctx = {}) {
   const workspace = workspaceDir()
@@ -108,8 +141,10 @@ export function apply(ctx = {}) {
   // ------------------------------------------------------------ 费用告警
   // 最近 N 轮（默认 5）平均费用超 0.5 元就推；百分比一律读界面同一套采样（state 里最近的 pct）。
   const costRounds = new Map()
-  const costAlerted = new Set()
+  const costAlerted = new Map() // key -> 上次推送时间（毫秒），用于冷却
   let lastCostWrite = 0
+
+  let lastRevertLogAt = 0
 
   function trackCost(session, event) {
     const c = getCfg()
@@ -118,14 +153,35 @@ export function apply(ctx = {}) {
     const u = event?.data?.usage
     if (!u) return
     const sid = typeof session === 'string' ? session : (session?.id || event?.sessionId || 'unknown')
+    const now = Date.now()
     const turn = Number(event?.data?.turn ?? 0)
     const cost = costOfUsage(u, cc.pricePerMillion)
     let arr = costRounds.get(sid) || []
-    const last = arr[arr.length - 1]
-    if (last && last.turn === turn) { last.cost += cost; last.calls += 1 }
-    else arr.push({ turn, cost, calls: 1 })
-    const keep = Math.max(1, Number(cc.rounds) || 5) * 3
-    if (arr.length > keep) arr = arr.slice(-keep)
+    const prev = arr[arr.length - 1]
+    // 子代理识别：带 agent/parent 标记的用强判断；判不准就当主会话（宁可不剔）
+    const hint = subagentHint({ session, event, sid, lastTurn: prev ? prev.turn : null })
+    if (prev && prev.turn === turn) {
+      prev.cost += cost
+      prev.calls += 1
+      if (hint.isSub) {
+        if (hint.sure) {
+          prev.subCost = (prev.subCost || 0) + cost
+          prev.subCalls = (prev.subCalls || 0) + 1
+        } else {
+          prev.weakCost = (prev.weakCost || 0) + cost
+          prev.weakCalls = (prev.weakCalls || 0) + 1
+        }
+      }
+    } else {
+      arr.push({
+        turn,
+        cost,
+        calls: 1,
+        ...(hint.isSub ? (hint.sure ? { subCost: cost, subCalls: 1 } : { weakCost: cost, weakCalls: 1 }) : {}),
+      })
+    }
+    const keepMax = Math.max(1, Number(cc.rounds) || 5) * 3
+    if (arr.length > keepMax) arr = arr.slice(-keepMax)
     costRounds.set(sid, arr)
 
     let pct = null
@@ -137,17 +193,62 @@ export function apply(ctx = {}) {
       pct = s && s.pct != null ? s.pct : (rec?.pct ?? null)
     } catch {}
 
-    const v = costVerdict({ rounds: arr, pct, cfg: cc, hints: readChainHints(workspace), turn })
-    const now = Date.now()
+    const picked = pickMainRounds(arr, cc)
+    if (picked.reverted && picked.note && now - lastRevertLogAt > 3_600_000) {
+      lastRevertLogAt = now
+      appendLog(P.log, `[费用告警] ${picked.note}`)
+    }
+    const ccMain = { ...cc, rounds: cc.rounds }
+    // 文案固定带口径说明：只算主会话；判不准退回时也如实说
+    const subNote = cc.excludeSubagents === false ? '' : (picked.reverted ? `子代理判断不准，这次没剔（${picked.note}）` : '子代理已剔除')
+    const v = costVerdict({ rounds: picked.keep, pct, cfg: ccMain, hints: readChainHints(workspace), turn, excludeNote: subNote })
+    // health 记：这次剔掉多少、最后一次告警值
+    try {
+      const total = Number(picked.totalCost) || 0
+      costHealth.at = new Date().toISOString()
+      costHealth.sessionId = sid
+      costHealth.subagentRatio = total > 0 ? Math.round((picked.droppedCost / total) * 1000) / 1000 : null
+      costHealth.droppedRounds = picked.droppedRounds || 0
+      costHealth.droppedCost = Math.round(picked.droppedCost * 1000) / 1000
+      costHealth.droppedSureCost = Math.round((Number(picked.droppedSureCost) || 0) * 1000) / 1000
+      costHealth.droppedWeakCost = Math.round((Number(picked.droppedWeakCost) || 0) * 1000) / 1000
+      costHealth.keptRatio = Math.round((Number(picked.ratio) || 0) * 1000) / 1000
+      costHealth.reverted = !!picked.reverted
+      costHealth.weakReverted = !!picked.weakReverted
+      costHealth.avgCny = Math.round(v.avgCny * 1000) / 1000
+      costHealth.sampled = v.sampled
+      costHealth.alerted = !!v.alert
+      costHealth.level = v.level || null
+      if (v.alert) {
+        costHealth.lastAlertAt = costHealth.at
+        costHealth.lastAlertCny = costHealth.avgCny
+        costHealth.lastAlertLevel = costHealth.level
+      }
+    } catch {}
     if (v.alert) {
-      const key = `${sid}:${turn}:${v.level}`
-      if (!costAlerted.has(key)) {
-        costAlerted.add(key)
+      // 2026-11-30 master 定：告警太频繁、每条都要触发一轮模型，改成冷却——
+      // 同一会话同一档位 60 分钟只发一次（原来是每轮一次）。
+      const key = `${sid}:${v.level}`
+      const lastAt = costAlerted.get(key) || 0
+      if (now - lastAt >= 60 * 60 * 1000) {
+        costAlerted.set(key, now)
         if (costAlerted.size > 200) costAlerted.clear()
         try {
           void pushAlert({ workspace, inboxDir: P.inbox, agents: agentsRef, text: v.text, sessionId: sid })
         } catch (e) { warn(`费用告警推送失败：${e?.message || e}`) }
-        appendLog(P.log, `费用告警（${v.level}）：最近 ${v.sampled} 轮平均 ${fmtCny(v.avgCny)}/轮`)
+        const amount = v.sampled === 1 ? `本轮花费 ${fmtCny(v.avgCny)}` : `最近 ${v.sampled} 轮平均 ${fmtCny(v.avgCny)}/轮`
+        appendLog(P.log, `费用告警（${v.level}）：${amount}${v.subNote || ''}`)
+        // 报一条事件给联想插件；因/果/标签由它的规则表决定。
+        void (async () => {
+          try {
+            const { recordEvent } = await import('../../lib/causal-client.mjs')
+            await recordEvent({
+              kind: v.level === 'context' ? 'alert.ctx' : 'alert.cost',
+              title: `最近 ${v.sampled} 轮平均 ${fmtCny(v.avgCny)}/轮`,
+              source: `ctx-alert:${sid}`,
+            })
+          } catch {}
+        })()
       }
     }
     try {
@@ -160,6 +261,9 @@ export function apply(ctx = {}) {
           rounds: v.sampled, avgCny: Math.round(v.avgCny * 1000) / 1000,
           avgCalls: Math.round(v.avgCalls * 10) / 10, pct,
           threshold: cc.thresholdCny, level: v.level || null, alerted: !!v.alert,
+          subagentRatio: picked.totalCost > 0 ? Math.round((Number(picked.droppedCost) / picked.totalCost) * 1000) / 1000 : null,
+          droppedCost: Math.round((Number(picked.droppedCost) || 0) * 1000) / 1000,
+          reverted: !!picked.reverted,
           chain: v.chain,
         }, null, 2), 'utf8')
       }

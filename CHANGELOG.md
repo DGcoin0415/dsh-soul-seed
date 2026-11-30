@@ -1,3 +1,11 @@
+# v0.19.1（2026-11-30）
+- 插件全量覆盖到本机最新（13 个自研）
+- dsh-yuyu-world：规矩合并去重，新增「先看自己几样」「说了就当场做」「派活规矩」「推送处理」
+- dsh-ctx-alert：告警按单轮算、压不动才喊、发告警写压缩标记
+- dsh-slim-context：修闲置归档占位 sourceEventSeqs 漏影子节点；折叠按正文百分比
+- dsh-memory-index：因果规则表 + 跨插件打标接口
+- dsh-agent-watch：规矩也注入子代理
+
 # CHANGELOG
 
 ## 0.19.0 — 2026-11-29

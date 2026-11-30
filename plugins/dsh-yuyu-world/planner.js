@@ -66,7 +66,7 @@ export const DEFAULT_PLANNER_CONFIG = {
   // 睡觉硬边界：任何条目结束时间都不能晚于 sleepAt - homeBufferMin
   sleepAt: '23:00',
   // 早上起床就能推（社交事件推送用；排程本身从「现在」算）
-  dayStart: '07:00',
+  dayStart: '08:30',
   // 到店缓冲：截止 = 关门 - 路程 - bufferMin
   bufferMin: 10,
   // 收尾回家缓冲：最晚结束 = sleepAt - homeBufferMin
@@ -381,6 +381,9 @@ export function computePlan({ nowMs = Date.now(), tasks = [], business = {}, con
   const dateKey = bjDateKey(nowMs)
   const nowMin = clockMinutes(nowMs)
   const sleepMin = parseHHMM(cfg.sleepAt) == null ? 23 * 60 : parseHHMM(cfg.sleepAt)
+  const dayStartMin = parseHHMM(cfg.dayStart) == null ? 7 * 60 : parseHHMM(cfg.dayStart)
+  // 排程锚点：凌晨生成也不往夜里排活，最早从 dayStart 起（2026-11-30 master 定）
+  const anchorMin = Math.max(nowMin, dayStartMin)
   const hardEnd = sleepMin - cfg.homeBufferMin
   const dropped = []
   const socialMemo = []
@@ -409,7 +412,7 @@ export function computePlan({ nowMs = Date.now(), tasks = [], business = {}, con
   pending.sort(scheduleSort)
 
   const items = []
-  let cursor = nowMin
+  let cursor = anchorMin
 
   for (const p of pending) {
     const t = p.task
@@ -418,11 +421,11 @@ export function computePlan({ nowMs = Date.now(), tasks = [], business = {}, con
       continue
     }
     // 现在出发都赶不上关门前到店 → 直接裁掉
-    if (p.closesMin != null && nowMin + p.travelMin + cfg.bufferMin > p.closesMin) {
+    if (p.closesMin != null && anchorMin + p.travelMin + cfg.bufferMin > p.closesMin) {
       dropped.push({ ...t, reason: `今天来不及，留明天（${minToClock(p.closesMin)} 关门）` })
       continue
     }
-    const startMin = Math.max(cursor, nowMin)
+    const startMin = Math.max(cursor, anchorMin)
     const arriveMin = startMin + p.travelMin
     // 关门时间截断：干活时间不超过关门点
     let estimateMin = p.estimateMin
@@ -468,13 +471,14 @@ export function computePlan({ nowMs = Date.now(), tasks = [], business = {}, con
   items.sort((a, b) => a.startMin - b.startMin)
 
   // ---- 空档填 filler（跑外卖 / 打零工）
-  const fillerItems = fillGaps({ items, nowMin, hardEnd, cfg, business })
+  const fillerItems = fillGaps({ items, nowMin: anchorMin, hardEnd, cfg, business })
   const all = items.concat(fillerItems).sort((a, b) => a.startMin - b.startMin)
 
   const plan = {
     version: 1,
     date: dateKey,
     nowMin,
+    anchorMin,
     sleepMin,
     hardEnd,
     items: all,
@@ -571,7 +575,7 @@ export function buildPlanText(plan) {
   const items = Array.isArray(p.items) ? p.items : []
   const dropped = Array.isArray(p.dropped) ? p.dropped : []
   const lines = []
-  lines.push(`【鱼的世界·今日日程 ${p.date || ''}】现在 ${minToClock(p.nowMin)}；${minToClock(p.sleepMin)} 睡觉（硬边界），最晚 ${minToClock(p.hardEnd)} 收工回家`)
+  lines.push(`【鱼的世界·今日日程 ${p.date || ''}】现在 ${minToClock(p.nowMin)}；从 ${minToClock(p.anchorMin ?? p.nowMin)} 起排；${minToClock(p.sleepMin)} 睡觉（硬边界），最晚 ${minToClock(p.hardEnd)} 收工回家`)
   if (!items.length) lines.push('- 今天没有排到能办的条目')
   for (const it of items) lines.push(`- ${itemLine(it, cfg)}`)
   if (dropped.length) {

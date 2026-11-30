@@ -103,6 +103,51 @@ function toolCallIds(message) {
 }
 
 /**
+ * 配对闸：折叠区间里每个 tool/result 必须有同 callId 的 assistant tool-call 在区间内；
+ * 区间内的 assistant tool-call 也必须在本区间内拿得到全部结果。
+ * 迟到的重复结果、被水位线切开的半对，一律剔出折叠区间、原位留着，绝不单独折结果。
+ * @returns {{runs:Array<{start:number,end:number,count:number}>, skipped:number}}
+ */
+export function pairedRunSegments(runs, entries) {
+  const out = []
+  let skipped = 0
+  for (const run of Array.isArray(runs) ? runs : []) {
+    const callIdx = new Map()
+    const resultIdx = new Map()
+    for (let i = run.start; i <= run.end; i++) {
+      const m = entries[i]?.message
+      if (m?.role === 'assistant') {
+        const ids = toolCallIds(m)
+        if (ids.length) callIdx.set(i, ids)
+      } else if (m?.role === 'tool') {
+        const id = String(m.toolCallId || '')
+        if (id) resultIdx.set(i, id)
+      }
+    }
+    const resultIds = new Set(resultIdx.values())
+    const complete = new Set()
+    for (const [i, ids] of callIdx) if (ids.every(id => resultIds.has(id))) complete.add(i)
+    const keep = new Set(complete)
+    for (const [i, id] of resultIdx) {
+      for (const [ci, ids] of callIdx) {
+        if (complete.has(ci) && ids.includes(id)) { keep.add(i); break }
+      }
+    }
+    let start = -1
+    for (let i = run.start; i <= run.end + 1; i++) {
+      const ok = i <= run.end && keep.has(i)
+      if (ok && start < 0) start = i
+      if (!ok && start >= 0) {
+        out.push({ start, end: i - 1, count: i - start })
+        start = -1
+      }
+    }
+    skipped += (run.end - run.start + 1) - keep.size
+  }
+  return { runs: out, skipped }
+}
+
+/**
  * 算一遍闲置归档方案。
  *
  * 规则：
@@ -650,6 +695,16 @@ export function createIdleArchive(ctx = {}, config = {}, deps = {}) {
       return { applied: 0, archived: 0, savedChars: 0, maxSeq: -1, blockedByTemplate: true }
     }
     runs = safeRuns
+    // 写回前再验一次配对：freshRuns 按水位线切过一刀，可能把调用和结果切成两半。
+    // 凑不成对的条目原位留着，只折配好的段；宁可少腾一点，也不写出「有调用没结果」的折叠。
+    const paired = pairedRunSegments(runs, entries)
+    runs = paired.runs
+    if (paired.skipped > 0) {
+      ctx.logger?.info?.(`[slim-context] 闲置归档配对闸：${paired.skipped} 条调用/结果凑不成对，原位保留不折`)
+    }
+    if (runs.length === 0) {
+      return { applied: 0, archived: 0, savedChars: 0, maxSeq: -1, blockedByPairing: true }
+    }
     const fileName = dropFileName(cfg.archiveDir)
     const droppedEntries = []
     for (const run of runs) {
@@ -681,11 +736,21 @@ export function createIdleArchive(ctx = {}, config = {}, deps = {}) {
     for (const entry of droppedEntries) if (Number(entry.seq) > maxSeq) maxSeq = Number(entry.seq)
     for (const run of runs) {
       const droppedMessages = []
-      const seqs = []
-      for (let i = run.start; i <= run.end; i++) {
-        droppedMessages.push(entries[i].message)
-        seqs.push(entries[i].seq)
+      const startSeq = Number(entries[run.start].seq)
+      const endSeq = Number(entries[run.end].seq)
+      // sourceEventSeqs 必须覆盖被影子掉的全部 surface 节点：不能只用 entries 里看得见的那些，
+      // 有些节点（比如之前折叠留下的）还在 surface 里但 deriveEventMessage 跳过了，漏一个就整条写不进。
+      const nodes = Array.isArray(session.surface?.nodes) ? [...session.surface.nodes].map(Number) : []
+      const i0 = nodes.indexOf(startSeq)
+      const i1 = nodes.indexOf(endSeq)
+      let seqs
+      if (i0 >= 0 && i1 >= i0) {
+        seqs = nodes.slice(i0, i1 + 1)
+      } else {
+        seqs = []
+        for (let i = run.start; i <= run.end; i++) seqs.push(Number(entries[i].seq))
       }
+      for (let i = run.start; i <= run.end; i++) droppedMessages.push(entries[i].message)
       const parts = []
       if (cfg.placeholder !== false) parts.push(buildPlaceholder(droppedMessages, fileName))
       if (cfg.toolDigest !== false) parts.push(...buildToolDigest(droppedMessages))
@@ -696,7 +761,7 @@ export function createIdleArchive(ctx = {}, config = {}, deps = {}) {
         // 而且只能在 step 开着的时候写；不在 step 里就排队，等下一步开头再落盘。
         // 返回值 false = 只排了队、还没落盘，不能算 applied。
         const at = currentTurnStep(entries)
-        const op = { op: 'replace', startSeq: entries[run.start].seq, endSeq: entries[run.end].seq }
+        const op = { op: 'replace', startSeq, endSeq }
         const written = appender.append(session, 'developer/message', { turn: at.turn, step: at.step, message: replacement }, {
           surfaceOp: op,
           sourceEventSeqs: seqs,

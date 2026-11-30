@@ -69,3 +69,20 @@ $env:ELECTRON_RUN_AS_NODE='1'
 - 闲置时间来源：显式时间戳 → 当前轮之前最后一条事件时间 → 上次 pre-step → 会话文件 mtime；DSH 重启后第一次开口可能判断不出闲置，要等下一段。
 - 状态文件按会话记，最多留 80 个会话（`idleMaxSessions`）。
 - 改 `cordis.patch.yml` 需要重载 profile / 重启 DSH 才生效。
+
+
+## 对话轮次折叠（2026-11-30 加）
+
+- 起折线看**正文**占用，不看总占用：`foldTriggerPct` 默认 70（`pctExcludeTemplate: true` 时已扣掉
+  每轮固定注入模板——根页/说话规矩/人设卡/记忆）。平台压不动、正文撞到 `foldAbsolutePct`（默认 72%）
+  时，即使还没见过平台压缩也接着折叠。
+- 选择：从 seq 最小的旧轮开始折，一直折到剩余正文 ≤ `foldKeepOldestPct`（默认 40%）或 `foldMaxRounds`
+  （默认 8）封顶；永远保留最近 `keepRecentRounds`（默认 8）轮和最后一条 user；跳过 system / 注入块 /
+  占位 / 工具消息。日志写「折掉旧边 X 轮、正文 Y% → Z%」。
+- 归档：每轮产出 8 块文档（口径见 `FILTER-RULES.md`，规则式与模型共用），写到
+  `<archiveDir>/folds/YYYYMMDD/fold-<sid>-<seqStart>-<seqEnd>.md`；原文全量另存同名 `.raw.md`，一条不丢。
+- 主会话：被折叠的整段替换成一张短卡片（上限 `foldCardMaxChars`=600），带归档路径 + 3–5 条关键结论。
+- 索引：`shared/折叠.md` 追加一条节点（摘要 / 关键词 / 关键结论 / 原文路径），复用 `folds.appendFoldNode`。
+- 默认 `allowModelSummary=false`：不调模型、不联网、不花钱；打开也只留接口，本次未实现。
+- 自测：`node selftest-fold-archive.mjs`（11 项）；真实会话只读核验：`node _realfold-check.mjs [会话文件] [占用%]`。
+- 文件：`lib/fold-rounds.mjs`（新增）、`lib/folds.mjs`（节点支持自定义正文）、`lib/safe-append.mjs`（补写失败落插件日志）、`index.js`（装配）、`cordis.patch.yml`（配置）。

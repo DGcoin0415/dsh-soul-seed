@@ -268,7 +268,7 @@ export function appendFoldNode({
 
 export function appendFold({
   workspace = '', sessionId = '', handoffText = '', at = Date.now(),
-  seq = 0, sessionFile = '', config = {}, logFile = '', log = null,
+  seq = 0, sessionFile = '', config = {}, logFile = '', log = null, nodeText = '',
 } = {}) {
   let paths = null
   try {
@@ -277,7 +277,9 @@ export function appendFold({
     const logPath = logFile || paths.logFile
     if (!cfg.foldOnCompress) return { ok: true, appended: false, reason: 'foldOnCompress=false' }
     const sid = shortSessionId(sessionId)
-    if (!String(handoffText || '').trim()) return { ok: false, reason: '交接正文为空，不写节点', file: paths.foldFile }
+    if (!String(handoffText || '').trim() && !String(nodeText || '').trim()) {
+      return { ok: false, reason: '交接正文为空，不写节点', file: paths.foldFile }
+    }
     const stamp = foldStamp(at)
     if (!stamp) return { ok: false, reason: '时间戳无效', file: paths.foldFile }
 
@@ -295,7 +297,10 @@ export function appendFold({
     }
 
     const nextSeq = Number(seq) > 0 ? Number(seq) : maxFoldSeq(existing, sid) + 1
-    const node = buildFoldNode({ sessionId, handoffText, at, seq: nextSeq, sessionFile, config: cfg })
+    // nodeText 给了就用（折叠轮次用「折叠第 N 次」的头 + 自定义正文），否则走交接摘要那套
+    const node = String(nodeText || '').trim()
+      ? `- [${stamp}] 会话 ${sid}｜折叠第 ${nextSeq} 次\n${String(nodeText).replace(/\s+$/, '')}`
+      : buildFoldNode({ sessionId, handoffText, at, seq: nextSeq, sessionFile, config: cfg })
 
     if (!existing) {
       fs.writeFileSync(paths.foldFile, FOLD_HEADER.replace(/\n$/, '') + '\n', 'utf8')

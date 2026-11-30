@@ -8,6 +8,7 @@
  * 所有写都是原子写（tmp + rename），写失败不抛，绝不影响会话。
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 
@@ -66,6 +67,30 @@ export function appendLog(logFile, line) {
     fs.mkdirSync(path.dirname(logFile), { recursive: true })
     fs.appendFileSync(logFile, `${beijingStamp().full} ${line}\n`, 'utf8')
   } catch {}
+}
+
+/** 压缩联动标记：默认 ~/.dsh/slim-context/compress-now.json，可用 DSH_SLIM_COMPRESS_NOW 覆盖。 */
+export function compressNowPath() {
+  const override = process.env.DSH_SLIM_COMPRESS_NOW
+  if (override) return path.resolve(override)
+  const home = process.env.HOME || process.env.USERPROFILE || os.homedir()
+  return path.join(home, '.dsh', 'slim-context', 'compress-now.json')
+}
+
+/**
+ * 告警一响就写这个标记，让 dsh-slim-context 不用等自己的阈值、强制折一轮。
+ * 写失败不抛、不影响告警，调用方只记日志。
+ */
+export function writeCompressNow({ pct, level, reason = 'ctx-alert', at = new Date() } = {}) {
+  const file = compressNowPath()
+  const payload = {
+    at: at.toISOString(),
+    reason,
+    pct: Math.round((Number(pct) || 0) * 10) / 10,
+    level,
+  }
+  if (atomicWriteJson(file, payload)) return { ok: true, file, payload }
+  return { ok: false, file, error: 'atomic write failed' }
 }
 
 /** 追加一条到 shared/历史/<当月>.md（只追加，不改别的）。 */

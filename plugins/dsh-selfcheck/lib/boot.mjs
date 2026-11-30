@@ -107,17 +107,15 @@ function checkPermission(dir) {
   return { ok: resultOk, text: resultText }
 }
 
+export function checkPluginsForTest(plugins) { return checkPlugins(plugins) }
+
 function checkPlugins(plugins) {
   const missing = []
   const loaded = []
   for (const name of plugins) {
-    // 符号链接和 junction 都用 lstat + stat 兜住
+    // 一律 statSync（跟穿 junction / symlink）；lstat 看到的是链接本身，会被误判成「不是目录」。
     let st = null
-    try { st = fs.lstatSync(path.join(PROFILE_NM, name)) } catch { st = null }
-    if (!st) {
-      // 再试真实路径（junction 可能 lstat 正常，但留着兜底）
-      try { st = fs.statSync(path.join(PROFILE_NM, name)) } catch { st = null }
-    }
+    try { st = fs.statSync(path.join(PROFILE_NM, name)) } catch { st = null }
     if (!st || !st.isDirectory()) {
       missing.push(name)
       continue

@@ -77,12 +77,29 @@
         toolBatchMinChars: 30000       # 或工具输出累计够多少字也动手；0 = 只按次数
         toolBatchKeep: 3               # 最近几对「tool-call + 结果」完整保留
 
+        # ---------------- 对话轮次折叠（lib/fold-rounds.mjs，2026-11-30 master 定） ----------------
+        # 顺序：平台 compact 永远在前；平台压过至少一次、占用仍 ≥ foldTriggerPct 才折叠；
+        # 平台压不动、占用撞到 foldAbsolutePct 时，即使还没见过平台压缩也接着折叠。
+        # 每轮产出一份 8 块归档文档（FILTER-RULES.md，规则式与模型共用），原文另存全量，
+        # 主会话原位换成一张短卡片；shared/折叠.md 追加一条节点。默认不调模型。
+        enableFoldRounds: true       # 对话轮次折叠总开关
+        foldTriggerPct: 70           # 对话正文 ≥ 这个百分比才折叠（扣掉固定注入模板）
+        foldKeepOldestPct: 40        # 折完只留最新 40% 正文，旧边折掉 60%
+        foldTargetPct: 40            # 一次折到 40% 以下就停，别砍太狠（foldKeepOldestPct 的兼容别名）
+        keepRecentRounds: 8          # 永远保留最近 8 轮 + 最后一条 user
+        foldMaxRounds: 8             # 一次最多折 8 轮
+        foldMaxSentences: 8          # 每轮最多留 8 句关键句
+        foldCardMaxChars: 600        # 折叠卡片正文上限
+        foldAbsolutePct: 72          # 平台压不动的绝对线
+        allowModelSummary: false     # 默认 false：全程本地、不调模型、不联网、不花钱
+
         # ---------------- 测量（lib/meter.mjs） ----------------
         windowTokens: 1048576     # 窗口 token；会话里有 request/context 时优先用会话的
         sessionsRoot: ''          # 空 = ~/.dsh/sessions
         meterFileTtlMs: 20000
         meterWindowTtlMs: 60000
         meterHistoryTtlMs: 60000
+        pctExcludeTemplate: true  # true = 百分比扣掉每轮固定注入模板（根页/说话规矩/人设卡/记忆），只算对话正文
 
         # ---------------- 交接（lib/handoff.mjs） ----------------
         # 旧的 60% 起每 5% 分档逻辑和 state/handoff-buckets.json 已删；

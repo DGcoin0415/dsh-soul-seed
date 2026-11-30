@@ -36,6 +36,18 @@ const FAKE = `# 运维与细节
 ## 机器上的关键路径
 
 - 这一节的东西不算轨道
+
+## 硬约束（插件每轮注入，别手改格式）
+
+> 说明行和引用块不算条目，只收「- 」开头的。
+
+- 删/挪文件前先查「清盘能挪 / 不能动」那条：只挪纯数据。
+- 推仓库、发 npm、装卸插件，一律先 track show 照站走，不凭记性现摸。
+- 翻身先问 master，他点头才跑 fanshen.ps1。
+
+## 最后一个小节（边界：硬约束到这里就停）
+
+- 这一节不能混进硬约束
 `
 
 fs.mkdirSync(path.dirname(trackPath), { recursive: true })
@@ -153,6 +165,47 @@ check('health：条数、文件在、最近一次 log 时间', () => {
   assert.equal(h.tracks, 3)
   assert.equal(h.exists, true)
   assert.match(String(h.lastLog), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/)
+})
+
+check('硬约束：只抽「- 」行，不碰引用块和下一小节；超长截断加 …', () => {
+  const full = tracks.hardRulesPrompt()
+  assert.ok(full.startsWith('## 硬约束（每轮必看）'), '要有标题')
+  assert.equal(full, '## 硬约束（每轮必看）\n\n- 删/挪文件前先查「清盘能挪 / 不能动」那条：只挪纯数据。\n- 推仓库、发 npm、装卸插件，一律先 track show 照站走，不凭记性现摸。\n- 翻身先问 master，他点头才跑 fanshen.ps1。')
+  assert.ok(!full.includes('说明行和引用块'), '引用块不能混进来')
+  assert.ok(!full.includes('这一节不能混进硬约束'), '下一小节不能混进来')
+
+  const r = tracks.readHardRules({ maxChars: 40 })
+  assert.equal(r.ok, true, r.error)
+  assert.equal(r.count, 3, '行数按「- 」行算')
+  assert.equal(r.truncated, true, '超过 40 字符要截断')
+  assert.ok(r.chars <= 40, `截断后不超过上限，实际 ${r.chars}`)
+  assert.ok(r.text.endsWith('…'), '截断末尾要有 …')
+
+  const p = tracks.hardRulesPrompt({ maxChars: 40 })
+  assert.ok(p.length <= 40, `整段（含标题）不超过上限，实际 ${p.length}`)
+  assert.ok(p.startsWith('## 硬约束（每轮必看）'), '整段要带标题')
+  assert.ok(p.endsWith('…'), '整段截断末尾要有 …')
+})
+
+check('硬约束：文件缺失不抛、不注入（不返回空标题）', () => {
+  const saved = process.env.DSH_TRACK_FILE
+  process.env.DSH_TRACK_FILE = path.join(tmp, '没有这个文件.md')
+  try {
+    let r
+    let p
+    assert.doesNotThrow(() => {
+      r = tracks.readHardRules()
+      p = tracks.hardRulesPrompt()
+    })
+    assert.equal(r.ok, false)
+    assert.equal(r.count, 0)
+    assert.equal(r.text, '')
+    assert.equal(p, '', '读不到就返回空串，绝不注入空标题')
+  } finally {
+    process.env.DSH_TRACK_FILE = saved
+  }
+  // 恢复后还能正常读到
+  assert.ok(tracks.hardRulesPrompt().includes('翻身先问 master'))
 })
 
 check('run()：统一入口按 action 分发，未知 action 不抛', () => {

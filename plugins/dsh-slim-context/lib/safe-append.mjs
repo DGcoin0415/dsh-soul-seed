@@ -22,6 +22,8 @@
  *
  * 排队期间进程要是没了，这批裁剪只是没落盘（下次占用还会再裁），不会再写坏日志。
  */
+import fs from 'node:fs'
+import path from 'node:path'
 
 /** 同一段内容的占位是确定性的（id 由文案 hash 出来），用它去重，免得补写失败后每轮重排一遍。 */
 function queueKey(type, data, writeOpts) {
@@ -39,19 +41,34 @@ function queueKey(type, data, writeOpts) {
 
 export function installSafeAppend(ctx = {}, opts = {}) {
   const tag = opts.tag || 'slim-context'
+  const logFile = opts.logFile || ''
   const open = new Map()        // sessionId -> {turn, step}：当前打开的步
   const queues = new Map()      // sessionId -> [{type, data, opts}]
   const flushing = new Set()    // 已经排了 microtask、还没跑的 sessionId
   // 会话对象登记表：session/event 回调里可能只给字符串 id，补写时需要真正的 session 对象
   const sessions = new Map()    // sessionId -> session
-  const stats = { queued: 0, flushed: 0, inline: 0, failed: 0, requeued: 0, deduped: 0, deferred: 0 }
+  const stats = { queued: 0, flushed: 0, inline: 0, failed: 0, requeued: 0, deduped: 0, deferred: 0, dropped: 0 }
 
-  // 2026-11-29 修复：DSH 的 session/event 回调里第一个参数可能是字符串 id，
-  // 不一定是对象。以前只取 session.id，字符串时得到空串，open/queues 全挂到 ''，
-  // 补写永远找不到「当前打开的步」→ 日志里就是「归档 0 条、腾出约 0 字」。
+  /** 2026-11-30：失败必须留下证据。以前只打 ctx.logger（不落插件日志），队列一直涨却查不到原因。 */
+  function log(text) {
+    try { ctx.logger?.warn?.(`[${tag}] ${text}`) } catch {}
+    try {
+      if (!logFile) return
+      fs.mkdirSync(path.dirname(logFile), { recursive: true })
+      fs.appendFileSync(logFile, `${new Date().toISOString()} [${tag}] ${text}\n`, 'utf8')
+    } catch { /* 日志写不了不影响主流程 */ }
+  }
+
+  // 2026-11-29 修复：DSH 的 session/event 回调里第一个参数是 **session 对象**（dsh-session/src/index.ts
+  // commit(): callbackArgs = [this, event]），不是字符串；对象上的 id 是 getter（session.id）。
+  // 2026-11-30 补：再兜一层 session.header.id（dsh-acp 就是读 session.header.id），
+  // 免得哪天 getter 改名，open/queues 全挂到空串上 → 队列永远不清。
   const sidOf = (session) => {
     if (typeof session === 'string') return session
-    if (session && typeof session.id === 'string') return session.id
+    if (session && typeof session.id === 'string' && session.id) return session.id
+    if (session && session.header && typeof session.header.id === 'string' && session.header.id) {
+      return session.header.id
+    }
     return ''
   }
 
@@ -82,11 +99,12 @@ export function installSafeAppend(ctx = {}, opts = {}) {
         // 不许丢：这条留在队首，下一次 step/start 再试
         stats.failed += 1
         stats.requeued += 1
-        ctx.logger?.warn?.(`[${tag}] 补写占位失败，记录留在队首等下一步重试：${error?.message ?? error}`)
+        log(`补写占位失败，记录留在队首等下一步重试（第 ${stats.failed} 次）：${error?.message ?? error}`)
         break
       }
     }
     stats.flushed += done
+    if (done > 0) log(`step/start 补写成功 ${done} 条（累计 ${stats.flushed} 条）`) // 2026-11-30：成功也留证
     if (q.length === 0) queues.delete(id)
     return done
   }
@@ -107,7 +125,7 @@ export function installSafeAppend(ctx = {}, opts = {}) {
       } catch (error) {
         // flush 自己已经吞掉逐条错误；这里只兜底，别让异常冒进 microtask
         stats.failed += 1
-        ctx.logger?.warn?.(`[${tag}] 补写任务失败：${error?.message ?? error}`)
+        log(`补写任务失败：${error?.message ?? error}`)
       }
     }
     if (typeof queueMicrotask === 'function') queueMicrotask(run)
@@ -139,7 +157,7 @@ export function installSafeAppend(ctx = {}, opts = {}) {
         const queue = q || []
         queue.unshift({ type, data, opts: writeOpts })
         queues.set(id, queue)
-        ctx.logger?.warn?.(`[${tag}] 步内写入失败，记录放进队首等补写：${error?.message ?? error}`)
+        log(`步内写入失败，记录放进队首等补写：${error?.message ?? error}`)
         return false
       }
     }
@@ -168,8 +186,14 @@ export function installSafeAppend(ctx = {}, opts = {}) {
         }
         return
       }
-      if (type === 'step/end' || type === 'turn/start' || type === 'turn/end') {
+      if (type === 'step/end' || type === 'turn/end') {
         open.delete(sidOf(session))
+        return
+      }
+      // 2026-11-30：有的回合先发 turn/start 再发 step/start；turn/start 也排一次补写，
+      // 免得只在 step/start 时补（漏了就整轮都卡在队里）。
+      if (type === 'turn/start') {
+        scheduleFlush(session)
       }
     })
   } catch (error) {

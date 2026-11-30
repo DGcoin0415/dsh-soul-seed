@@ -26,6 +26,10 @@ import { installSafeAppend } from './lib/safe-append.mjs'
 import { METER_DEFAULTS, createMeter } from './lib/meter.mjs'
 import { HANDOFF_DEFAULTS, installHandoff, buildHandoffText } from './lib/handoff.mjs'
 import { FOLD_DEFAULTS, appendFoldNode, searchFolds, healthFold } from './lib/folds.mjs'
+import {
+  FOLD_ROUNDS_DEFAULTS, normalizeFoldRounds, planFoldRounds, installFoldRounds,
+  renderArchiveDoc, renderCard, writeFoldArchive, healthFoldRounds,
+} from './lib/fold-rounds.mjs'
 import { BOOT_DEFAULTS, installBoot, buildBrief } from './lib/boot.mjs'
 import { ALARM_DEFAULTS, installAlarm, alarmPaths } from './lib/alarm.mjs'
 import {
@@ -70,6 +74,12 @@ export {
   appendFoldNode,
   searchFolds,
   healthFold,
+  normalizeFoldRounds,
+  planFoldRounds,
+  renderArchiveDoc,
+  renderCard,
+  writeFoldArchive,
+  healthFoldRounds,
   buildBrief,
   alarmPaths,
 }
@@ -93,6 +103,7 @@ export function resolveConfig(config = {}) {
     ...METER_DEFAULTS,
     ...HANDOFF_DEFAULTS,
     ...FOLD_DEFAULTS,
+    ...FOLD_ROUNDS_DEFAULTS,
     ...BOOT_DEFAULTS,
     ...ALARM_DEFAULTS,
     ...src,
@@ -157,6 +168,7 @@ export function health(config = {}) {
   const out = {
     ok: false, foldFile: '', foldNodes: 0, lastFoldAt: '', lastWriteAt: '',
     searchable: false, files: 0, note: '',
+    foldRounds: null,
   }
   try {
     const cfg = resolveConfig(config)
@@ -164,6 +176,11 @@ export function health(config = {}) {
     const fold = healthFold({ workspace: cfg.workspaceExplicit ? cfg.workspace : '', config: cfg })
     Object.assign(out, fold || {})
     out.ok = Boolean(fold && fold.ok)
+    try {
+      out.foldRounds = healthFoldRounds({ config: cfg })
+    } catch (e) {
+      out.note = `折叠轮次 health 失败：${String(e?.message || e)}`
+    }
   } catch (e) {
     out.note = `health 失败：${String(e?.message || e)}`
   }
@@ -192,7 +209,7 @@ export function apply(ctx = {}, config = {}) {
   }
 
   // 写会话日志的唯一入口：只在实际开着的 step 里写，没开着的步就排队等 step/start 补写
-  const appender = installSafeAppend(ctx, { tag: 'slim-context' })
+  const appender = installSafeAppend(ctx, { tag: 'slim-context', logFile: path.join(cfg.archiveDir, 'slim-context.log') })
   modules.appender = appender
 
   // 交接只跟着归档/压缩走：先建 writer，再把它交给 idle / trim
@@ -211,6 +228,13 @@ export function apply(ctx = {}, config = {}) {
 
   if (cfg.enableTrim) modules.trim = installTrim(ctx, cfg, { meter, handoff, idle, appender })
   else if (idle) installIdleArchive(ctx, cfg, { handoff, idle, appender })
+  // 对话轮次折叠：平台 compact 之后还压不下去时接上（2026-11-30 master 定）
+  if (cfg.enableFoldRounds !== false) {
+    modules.foldRounds = installFoldRounds(ctx, cfg, {
+      meter, appender, appendFold: appendFoldNode, workspace: cfg.workspaceExplicit ? cfg.workspace : '',
+      logFile: path.join(cfg.archiveDir, 'slim-context.log'),
+    })
+  }
   if (cfg.enableBoot) modules.boot = installBoot(ctx, cfg)
   if (cfg.enableAlarm) modules.alarm = installAlarm(ctx, cfg, { meter })
 
