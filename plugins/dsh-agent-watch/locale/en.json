@@ -1,7 +1,0 @@
-{
-  "meta": {
-    "title": "Subagent watchdog",
-    "description": "Checks subagents spawned by each session every two minutes; running past the slow threshold only reminds the parent to confirm the child is still making progress (slow is not stuck), and it injects the subagent rules (take over, verify feedback, slow is not stuck) on the first turn.",
-    "detail": "docs/DETAIL.md"
-  }
-}

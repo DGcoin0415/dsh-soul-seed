@@ -1,4 +1,0 @@
-# dsh-intent-map bundle patch：一条 insert，id 用短名，name 用包名
-- insert:
-    - id: intent-map
-      name: 'dsh-intent-map'
