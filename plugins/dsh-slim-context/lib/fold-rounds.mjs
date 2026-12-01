@@ -18,7 +18,33 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { classify, messageChars, PLUGIN_SOURCE_KIND } from './plan.mjs'
+
+/**
+ * 找 causal-client.mjs（联想插件的边库客户端）。
+ * 源码副本装在 ~/.dsh/plugins/<name>/lib，运行副本装在
+ * ~/.dsh/profiles/<profile>/node_modules/<name>/lib —— 两者层数不同，
+ * 写死一个相对路径必然有一边找不到（2026-11-30 实测就是这条把因果标签静默废掉的）。
+ * 按候选路径依次找，找不到返回 null，让调用处记日志，别再静默吞掉。
+ */
+function causalClientUrl() {
+  let here = null
+  try { here = path.dirname(fileURLToPath(import.meta.url)) } catch {}
+  const cands = [
+    process.env.DSH_CAUSAL_CLIENT_PATH,
+    // 源码副本：~/.dsh/plugins/<name>/lib → ~/.dsh/lib
+    here && path.resolve(here, '../../../lib/causal-client.mjs'),
+    // 运行副本：~/.dsh/profiles/<profile>/node_modules/<name>/lib → ~/.dsh/lib
+    here && path.resolve(here, '../../../../../lib/causal-client.mjs'),
+    // 兜底：按 home 直接拼，不依赖层数
+    path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'lib', 'causal-client.mjs'),
+  ].filter(Boolean)
+  for (const c of cands) {
+    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch {}
+  }
+  return null
+}
 import { extractKeywords } from './folds.mjs'
 import { makePlaceholderMessage, readSurface } from './surface.mjs'
 
@@ -659,13 +685,46 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
       return out
     }
     // 报一条事件给联想插件；因/果/标签由它的规则表决定（这里只说「发生了什么」）。
+    // 再把被剔除的消息过一遍本地因果规则，抽到的「因→果」直接落成边（2026-11-30 master 定）。
     void (async () => {
       try {
-        const { recordEvent } = await import('../../../lib/causal-client.mjs')
+        const clientUrl = causalClientUrl()
+        if (!clientUrl) throw new Error('找不到 causal-client.mjs（候选路径都不存在）')
+        const { recordEvent, recordEdge } = await import(clientUrl)
         const n = plan.selected.length
         const range = `${plan.selected[0].seqStart}..${plan.selected[plan.selected.length - 1].seqEnd}`
         await recordEvent({ kind: 'slim.archive', title: `剔除归档 ${n} 组（seq ${range}）`, source: `slim-context:${session.id || ''}` })
-      } catch {}
+        if (cfg.causalTags !== false) {
+          try {
+            const { extractCausalPairs } = await import('./causal-tags.mjs')
+            const from = plan.selected[0].startIdx
+            const to = plan.selected[plan.selected.length - 1].endIdx
+            const picked = []
+            for (let i = from; i <= to; i += 1) {
+              const row = entries[i]
+              if (!row) continue
+              const msg = row.message ?? row.msg ?? row
+              picked.push({ seq: Number(row.seq), text: typeof msg === 'string' ? msg : '', content: msg && typeof msg === 'object' ? msg.content : undefined })
+            }
+            const pairs = extractCausalPairs(picked, { maxPairs: 8 })
+            for (const p of pairs) {
+              await recordEdge({
+                cause: p.cause,
+                effect: p.effect,
+                tags: [...p.tags, 'slim.archive'],
+                source: `slim-context:${session.id || ''}#${written.file || ''}#seq${p.seq}`,
+              })
+            }
+            stats.causalEdges = Number(stats.causalEdges || 0) + pairs.length
+            if (pairs.length > 0) log(`因果标签：抽出 ${pairs.length} 条边（seq ${range}）`)
+          } catch (error) {
+            log(`因果标签抽取失败（不影响归档）：${error?.message || error}`)
+          }
+        }
+      } catch (error) {
+        // 别静默：之前这里吞掉异常，导致因果标签一条没写还查不出来（2026-11-30 修）
+        log(`因果边库没接上（不影响归档）：${error?.message || error}`)
+      }
     })()
     const cardText = renderCard({ plan, file: written.file, rawFile: written.rawFile, config: cfg })
     const card = makePlaceholderMessage(cardText)

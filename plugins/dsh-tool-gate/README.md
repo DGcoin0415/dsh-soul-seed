@@ -16,6 +16,13 @@
 - `keep`：永远可见，不会被任何组藏起来。
 - `groups`：组名 → 工具名。组没开就整组藏起来。
 - 没写进任何组的工具保持原样，不动它。
+- `autoClose`（默认 `true`）：闲置够久自动收回整组；写 `false` 就只手动 close。
+- `idleMinutes`（默认 `30`）：距**最后一次使用**超过这么多分钟才收回。
+- `idle.keepGroups`：这些组永不自动收回。
+- 老配置的 `idle.enabled` / `idle.minutes` 仍兼容，顶层 `autoClose` / `idleMinutes` 优先。
+
+闲置判断不是看会话开始时间：组里任何工具被调用一次就刷新 `lastUsedMs` 并立刻落盘；
+本轮或上一轮刚用过、别的会话/子代理刚用过，都不收回。
 
 ## 用法
 

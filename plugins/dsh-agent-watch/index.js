@@ -19,9 +19,28 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { RULES_TEXT } from './lib/rules.mjs'
+import {
+  normalizeCostConfig,
+  checkSubagentCost,
+  interruptAgent,
+  formatCostMessage,
+  summarizeSteps,
+} from './lib/costcap.mjs'
 import { createWatcher, normalizeConfig, DEFAULTS } from './lib/watch.mjs'
 import { createRepeatTracker, signatureOf, argsPreview, REPEAT_DEFAULTS } from './lib/repeat.mjs'
 import { createLedger, normalizeLedgerConfig, LEDGER_DEFAULTS } from './lib/ledger.mjs'
+import {
+  createNoOutputTracker,
+  normalizeNoOutputConfig,
+  looksLikeResearch,
+  NOOUTPUT_DEFAULTS,
+} from './lib/nooutput.mjs'
+import {
+  createReadGuardTracker,
+  normalizeReadGuardConfig,
+  READGUARD_DEFAULTS,
+} from './lib/readguard.mjs'
+import { writeDraft } from './lib/draft.mjs'
 
 export const name = 'dsh-agent-watch'
 /** 需要 Agent 注册表；sessionQuery / subagents / systemPrompt 在 apply 里按需取。 */
@@ -29,6 +48,10 @@ export const inject = ['agents']
 
 /** 最近一次 apply 挂上的台账快照函数（自检用）；没挂上就回空账。 */
 let runtimeLedgerHealth = null
+/** 最近一次 apply 挂上的零产出快照函数（自检用）。 */
+let runtimeNoOutputHealth = null
+/** 最近一次 apply 挂上的读保护快照函数（自检用）。 */
+let runtimeReadGuardHealth = null
 
 /**
  * 插件自检（2026-11-29 master 定）：台账条数、running 条数、最后通知时间。
@@ -37,8 +60,12 @@ let runtimeLedgerHealth = null
 export function health() {
   try {
     const snapshot = typeof runtimeLedgerHealth === 'function' ? runtimeLedgerHealth() : null
+    const noOutputSnapshot = typeof runtimeNoOutputHealth === 'function' ? runtimeNoOutputHealth() : null
+    const readGuardSnapshot = typeof runtimeReadGuardHealth === 'function' ? runtimeReadGuardHealth() : null
     const count = Number.isFinite(snapshot?.count) ? snapshot.count : 0
     const running = Number.isFinite(snapshot?.running) ? snapshot.running : 0
+    const zeroOutput = (noOutputSnapshot?.rows || []).filter((row) => row.warnedAt !== undefined && row.interruptedAt === undefined).length
+    const repeatRead = (readGuardSnapshot?.rows || []).filter((row) => (row.repeatFiles || []).length > 0).length
     return {
       ok: true,
       ledger: {
@@ -49,7 +76,17 @@ export function health() {
         lastNotifyAt: snapshot?.lastNotifyAt ?? null,
         lastError: snapshot?.lastError ?? null,
       },
-      summary: `台账 ${count} 条，running ${running} 条，最后通知 ${snapshot?.lastNotifyAt ?? '还没有'}`,
+      noOutput: {
+        count: Number.isFinite(noOutputSnapshot?.count) ? noOutputSnapshot.count : 0,
+        warned: (noOutputSnapshot?.rows || []).filter((row) => row.warnedAt !== undefined).length,
+        interrupted: (noOutputSnapshot?.rows || []).filter((row) => row.interruptedAt !== undefined).length,
+      },
+      repeatRead: {
+        count: Number.isFinite(readGuardSnapshot?.count) ? readGuardSnapshot.count : 0,
+        channels: (readGuardSnapshot?.rows || []).filter((row) => (row.repeatFiles || []).length > 0).length,
+        onlyRead: (readGuardSnapshot?.rows || []).filter((row) => row.onlyReadWarnedAt !== undefined).length,
+      },
+      summary: `台账 ${count} 条，running ${running} 条，零产出告警 ${zeroOutput} 条，反复读提醒 ${repeatRead} 条，最后通知 ${snapshot?.lastNotifyAt ?? '还没有'}`,
     }
   } catch (error) {
     return { ok: false, error: error?.message ?? String(error) }
@@ -375,6 +412,14 @@ export function apply(ctx, config = {}) {
   }
   const repeat = createRepeatTracker({ limit: repeatCfg.limit })
 
+  // 2026-11-30 master 定：只研究不产出（读太久不动手）也要判出来
+  const noOutputCfg = normalizeNoOutputConfig(config)
+  const noOutput = createNoOutputTracker({ config: noOutputCfg, now: clock, logger: loggerOf(ctx) })
+
+  // 反复读 / 光读不写保护（2026-11-30 master 定）：只提醒，不自动停。
+  const readGuardCfg = normalizeReadGuardConfig(config)
+  const readGuard = createReadGuardTracker({ config: readGuardCfg, logger: loggerOf(ctx) })
+
   function appendLoopLog(line) {
     try {
       fs.appendFileSync(loopLog, line + '\n', 'utf8')
@@ -403,6 +448,42 @@ export function apply(ctx, config = {}) {
     repeatHooked.add(agent)
     scoped.on('tools/post-execute', async (exec, result, next) => {
       const decision = await next()
+      try {
+        const noOutSid = agent?.session?.header?.id ?? agent?.id ?? '(none)'
+        noOutput.noteToolCall(noOutSid, { name: exec?.name }, { name: agent?.name ?? agent?.label })
+      } catch (error) {
+        warn(ctx, '零产出记账失败', error)
+      }
+      // 反复读 / 光读不写：只提醒，不代停（停了会影响它在做的正经活）。
+      try {
+        const rgSid = agent?.session?.header?.id ?? agent?.id ?? '(none)'
+        const rg = readGuard.note(rgSid, {
+          name: exec?.name,
+          args: exec?.arguments,
+          agentName: agent?.name ?? agent?.label,
+        })
+        const rgRoot = rootOf(agent)
+        const rgIsChild = rgRoot !== undefined && rgRoot !== agent
+        if (rgIsChild && rg.warnings.length > 0) {
+          const who = agent?.name ?? agent?.label ?? rgSid
+          for (const w of rg.warnings) {
+            const text =
+              w.kind === 'file-repeat'
+                ? `[子代理看护] 子代理「${who}」同一个文件已经读第 ${w.count} 次了（${w.path}），八成是没找到该看的地方。让它换个法子找，或者你给我个更具体的位置。`
+                : `[子代理看护] 子代理「${who}」连续 ${w.steps} 步只有读、没有写也没改东西，可能卡在找路上。`
+            const liveRoot = service(ctx, 'agents')?.get?.(rgRoot.id) ?? rgRoot
+            const message = noticeMessage(text)
+            try {
+              if (liveRoot?.status === 'idle') liveRoot.followup(message)
+              else liveRoot?.inject?.(message)
+            } catch (error) {
+              warn(ctx, '反复读提醒发不出去', error)
+            }
+          }
+        }
+      } catch (error) {
+        warn(ctx, '反复读检测出错', error)
+      }
       if (!repeatCfg.enabled) return decision
       try {
         const root = rootOf(agent)
@@ -490,6 +571,88 @@ export function apply(ctx, config = {}) {
     warn(ctx, '首轮注入没挂上', error)
   }
 
+  // ------------------------------------------------- 只研究不产出：周期检查
+  async function noOutputSweep() {
+    try {
+      if (stopped || noOutputCfg.enabled === false) return
+      const agents = service(ctx, 'agents')
+      const list = agents?.list?.() ?? []
+      const subSvc = service(ctx, 'subagents')
+      for (const child of list) {
+        if (child === undefined || child === null) continue
+        let isChild = true
+        try {
+          if (subSvc !== undefined && typeof subSvc.rootOf === 'function') isChild = subSvc.rootOf(child) !== child
+        } catch {}
+        if (!isChild) continue
+        const sid = String(child?.session?.header?.id ?? child?.id ?? '')
+        if (sid === '') continue
+        const res = noOutput.evaluate(sid)
+        if (res === undefined || res === null || res.action === '' || res.action === undefined) continue
+        const name = String(child?.name ?? child?.label ?? sid)
+        const minutes = Number(res.minutes ?? 0)
+        const readonly = String(res.lastTool ?? noOutputCfg.lastTool ?? '')
+        if (res.action === 'warn') {
+          appendLoopLog(
+            `${new Date(clock()).toISOString()} no-output-warn ${name} min=${minutes} research=${res.research === true}`,
+          )
+          const text =
+            `[子代理看护] 子代理「${name}」跑了 ${Math.round(minutes)} 分钟，一直在读、没动过文件也没交结论（最后在调 ${readonly || '只读工具'}）。` +
+            `先看一眼它在读什么；再过 ${noOutputCfg.graceMinutes} 分钟还没产出，就自动停掉。`
+          try {
+            const root = list.find((a) => {
+              try {
+                return isRootAgent(ctx, a)
+              } catch {
+                return false
+              }
+            })
+            if (root?.status === 'idle') root?.followup?.(noticeMessage(text))
+            else root?.inject?.(noticeMessage(text))
+          } catch (error) {
+            warn(ctx, '零产出提醒注入失败', error)
+          }
+          continue
+        }
+        if (res.action === 'interrupt') {
+          let stoppedWith = ''
+          for (const method of ['interrupt', 'abort', 'cancel']) {
+            try {
+              if (typeof child[method] !== 'function') continue
+              const ret = child[method]('no output detected by dsh-agent-watch')
+              if (ret && typeof ret.then === 'function') await ret.catch(() => {})
+              stoppedWith = method
+              break
+            } catch (error) {
+              warn(ctx, `零产出停子代理用 ${method} 失败`, error)
+            }
+          }
+          appendLoopLog(
+            `${new Date(clock()).toISOString()} no-output-stop ${name} min=${minutes} via=${stoppedWith || 'none'}`,
+          )
+          const text =
+            `[子代理看护] 子代理「${name}」跑了 ${Math.round(minutes)} 分钟还是只读没产出，` +
+            `${stoppedWith ? `已经停掉（${stoppedWith}）` : '没找到中断接口，请手动停'}。主会话接手接着干。`
+          try {
+            const root = list.find((a) => {
+              try {
+                return isRootAgent(ctx, a)
+              } catch {
+                return false
+              }
+            })
+            if (root?.status === 'idle') root?.followup?.(noticeMessage(text))
+            else root?.inject?.(noticeMessage(text))
+          } catch (error) {
+            warn(ctx, '零产出停用通知失败', error)
+          }
+        }
+      }
+    } catch (error) {
+      warn(ctx, '零产出检查出错', error)
+    }
+  }
+
   // ------------------------------------------------------------ 周期检查
   if (cfg.enabled) {
     try {
@@ -497,6 +660,7 @@ export function apply(ctx, config = {}) {
         () => {
           const timer = setInterval(() => {
             void watcher.checkOnce().catch((error) => warn(ctx, '这一轮检查出错', error))
+            void noOutputSweep().catch((error) => warn(ctx, '零产出这一轮检查出错', error))
           }, cfg.intervalMs)
           if (timer && typeof timer.unref === 'function') timer.unref()
           return () => clearInterval(timer)
@@ -506,6 +670,327 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       warn(ctx, '定时检查没挂上', error)
     }
+  }
+
+  // ------------------------------------------- 子代理费用熔断（2026-11-30 master 定）
+  try {
+    const costCfg = normalizeCostConfig(config)
+    const PRICE = { input: 4, cacheRead: 0.4, output: 16 } // 元 / 百万 token
+    const spent = new Map() // sessionId -> { cny, steps, warnedAt, stoppedAt }
+    const labelOf = (a) => String(a?.name ?? a?.label ?? a?.id ?? '')
+    const sessionIdOf = (a) => String(a?.session?.header?.id ?? a?.session?.id ?? a?.id ?? '')
+    const children = () => {
+      const agents = service(ctx, 'agents')
+      const subagents = service(ctx, 'subagents')
+      const list = agents?.list?.() ?? []
+      const out = []
+      for (const a of list) {
+        if (!a) continue
+        let isChild = true
+        try {
+          if (subagents && typeof subagents.rootOf === 'function') isChild = subagents.rootOf(a) !== a
+        } catch {}
+        if (isChild) out.push(a)
+      }
+      return out
+    }
+    const rootOfAgent = (a) => {
+      try {
+        const sub = service(ctx, 'subagents')
+        const r = sub?.rootOf?.(a)
+        return r ?? a
+      } catch {
+        return a
+      }
+    }
+    const tellRoot = (rootAgent, text) => {
+      try {
+        // 兼容只传一句话的老调用：那种写法会把字符串当成 rootAgent，inject 到空值
+        if (text === undefined || typeof rootAgent === 'string') {
+          text = typeof rootAgent === 'string' ? rootAgent : String(text ?? '')
+          rootAgent = undefined
+        }
+        const target = rootAgent ?? (service(ctx, 'agents')?.list?.() ?? []).find((a) => {
+          try {
+            return isRootAgent(ctx, a)
+          } catch {
+            return false
+          }
+        })
+        // ★ 必须塞完整消息对象：纯字符串写进会话会让日志校验失败、整条会话打不开
+        if (text) target?.inject?.(noticeMessage(text))
+      } catch (error) {
+        warn(ctx, '费用提醒注入失败', error)
+      }
+    }
+    ctx.on('session/event', (session, event) => {
+      try {
+        const usage = event?.data?.usage ?? event?.usage
+        if (!usage) return
+        const sid = String(session?.header?.id ?? session?.id ?? event?.sessionId ?? '')
+        if (!sid) return
+        const input = Number(usage.inputTokens ?? usage.input ?? 0) || 0
+        const cache = Number(usage.cacheReadTokens ?? usage.cacheRead ?? 0) || 0
+        const output = Number(usage.outputTokens ?? usage.output ?? 0) || 0
+        const cny = (input * PRICE.input + cache * PRICE.cacheRead + output * PRICE.output) / 1e6
+        if (!Number.isFinite(cny) || cny <= 0) return
+        const row = spent.get(sid) ?? { cny: 0, steps: [], warnedAt: 0, stoppedAt: 0 }
+        row.cny += cny
+        const note = String(event?.data?.toolName ?? event?.data?.name ?? event?.type ?? '').trim()
+        if (note !== '') {
+          row.steps.push({ at: Date.now(), cost: cny, text: note })
+          if (row.steps.length > 30) row.steps = row.steps.slice(-30)
+        }
+        spent.set(sid, row)
+      } catch (error) {
+        warn(ctx, '费用累计出错', error)
+      }
+    })
+    const sweep = async () => {
+      if (stopped || costCfg.enabled === false) return
+      for (const child of children()) {
+        try {
+          const sid = sessionIdOf(child)
+          const row = spent.get(sid)
+          if (!row || row.stoppedAt) continue
+          const res = await checkSubagentCost(
+            { name: labelOf(child), id: sid },
+            {
+              config: costCfg,
+              getSpent: () => ({ spentCny: row.cny, source: 'watch:usage' }),
+              steps: row.steps,
+            },
+          )
+          if (res.level === 'ok') continue
+          const name = labelOf(child)
+          if (res.level === 'warn') {
+            if (row.warnedAt) continue
+            row.warnedAt = Date.now()
+            tellRoot(
+              rootOfAgent(child),
+              `[子代理看护] 子代理「${name}」已花 ¥${row.cny.toFixed(2)}，到提醒线 ¥${costCfg.costWarnCny}；再看一眼它在干什么，超 ¥${costCfg.costCapCny} 会自动停。`,
+            )
+            continue
+          }
+          row.stoppedAt = Date.now()
+          const how = await interruptAgent(child, `cost cap ${costCfg.costCapCny}`).catch(() => '')
+          const steps = summarizeSteps(row.steps, 5)
+          tellRoot(
+            rootOfAgent(child),
+            `[子代理看护] 子代理「${name}」花到 ¥${row.cny.toFixed(2)}，超过 ¥${costCfg.costCapCny} 熔断${how ? `（已停：${how}）` : '（没找到中断接口，请手动停）'}。最后几步：${steps.join('；') || '（没记录到）'}`,
+          )
+          try {
+            appendLoopLog(`${new Date(clock()).toISOString()} cost-cap ${name} spent=${row.cny.toFixed(2)} stop=${how || 'none'}`)
+            // 熔断前它已经跑过的东西也留成轨道草稿：至少别让这段路白烧
+            const draftDir = cfg.tracksDraftDir
+              || path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'im', 'shared', 'tracks-drafts')
+            const draft = writeDraft({
+              dir: draftDir,
+              name,
+              agentId: row.agentId || agentId,
+              steps: (row.steps || []).slice(-30),
+              cny: row.cny,
+              note: `熔断前（¥${costCfg.costCapCny} 上限）跑过的路径，审一下能不能用`,
+            })
+            if (draft?.file) {
+              tellRoot(
+                rootOfAgent(child),
+                `[子代理看护] 顺手把它烧钱前跑过的路径存成草稿了：${draft.steps} 步 → ${draft.file}（审过再进轨道）`,
+              )
+            }
+          } catch {}
+        } catch (error) {
+          warn(ctx, '费用检查出错', error)
+        }
+      }
+    }
+    ctx.effect(() => {
+      const timer = setInterval(() => {
+        void sweep()
+      }, Math.max(15000, Number(cfg.intervalMs) || 60000))
+      if (timer && typeof timer.unref === 'function') timer.unref()
+      return () => clearInterval(timer)
+    }, 'dsh-agent-watch: cost cap')
+  } catch (error) {
+    warn(ctx, '费用熔断没挂上', error)
+  }
+
+  // ------------------------------------------- 只研究不产出判定（2026-11-30 master 定）
+  try {
+    const noOutput = createNoOutputTracker({
+      config: normalizeNoOutputConfig(config),
+      now: clock,
+      logger: loggerOf(ctx),
+    })
+    runtimeNoOutputHealth = () => noOutput.snapshot()
+    const childSessions = () => {
+      const agents = service(ctx, 'agents')
+      const subagents = service(ctx, 'subagents')
+      const out = []
+      for (const a of agents?.list?.() ?? []) {
+        if (!a) continue
+        let isChild = true
+        try {
+          if (subagents && typeof subagents.rootOf === 'function') isChild = subagents.rootOf(a) !== a
+        } catch {}
+        if (!isChild) continue
+        const sid = String(a?.session?.header?.id ?? a?.session?.id ?? a?.id ?? '')
+        if (sid !== '') {
+          out.push({
+            agent: a,
+            id: sid,
+            name: String(a?.name ?? a?.label ?? a?.id ?? ''),
+            root: (() => {
+              try {
+                const sub = service(ctx, 'subagents')
+                return sub?.rootOf?.(a) ?? a
+              } catch {
+                return a
+              }
+            })(),
+          })
+        }
+      }
+      return out
+    }
+    const noOutTellRoot = (rootAgent, text) => {
+      try {
+        const target = rootAgent ?? (service(ctx, 'agents')?.list?.() ?? []).find((a) => {
+          try {
+            return isRootAgent(ctx, a)
+          } catch {
+            return false
+          }
+        })
+        // ★ 同 tellRoot：必须塞完整消息对象，纯字符串会让会话日志校验失败
+        if (text) target?.inject?.(noticeMessage(text))
+      } catch (error) {
+        warn(ctx, '零产出提醒注入失败', error)
+      }
+    }
+    ctx.on('session/event', (session, event) => {
+      try {
+        const sid = String(session?.header?.id ?? session?.id ?? '')
+        if (sid === '') return
+        const tool = event?.data?.toolName ?? event?.data?.name
+        if (typeof tool !== 'string' || tool === '') return
+        noOutput.noteToolCall(sid, { name: tool }, {})
+      } catch (error) {
+        warn(ctx, '零产出统计出错', error)
+      }
+    })
+    const noOutSweep = async () => {
+      if (stopped) return
+      for (const child of childSessions()) {
+        try {
+          const res = noOutput.evaluate(child.id)
+          if (res.action === 'warn') {
+            const mins = Math.max(1, Math.round(Number(res.minutes) || 0))
+            noOutTellRoot(
+              child.root,
+              `[子代理看护] 子代理「${child.name}」跑了 ${mins} 分钟，只在读工具、没有任何产出；再看一眼，再过几分钟不改善就停。`,
+            )
+          } else if (res.action === 'interrupt') {
+            const how = await interruptAgent(child.agent, 'no-output detected').catch(() => '')
+            noOutTellRoot(
+              child.root,
+              `[子代理看护] 子代理「${child.name}」只研究不产出，已停${how ? `（${how}）` : '（没找到中断接口，请手动停）'}；主会话自己接手。`,
+            )
+          }
+        } catch (error) {
+          warn(ctx, '零产出检查出错', error)
+        }
+      }
+    }
+    ctx.effect(() => {
+      const timer = setInterval(() => {
+        void noOutSweep()
+      }, Math.max(30000, Number(cfg.intervalMs) || 60000))
+      if (timer && typeof timer.unref === 'function') timer.unref()
+      return () => clearInterval(timer)
+    }, 'dsh-agent-watch: no-output')
+  } catch (error) {
+    warn(ctx, '零产出判定没挂上', error)
+  }
+
+  // ------------------------------------------- 停子代理的工具（2026-11-30 master 定）
+  try {
+    ctx.inject(['tools'], (c) => {
+      const tools = c.get('tools')
+      if (!tools || typeof tools.register !== 'function') return
+      const definition = {
+        name: 'agent_stop',
+        description:
+          '停掉一个子代理：按名字（name / label / id 前缀）找，依次试 interrupt / abort / cancel。' +
+          '用来掐卡住、空转、读太久不动手的子代理。只停子代理，不停主会话。',
+        parameters: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: '子代理名，list_agents 里显示的那个' },
+            reason: { type: 'string', description: '停它的原因，写进日志' },
+          },
+          required: ['name'],
+          additionalProperties: false,
+        },
+        output: {
+          schema: {
+            type: 'object',
+            properties: { message: { type: 'string' } },
+            required: ['message'],
+            additionalProperties: true,
+          },
+          render: (_args, value) => [{ type: 'text', text: value.message }],
+        },
+        execute: async (args) => {
+          const want = String(args?.name || '').trim().toLowerCase()
+          const why = String(args?.reason || 'manual stop').slice(0, 200)
+          if (!want) return { message: '给个名字，空的停不了。' }
+          const agents = service(ctx, 'agents')
+          const subagents = service(ctx, 'subagents')
+          let list = []
+          try {
+            list = agents?.list?.() ?? []
+          } catch {}
+          const isChild = (a) => {
+            try {
+              if (!subagents || typeof subagents.rootOf !== 'function') return true
+              return subagents.rootOf(a) !== a
+            } catch {
+              return true
+            }
+          }
+          const label = (a) => String(a?.name ?? a?.label ?? a?.id ?? '')
+          const rows = list.filter((a) => a && isChild(a))
+          const hit =
+            rows.find((a) => label(a).toLowerCase() === want) ||
+            rows.find((a) => label(a).toLowerCase().startsWith(want)) ||
+            rows.find((a) => String(a?.id ?? '').toLowerCase().startsWith(want))
+          if (!hit) {
+            return { message: `没找到叫「${args?.name}」的子代理。现在活着的：${rows.map(label).join('、') || '（一个都没有）'}` }
+          }
+          let stoppedWith = ''
+          for (const method of ['interrupt', 'abort', 'cancel']) {
+            try {
+              if (typeof hit[method] !== 'function') continue
+              const ret = hit[method](`stopped by agent_stop: ${why}`)
+              if (ret && typeof ret.then === 'function') await ret.catch(() => {})
+              stoppedWith = method
+              break
+            } catch (error) {
+              warn(ctx, `agent_stop 用 ${method} 失败`, error)
+            }
+          }
+          if (!stoppedWith) return { message: `子代理「${label(hit)}」没有可用的中断接口，没停成。` }
+          try {
+            appendLoopLog(`${new Date(clock()).toISOString()} agent_stop ${label(hit)} via ${stoppedWith} reason=${why}`)
+          } catch {}
+          return { message: `已停掉子代理「${label(hit)}」（${stoppedWith}）。` }
+        },
+      }
+      c.effect(() => tools.register(definition), 'dsh-agent-watch: agent_stop')
+    })
+  } catch (error) {
+    warn(ctx, '停子代理的工具没挂上', error)
   }
 
   // ------------------------------------------------------ 重复检测挂到每个会话

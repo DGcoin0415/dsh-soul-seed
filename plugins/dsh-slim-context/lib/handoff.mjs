@@ -322,7 +322,7 @@ export function createHandoff({ cfg: raw, readFile = readSource, sessionCwd: ses
       const mode = atomicWrite(file, text)
       // 最近一份镜像（老读法）；每会话那份已经写好了，镜像覆盖也不丢东西
       let mirrorMode = ''
-      if (t.latestFile && path.resolve(t.latestFile) !== path.resolve(file)) {
+      if (cfg.handoffMirror !== false && t.latestFile && path.resolve(t.latestFile) !== path.resolve(file)) {
         mirrorMode = atomicWrite(t.latestFile, text)
       }
       out.written = true
@@ -354,6 +354,26 @@ export function createHandoff({ cfg: raw, readFile = readSource, sessionCwd: ses
         }
       } catch (e) {
         appendHandoffLog(cfg.handoffLogFile, `写折叠节点失败：${String(e?.message || e)}`)
+      }
+      // 往记忆页追一行摘要：入口统一到 shared/记忆.md，本会话全份仍留在 shared/交接/<id>.md（2026-12-01 定）
+      try {
+        const memFile = path.join(t.workspace || '', 'shared', '记忆.md')
+        if (t.workspace && fs.existsSync(memFile)) {
+          const brief = text.split('\n')
+            .map((l) => l.replace(/^[#>*\-\s]+/, '').trim())
+            .filter((l) => l && !l.startsWith('---'))
+            .slice(0, 3).join('；')
+          const when = new Date(input.at || Date.now()).toISOString().slice(0, 16).replace('T', ' ')
+          const line = `- ${when} · 会话 ${sid.slice(-8)} 交接 · ${brief.slice(0, 180)}`
+          const cur = fs.readFileSync(memFile, 'utf8')
+          const marker = '## 六、交接快照'
+          const next = cur.includes(marker)
+            ? `${cur.trimEnd()}\n${line}\n`
+            : `${cur.trimEnd()}\n\n${marker}\n\n> 每次压缩自动追加一行；全份在 \`shared/交接/<会话id>.md\`。\n\n${line}\n`
+          out.memoryMode = atomicWrite(memFile, next)
+        }
+      } catch (e) {
+        appendHandoffLog(cfg.handoffLogFile, `写记忆页摘要失败：${String(e?.message || e)}`)
       }
       return out
     } catch (e) {

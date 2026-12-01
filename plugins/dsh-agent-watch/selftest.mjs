@@ -478,7 +478,7 @@ async function ledgerCases() {
 
 async function rulesSourceCase() {
   await check('前五条与 根页补充.md 原文逐字一致，后面依次是空转、告警、接手、验收、久跑、循环、忙就派七条', async () => {
-    assert(RULES_BULLETS.length === 13, `应为 13 条（五条＋空转＋告警＋接手＋验收＋久跑＋循环＋忙就派＋卡住别问），实际 ${RULES_BULLETS.length}`)
+    assert(RULES_BULLETS.length === 14, `应为 14 条（五条＋空转＋告警＋接手＋验收＋久跑＋循环＋忙就派＋卡住别问＋发消息一分钟没动静就停），实际 ${RULES_BULLETS.length}`)
     const idle = RULES_BULLETS[10]
     assert(idle.includes('超过 10 次') && idle.includes('没有任何改动'), '空转条应写明同一文件读超 10 次且无改动')
     assert(idle.includes('10 分钟直接叫停'), '空转条应写明超 10 分钟叫停')

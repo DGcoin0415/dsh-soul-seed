@@ -358,6 +358,17 @@ export function createLedger({
           record.lastEvidence = ev ?? record.lastEvidence ?? null
           record.lastCheck = iso(at)
           const age = ageMs(record, at)
+          // 超过 24 小时的「没结束」记录不再当活处理，也不反复推：
+          // 这种多半是重启/测试留下的死记录，每次都报会把 master 烦死（2026-11-30 教训）。
+          const ABANDON_MS = 24 * 60 * MINUTE
+          if (age > ABANDON_MS) {
+            record.status = 'abandoned'
+            record.end = record.end ?? iso(at)
+            record.reason = `[abandoned] 超过 24 小时没结束，按死记录处理（原状态 ${record.status}）`
+            commit(record)
+            result.abandoned = (result.abandoned || 0) + 1
+            continue
+          }
           const type = classify(record, ev, age, cfg.stuckMin)
           record.status = 'needs-decision'
           record.end = null

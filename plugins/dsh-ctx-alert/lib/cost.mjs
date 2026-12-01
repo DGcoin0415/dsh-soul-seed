@@ -10,7 +10,10 @@ import os from 'node:os'
 export const COST_DEFAULTS = {
   enabled: true,
   rounds: 1,
-  thresholdCny: 0.5,
+  // 2026-12-01 master 定：按轮 5 毛报太吵（一轮基础量就 25 万 token），
+  // 改成「同一会话一小时累计超 ¥1 才报一次」；按轮线也一起抬到 1。
+  thresholdCny: 1,
+  hourlyCapCny: 1,
   callsPerRoundHigh: 6,
   contextPctForContext: 40,
   // 会话开头这几轮不报：新会话缓存是冷的，头几轮一定贵（2026-11-29 master 定）
@@ -38,6 +41,7 @@ export function normalizeCost(raw) {
   c.enabled = c.enabled !== false
   c.rounds = num(c.rounds, COST_DEFAULTS.rounds, 1)
   c.thresholdCny = num(c.thresholdCny, COST_DEFAULTS.thresholdCny, 0)
+  c.hourlyCapCny = num(c.hourlyCapCny, COST_DEFAULTS.hourlyCapCny, 0)
   c.callsPerRoundHigh = num(c.callsPerRoundHigh, COST_DEFAULTS.callsPerRoundHigh, 1)
   c.contextPctForContext = num(c.contextPctForContext, COST_DEFAULTS.contextPctForContext, 0)
   c.excludeSubagents = c.excludeSubagents !== false
@@ -54,6 +58,11 @@ export function normalizeCost(raw) {
 /** 单次调用的费用（元） */
 export function costOfUsage(usage, p = COST_DEFAULTS.pricePerMillion) {
   const u = usage || {}
+  // 走订阅额度（opencode Go 这类）的调用不扣钱：接口会带 billing_source / cost=0 的标记，
+  // 按 token 单价硬算会算出根本不存在的钱，所以先认这个标记（2026-12-01 master 定）。
+  const bs = u?.opencode?.billing_source ?? u?.billing_source ?? u?.billingSource
+  if (typeof bs === 'string' && /^(go|subscription|free)$/i.test(bs.trim())) return 0
+  if (u?.cost === 0 && (u?.opencode || bs)) return 0
   const pin = price(p?.input)
   const pc = price(p?.cacheRead)
   const po = price(p?.output)

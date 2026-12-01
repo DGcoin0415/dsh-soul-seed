@@ -36,9 +36,9 @@ export function summarize(text) {
   s = s.replace(/[`*]/g, '')
   s = s.replace(/\s*[（(](?:20\d\d-\d\d-\d\d|无)[）)]\s*/g, ' ') // 尾巴上的日期
   s = s.replace(/\s+/g, ' ').trim()
-  const cut = s.split(/[；;。]/)[0].trim()
+  const cut = s.split(/[；;。：:]/)[0].trim()
   if (cut.length >= 6) s = cut
-  return clip(s, 40)
+  return clip(s, 30)
 }
 
 /** 去重键：把标点空格去掉取前 8 个字，差不多的话就算同一件事。 */
@@ -89,7 +89,9 @@ export function collectBacklog({ workspace, max = 5 } = {}) {
         const m = /状态[:：]\s*([^｜|]+)/.exec(t)
         const status = m ? activeStatus(m[1]) : ''
         if (!status) continue
-        add(t.split('｜')[0], status, '任务')
+        // 只取「状态」之前那段，别把「状态：卡住」和备注一起塞进摘要
+        const raw = t.split('｜')[0].replace(/状态[:：].*$/, '').trim()
+        add(raw, status, '任务')
       }
     }
   } catch {}

@@ -705,6 +705,14 @@ export function createIdleArchive(ctx = {}, config = {}, deps = {}) {
     if (runs.length === 0) {
       return { applied: 0, archived: 0, savedChars: 0, maxSeq: -1, blockedByPairing: true }
     }
+    // 相邻/近邻的段并成一段：一次归档只留一个占位节点（2026-12-01 修）
+    const merged = []
+    for (const run of runs) {
+      const last = merged[merged.length - 1]
+      if (last && run.start <= last.end + 2) last.end = Math.max(last.end, run.end)
+      else merged.push({ ...run })
+    }
+    runs = merged
     const fileName = dropFileName(cfg.archiveDir)
     const droppedEntries = []
     for (const run of runs) {
@@ -756,6 +764,17 @@ export function createIdleArchive(ctx = {}, config = {}, deps = {}) {
       if (cfg.toolDigest !== false) parts.push(...buildToolDigest(droppedMessages))
       if (parts.length === 0) parts.push(buildPlaceholder(droppedMessages, fileName))
       const replacement = makePlaceholderMessage(parts.join('\n'))
+      // 同一段内容的占位节点只写一次：会话里已经有同样一段文字就跳过（2026-12-01 修老毛病）
+      const marker = parts.join('\n').slice(0, 60)
+      let dup = false
+      if (marker) {
+        for (const e of entries) {
+          try {
+            if (e?.message && JSON.stringify(e.message).includes(marker)) { dup = true; break }
+          } catch { /* 忽略 */ }
+        }
+      }
+      if (dup) continue
       try {
         // 必须带 turn/step（同 trim：缺了会让整条会话每次发言都被 DSH 打回），
         // 而且只能在 step 开着的时候写；不在 step 里就排队，等下一步开头再落盘。
@@ -906,7 +925,8 @@ export function createIdleArchive(ctx = {}, config = {}, deps = {}) {
 
     // B. 工具批次归档：一个真人轮里工具链太长时，收走较老的那段。
     //    整轮归档够不到的地方（比如只有一个真人轮的长任务）由它补上；整轮归档后重读 surface。
-    if (cfg.enableToolBatchArchive) {
+    //    同一次 check 里 A 已经折过就不再叠一层，否则一次检查会插两个占位节点（2026-12-01 修）。
+    if (cfg.enableToolBatchArchive && appliedTotal === 0) {
       const after = appliedTotal > 0 ? readSurface(session) : entries
       const batch = planToolBatchArchive(after.map(e => e.message), cfg)
       batchInfo = {
@@ -918,7 +938,17 @@ export function createIdleArchive(ctx = {}, config = {}, deps = {}) {
         if (runs.length > 0) {
           const result = applyRuns(session, after, runs, 'tool-batch')
           if (result.applied > 0 || result.queued > 0) {
-            st.watermarkSeq = Math.max(Number(st.watermarkSeq) || -1, result.maxSeq)
+            // 水位线按「这批实际覆盖到的最大 seq」推，别用 result.maxSeq：
+            // 某些路径它会是 -1，水位不前进 → 下一轮又把同一批当新的，占位节点越加越多（2026-12-01 修）。
+            let maxSeq = Number(st.watermarkSeq) || -1
+            for (const run of runs) {
+              for (let i = run.start; i <= run.end; i++) {
+                const s = Number(after[i]?.seq)
+                if (Number.isFinite(s) && s > maxSeq) maxSeq = s
+              }
+            }
+            if (Number.isFinite(Number(result.maxSeq)) && Number(result.maxSeq) > maxSeq) maxSeq = Number(result.maxSeq)
+            st.watermarkSeq = maxSeq
             appliedTotal += result.applied
             queuedTotal += result.queued
             savedTotal += result.savedChars

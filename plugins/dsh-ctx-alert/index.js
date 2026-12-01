@@ -21,6 +21,7 @@ import { measure } from './lib/measure.mjs'
 import { createEngine } from './lib/engine.mjs'
 import { pushAlert } from './lib/push.mjs'
 import { appendLog, readState, shortId } from './lib/store.mjs'
+import { installPeriodic } from './lib/periodic.mjs'
 import {
   costOfUsage,
   costVerdict,
@@ -141,6 +142,9 @@ export function apply(ctx = {}) {
   // ------------------------------------------------------------ 费用告警
   // 最近 N 轮（默认 5）平均费用超 0.5 元就推；百分比一律读界面同一套采样（state 里最近的 pct）。
   const costRounds = new Map()
+  // 2026-11-30 master 定：别按轮报，改成按小时累计。sid -> { start, sum }
+  const costHour = new Map()
+  const HOUR_MS = 60 * 60 * 1000
   const costAlerted = new Map() // key -> 上次推送时间（毫秒），用于冷却
   let lastCostWrite = 0
 
@@ -184,6 +188,12 @@ export function apply(ctx = {}) {
     if (arr.length > keepMax) arr = arr.slice(-keepMax)
     costRounds.set(sid, arr)
 
+    // 按小时累计：一小时内这会话一共花多少（跨轮累加，跨小时清零）
+    let hour = costHour.get(sid)
+    if (!hour || now - hour.start >= HOUR_MS) hour = { start: now, sum: 0 }
+    hour.sum += cost
+    costHour.set(sid, hour)
+
     let pct = null
     try {
       const st = readState(P.state)
@@ -225,7 +235,18 @@ export function apply(ctx = {}) {
         costHealth.lastAlertLevel = costHealth.level
       }
     } catch {}
-    if (v.alert) {
+    // 按小时这道闸（2026-11-30 master 定）：一小时累计没到线先不报，只记内部状态。
+    // capHour = 0 时关掉这道闸，退回原来按轮报。
+    const capHour = Number(cc.hourlyCapCny) || 0
+    const hourRec = costHour.get(sid)
+    const hourSum = hourRec?.sum || 0
+    const hourOk = capHour <= 0 || hourSum >= capHour
+    if (v.alert && !hourOk) {
+      try { appendLog(P.log, `费用到线但按小时还没到（本小时 ${fmtCny(hourSum)} / 线 ${fmtCny(capHour)}），不推`) } catch {}
+    }
+    if (v.alert && hourOk) {
+      // 报了就把本小时累计清掉，免得同小时内每轮都过线再报
+      if (hourRec) hourRec.sum = 0
       // 2026-11-30 master 定：告警太频繁、每条都要触发一轮模型，改成冷却——
       // 同一会话同一档位 60 分钟只发一次（原来是每轮一次）。
       const key = `${sid}:${v.level}`
@@ -332,6 +353,42 @@ export function apply(ctx = {}) {
     )
   } catch (e) {
     warn(`挂不上定时检查：${e?.message || e}`)
+  }
+
+  // ------------------------------------------- 定期体检三条（2026-11-30 master 定）
+  // slim 归档有没有真裁、工具组有没有空占、上下文基线多少；有可报的点才推一句。
+  try {
+    const home = process.env.USERPROFILE || process.env.HOME || ''
+    const getPct = () => {
+      try {
+        const st = readState(P.state)
+        const sessions = st.sessions || {}
+        let newest = null
+        for (const rec of Object.values(sessions)) {
+          const at = Number(rec?.updatedAt || rec?.at || 0)
+          if (!newest || at > Number(newest.updatedAt || newest.at || 0)) newest = rec
+        }
+        const samples = Array.isArray(newest?.samples) ? newest.samples : []
+        const last = samples[samples.length - 1]
+        const pct = Number(last?.pct)
+        return Number.isFinite(pct) ? pct : NaN
+      } catch {
+        return NaN
+      }
+    }
+    if (cfg.enablePeriodic !== false) {
+      const guard = installPeriodic(ctx, {
+        slimLog: path.join(home, '.dsh', 'slim-context', 'slim-context.log'),
+        droppedDir: path.join(home, '.dsh', 'slim-context'),
+        toolGateStats: path.join(workspace, 'tool-gate-stats.json'),
+        logFile: path.join(path.dirname(P.state), 'periodic.log'),
+        getPct,
+        ...(cfg.periodic || {}),
+      })
+      ctx.effect(() => () => guard.stop(), 'dsh-ctx-alert: periodic guard')
+    }
+  } catch (e) {
+    warn(`定期体检没挂上：${e?.message || e}`)
   }
 
   // ------------------------------------------------------- 开机先量一遍老会话

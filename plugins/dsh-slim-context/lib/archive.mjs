@@ -5,6 +5,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import zlib from 'node:zlib'
 
 export function dropFileName(dir, date = new Date()) {
   const y = date.getFullYear()
@@ -22,7 +23,79 @@ function nowIso() {
  * @param {{dir:string, sessionId:string, entries:Array<{seq:number, reason?:string, message:object}>}} input
  * @returns {{file:string, count:number}}
  */
-export function appendDropped({ dir, sessionId, entries }) {
+/** 只留聊天：工具回传丢掉，只保留对话文本 + 工具名和一小段参数（2026-12-01 master 定） */
+/**
+ * 一周后压成 zst（2026-12-01 master 定）：老于 N 天的 dropped-*.jsonl 压成 .zst 再删原文件。
+ * 只动纯数据文件，失败就跳过、不阻断启动。
+ */
+export function compressOldDropped(dir, { days = 7, minBytes = 1024, now = Date.now() } = {}) {
+  const out = { compressed: [], skipped: [], errors: [] }
+  try {
+    if (!dir || !fs.existsSync(dir)) return out
+    const cutoff = now - Number(days) * 24 * 3600 * 1000
+    for (const name of fs.readdirSync(dir)) {
+      if (!/^dropped-.*\.jsonl$/i.test(name)) continue
+      const src = path.join(dir, name)
+      try {
+        const st = fs.statSync(src)
+        if (st.size < Number(minBytes)) { out.skipped.push(name); continue }
+        if (st.mtimeMs > cutoff) { out.skipped.push(name); continue }
+        const dst = `${src}.zst`
+        if (fs.existsSync(dst)) { fs.rmSync(src, { force: true }); out.compressed.push({ name, existed: true }); continue }
+        const buf = fs.readFileSync(src)
+        const z = zlib.zstdCompressSync ? zlib.zstdCompressSync(buf) : zlib.deflateSync(buf)
+        fs.writeFileSync(dst, z)
+        if (fs.statSync(dst).size > 0) fs.rmSync(src, { force: true })
+        out.compressed.push({ name, before: st.size, after: fs.statSync(dst).size })
+      } catch (e) {
+        out.errors.push(`${name}: ${e?.message || e}`)
+      }
+    }
+  } catch (e) {
+    out.errors.push(String(e?.message || e))
+  }
+  return out
+}
+
+export function slimMessage(message, cfg = {}) {
+  const argLimit = Number(cfg.argLimit) || 200
+  const resultLimit = Number(cfg.resultLimit) || 200
+  const cut = (s, n) => {
+    const t = String(s ?? '')
+    return t.length > n ? `${t.slice(0, n)}…[截断 ${t.length - n} 字]` : t
+  }
+  try {
+    if (!message || typeof message !== 'object') return message
+    const role = message.role || message.type || 'unknown'
+    const parts = Array.isArray(message.content) ? message.content : []
+    const texts = []
+    const tools = []
+    if (typeof message.content === 'string') texts.push(message.content)
+    for (const p of parts) {
+      if (!p || typeof p !== 'object') continue
+      if (p.type === 'text' && p.text) texts.push(p.text)
+      else if (p.type === 'tool_call' || p.type === 'tool-call') {
+        tools.push({ name: p.name || p.toolName || '?', args: cut(JSON.stringify(p.arguments || p.input || {}), argLimit) })
+      } else if (p.type === 'tool_result' || p.type === 'tool-result') {
+        const raw = typeof p.content === 'string' ? p.content : JSON.stringify(p.content ?? '')
+        tools.push({ name: p.toolName || p.name || '结果', result: cut(raw, resultLimit) })
+      }
+    }
+    if (Array.isArray(message.tool_calls)) {
+      for (const c of message.tool_calls) {
+        tools.push({ name: c?.function?.name || '?', args: cut(c?.function?.arguments, argLimit) })
+      }
+    }
+    if (typeof message.content === 'string' && message.tool_calls) {
+      // OpenAI 风格：正文在 content，调用在 tool_calls
+    }
+    return { role, content: [{ type: 'text', text: texts.join('\n').slice(0, 4000) }], tools }
+  } catch {
+    return { role: 'unknown', text: '[无法解析]', tools: [] }
+  }
+}
+
+export function appendDropped({ dir, sessionId, entries, slim = true }) {
   const list = Array.isArray(entries) ? entries : []
   if (list.length === 0) return { file: '', count: 0 }
   const file = dropFileName(dir)
@@ -33,7 +106,7 @@ export function appendDropped({ dir, sessionId, entries }) {
     sessionId: String(sessionId ?? 'unknown'),
     seq: entry.seq,
     reason: entry.reason || '',
-    message: entry.message,
+    message: slim ? slimMessage(entry.message) : entry.message,
   }) + '\n').join('')
   let lastError
   for (let attempt = 0; attempt < 2; attempt++) {

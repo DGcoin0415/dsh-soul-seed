@@ -3,15 +3,17 @@
  *
  * 平时模型只看得到「常驻」工具，其余按组藏起来，连定义都不发；
  * 需要时调 tool_gate 开一组，这组工具立刻可用，管整个会话。
- * 开过的组闲置够久（idle.minutes 分钟 + idle.rounds 轮）会自动收回，省 token。
+ * 组只要还在用就一直留着：每调一次组里的工具就刷新 lastUsed 并落盘；
+ * 距最后一次使用超过 idleMinutes（默认 30 分钟）才自动收回，省 token。
  *
  * 配置在 ~/.dsh/im/tool-groups.json：
  *   { "keep": ["常驻工具名..."], "groups": { "组名": ["工具名..."] },
- *     "trim": {...},
- *     "idle": { "enabled": true, "rounds": 3, "minutes": 30, "keepGroups": [] } }
- * 没写 idle 就用上面那组默认值；enabled:false = 这功能整个不启用（行为跟老版本一样）。
+ *     "trim": {...}, "autoClose": true, "idleMinutes": 30,
+ *     "idle": { "keepGroups": [] } }
+ * autoClose:false = 不自动关组；老配置里的 idle.minutes / idle.enabled 仍兼容。
  *
- * 用量统计写 ~/.dsh/im/tool-gate-stats.json（内存累加，攒够次数或每轮开头落盘），
+ * 用量统计写 ~/.dsh/im/tool-gate-stats.json（每次工具调用、每次开组都立刻落盘，
+ * 记毫秒级 lastUsedMs，重启后还能接着算闲置），
  * 自动关组另外记一行到 ~/.dsh/im/tool-gate.idle.log。
  * 测试用：环境变量 DSH_TOOL_GATE_DIR 能把这三个数据文件指到别的目录。
  */
@@ -27,23 +29,71 @@ const STATS = path.join(IM_DIR, 'tool-gate-stats.json')
 const IDLE_LOG = path.join(IM_DIR, 'tool-gate.idle.log')
 const GATE = 'tool_gate'
 
-// idle 的缺省值；配置里只写了一半也按这里补齐
-const IDLE_DEFAULT = { enabled: true, rounds: 3, minutes: 30, keepGroups: [] }
+// 按组给不同闲置分钟数的缺省值：协作/杂项/后台任务轻，图音视频/表情/群文件重
+const IDLE_MINUTES_BY_GROUP = {
+  协作: 60,
+  杂项: 60,
+  后台任务: 60,
+  定时: 45,
+  修图: 15,
+  视频: 15,
+  语音: 15,
+  表情库: 15,
+  IM群文件: 15,
+}
 
-function normalizeIdle(raw) {
+// idle 的缺省值；配置里只写了一半也按这里补齐
+const IDLE_DEFAULT = {
+  autoClose: true,
+  idleMinutes: 30,
+  idleMinutesByGroup: { ...IDLE_MINUTES_BY_GROUP },
+  keepGroups: [],
+}
+
+/**
+ * 归一化配置。顶层 autoClose / idleMinutes / idleMinutesByGroup 优先，
+ * 老配置的 idle.enabled / idle.minutes 仍兼容（不写就用缺省）。
+ * 组名统一转小写存，取的时候也按小写比对。
+ */
+export function normalizeIdle(raw, top) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const root = top && typeof top === 'object' && !Array.isArray(top) ? top : {}
   const num = (value, fallback) => {
     const n = Number(value)
     return Number.isFinite(n) && n >= 0 ? n : fallback
   }
+  const byGroup = {}
+  const mapSrc = root.idleMinutesByGroup ?? src.idleMinutesByGroup
+  if (mapSrc && typeof mapSrc === 'object' && !Array.isArray(mapSrc)) {
+    for (const [k, v] of Object.entries(mapSrc)) {
+      const n = Number(v)
+      const key = String(k).trim().toLowerCase()
+      if (key && Number.isFinite(n) && n >= 0) byGroup[key] = n
+    }
+  }
+  for (const [k, v] of Object.entries(IDLE_MINUTES_BY_GROUP)) {
+    const key = k.toLowerCase()
+    if (!(key in byGroup)) byGroup[key] = v
+  }
   return {
-    enabled: src.enabled !== false, // 只有明确写 false 才关，缺省是开
-    rounds: num(src.rounds, IDLE_DEFAULT.rounds),
-    minutes: num(src.minutes, IDLE_DEFAULT.minutes),
+    autoClose: root.autoClose !== false && src.enabled !== false, // 只认明确写 false
+    idleMinutes: num(root.idleMinutes, num(src.minutes, IDLE_DEFAULT.idleMinutes)),
+    idleMinutesByGroup: byGroup,
     keepGroups: Array.isArray(src.keepGroups)
       ? src.keepGroups.map((x) => String(x)).filter(Boolean)
       : [],
   }
+}
+
+/** 取这一组的闲置分钟数：组里配了用组里的，没配用顶层 idleMinutes。 */
+export function minutesForGroup(cfg, group) {
+  const fallback = Number(cfg?.idleMinutes)
+  const def = Number.isFinite(fallback) && fallback >= 0 ? fallback : IDLE_DEFAULT.idleMinutes
+  const map = cfg?.idleMinutesByGroup
+  const key = String(group ?? '').trim().toLowerCase()
+  if (!key || !map || typeof map !== 'object') return def
+  const n = Number(map[key])
+  return Number.isFinite(n) && n >= 0 ? n : def
 }
 
 function readConfig() {
@@ -54,30 +104,32 @@ function readConfig() {
       keep: json.keep || [],
       groups: json.groups || {},
       trim: json.trim || null,
-      idle: normalizeIdle(json.idle),
+      idle: normalizeIdle(json.idle, json),
     }
   } catch {
-    return { keep: [], groups: {}, trim: null, idle: normalizeIdle(null) }
+    return { keep: [], groups: {}, trim: null, idle: normalizeIdle(null, null) }
   }
 }
 
 /**
  * 纯函数：这一组该不该按闲置关掉。
- * 两条都满足才关 —— 距最后一次使用 ≥ cfg.minutes 分钟，且距今 ≥ cfg.rounds 轮。
- * enabled 为 false 直接不关；时间/轮次参数缺省按 0 处理（即条件自动满足）。
+ * 只有「距最后一次使用 ≥ 该组的闲置分钟数」才关（组里配了用组里的，没配用顶层 idleMinutes）：
+ * - autoClose 为 false → 永不自动关；
+ * - busyElsewhere（别的会话/子代理/后台任务刚用过）→ 不关；
+ * - 本轮或上一轮刚用过（turn 差 ≤ 1）→ 不关，别切正在进行中的会话。
  */
-export function shouldIdleClose(lastUsedMs, lastTurn, nowMs, turn, cfg) {
-  if (!cfg || cfg.enabled === false) return false
+export function shouldIdleClose(lastUsedMs, lastTurn, nowMs, turn, cfg, busyElsewhere = false, group = '') {
+  if (!cfg || cfg.autoClose === false || cfg.enabled === false) return false
   const used = Number(lastUsedMs)
   if (!Number.isFinite(used)) return false
   const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()
+  if (now < used) return false
+  if (busyElsewhere) return false
+  const needMs = minutesForGroup(cfg, group) * 60000
+  if (now - used < needMs) return false
   const usedTurn = Number.isFinite(Number(lastTurn)) ? Number(lastTurn) : 0
   const curTurn = Number.isFinite(Number(turn)) ? Number(turn) : 0
-  const minutes = Number(cfg.minutes)
-  const rounds = Number(cfg.rounds)
-  const needMs = (Number.isFinite(minutes) && minutes > 0 ? minutes : 0) * 60000
-  const needRounds = Number.isFinite(rounds) && rounds > 0 ? rounds : 0
-  return now - used >= needMs && curTurn - usedTurn >= needRounds
+  return curTurn - usedTurn > 1
 }
 
 function pad(n) {
@@ -147,8 +199,7 @@ export function apply(ctx) {
   const usage = new Map()
 
   // ---------------------------------------------------------------- 统计
-  // 内存里累加，攒够 STATS_FLUSH_EVERY 次或每轮开头落一次盘；写失败只记日志。
-  const STATS_FLUSH_EVERY = 20
+  // 内存里累加，工具一用就立刻落盘（lastUsedMs 要准），写失败只记日志。
   let stats = loadStats()
   let statsDirty = 0
 
@@ -174,6 +225,7 @@ export function apply(ctx) {
     }
     if (!Number.isFinite(Number(row.calls))) row.calls = 0
     if (!Number.isFinite(Number(row.shutByIdle))) row.shutByIdle = 0
+    if (!Number.isFinite(Number(row.lastUsedMs))) row.lastUsedMs = 0
     return row
   }
 
@@ -229,8 +281,15 @@ export function apply(ctx) {
 
   // 手动开组也算「刚用过」，不然刚开就被闲回收
   function noteOpen(agent, group) {
+    const now = Date.now()
     const st = usageOf(agent)
-    st.groups.set(String(group).toLowerCase(), { at: Date.now(), turn: st.turn })
+    st.groups.set(String(group).toLowerCase(), { at: now, turn: st.turn })
+    // 内存里的启用状态立刻生效（opened 已在调用方加过），时间也落盘
+    const row = statsRow(group)
+    row.lastUsedMs = now
+    row.lastUsed = fmtMinute(now)
+    statsDirty += 1
+    flushStats(true)
   }
 
   function noteUse(agent, group) {
@@ -240,10 +299,11 @@ export function apply(ctx) {
     const row = statsRow(group)
     row.calls = Number(row.calls || 0) + 1
     row.lastUsed = fmtMinute(now)
+    row.lastUsedMs = now // 每次用都续命；毫秒精度，供闲置判断和重启后恢复
     statsDirty += 1
   }
 
-  // 工具跑成功后记一笔：只认成功的工具调用（tools/post-execute 判 accept）
+  // 工具被调用就记一笔（不分成功失败，只要真的调了就算在用）
   function recordToolUse(exec) {
     const agent = exec?.agent
     const tool = exec?.name
@@ -253,7 +313,8 @@ export function apply(ctx) {
     const group = groupOfTool(low)
     if (!group) return
     noteUse(agent, group)
-    if (statsDirty >= STATS_FLUSH_EVERY) flushStats()
+    // 立刻落盘：别等攒够次数，组刚用过就该留下时间
+    flushStats(true)
   }
 
   function writeIdleLog(agent, item, nowMs) {
@@ -268,13 +329,30 @@ export function apply(ctx) {
   }
 
   /**
+   * 别的会话、子代理或后台任务是不是刚用过这一组。
+   * 有就跳过回收，等它自己闲够久再说。
+   */
+  function groupBusyElsewhere(agent, group, nowMs, idle) {
+    const low = String(group).toLowerCase()
+    const windowMs = minutesForGroup(idle, low) * 60000
+    for (const [other, st] of usage) {
+      if (other === agent) continue
+      const rec = st.groups.get(low)
+      if (!rec) continue
+      if (!openSet(other).has(low)) continue
+      if (nowMs - Number(rec.at) < windowMs) return true
+    }
+    return false
+  }
+
+  /**
    * 把开了够久没用的组收回去：从 opened 移除 + 重新应用 restrict（真藏）。
    * 返回这次关掉的组；出错只抛给调用方记日志，不影响请求。
    */
   function checkIdle(agent, turn, nowMs) {
     const cfg = readConfig()
     const idle = cfg.idle
-    if (!idle.enabled) return []
+    if (!idle.autoClose) return []
     const open = opened.get(agent)
     if (!open || open.size === 0) return []
     const keepSet = new Set(cfg.keep.map((x) => String(x).toLowerCase()))
@@ -293,11 +371,14 @@ export function apply(ctx) {
       if (!hideable) continue
       let rec = st.groups.get(low)
       if (!rec) {
-        // 老版本开着但没记录：从现在开始算，下一轮起才有资格关
-        st.groups.set(low, { at: nowMs, turn })
+        // 本会话没记录过：优先拿落盘的最后使用时间，没记录才从现在开始算
+        const persisted = Number(stats.groups[group]?.lastUsedMs)
+        const at = Number.isFinite(persisted) && persisted > 0 && persisted <= nowMs ? persisted : nowMs
+        st.groups.set(low, { at, turn })
         continue
       }
-      if (!shouldIdleClose(rec.at, rec.turn, nowMs, turn, idle)) continue
+      const busy = groupBusyElsewhere(agent, group, nowMs, idle)
+      if (!shouldIdleClose(rec.at, rec.turn, nowMs, turn, idle, busy, group)) continue
       open.delete(low)
       closed.push({
         group,
@@ -427,14 +508,29 @@ export function apply(ctx) {
     reapplyMap.set(agent, reapply)
     reapply()
 
-    // 拦执行：藏起来的工具被调用就提示先开组
-    scoped.guard?.((execution) => {
-      if (!hiddenFor(agent).has(execution.name)) return undefined
-      const { groups } = readConfig()
-      const group = Object.keys(groups).find((g) =>
-        groups[g].some((t) => String(t).toLowerCase() === String(execution.name).toLowerCase())
-      )
-      return `工具 ${execution.name} 在未打开的组「${group}」里，先调 ${GATE}({"action":"open","group":"${group}"})`
+    // 拦执行：藏起来的工具被调用就提示先开组；没被挡的一律记一次使用（用一次续一次命）
+    // 注意：新版 DSH 的 guard 回调不一定给 next，用 rest 参数兜住，别再直接调 next()
+    scoped.guard?.((...guardArgs) => {
+      const execution = guardArgs[0] ?? {}
+      const guardNext = guardArgs.find((a) => typeof a === 'function')
+      if (hiddenFor(agent).has(execution.name)) {
+        const { groups } = readConfig()
+        const group = Object.keys(groups).find((g) =>
+          groups[g].some((t) => String(t).toLowerCase() === String(execution.name).toLowerCase())
+        )
+        return `工具 ${execution.name} 在未打开的组「${group}」里，先调 ${GATE}({"action":"open","group":"${group}"})`
+      }
+      // 没被挡的调用就在用这一组：立刻把这一组的 lastUsed 续上并落盘
+      try {
+        const group = groupOfTool(execution.name)
+        if (group) {
+          noteUse(agent, group)
+          flushStats(true)
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`tool-gate: 记使用失败：${error?.message ?? error}`)
+      }
+      return typeof guardNext === 'function' ? guardNext() : undefined
     })
 
     // 每轮开头：推进轮次、把攒着的统计落盘、看看有没有该回收的组
@@ -478,12 +574,15 @@ export function apply(ctx) {
 
   // ---- 使用记录（post-execute）----
   try {
-    ctx.on('tools/post-execute', async (exec, result, next) => {
-      const out = await next()
+    ctx.on('tools/post-execute', async (...hookArgs) => {
+      const exec = hookArgs[0]
+      const postNext = hookArgs.find((a) => typeof a === 'function')
+      const out = typeof postNext === 'function' ? await postNext() : hookArgs[1]
       try {
-        const decided = out ?? result
-        if (decided && decided.kind === 'accept') recordToolUse(exec)
-      } catch {}
+        recordToolUse(exec)
+      } catch (error) {
+        ctx.logger?.warn?.(`tool-gate: 记录工具使用失败：${error?.message ?? error}`)
+      }
       return out
     })
   } catch {}

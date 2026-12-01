@@ -1,3 +1,10 @@
+# v0.19.2（2026-12-01）
+- 插件全量覆盖到本机最新（14 个自研）
+- dsh-intent-map：正式写进 dependencies 与 bundles，去掉 cordis.patch.yml 的手写 insert；补齐 exports/engines/displayName
+- dsh-agent-watch：补 readguard，规矩注入覆盖子代理
+- dsh-slim-context：补 memguard，闲置归档占位修好
+- dsh-ctx-alert：认 billing_source=go 的调用不算钱；告警压不动才喊
+- dsh-yuyu-world：规矩合并去重，新增「靠提醒不靠轮询」「先看自己几样」「买菜按需」
 # v0.19.1（2026-11-30）
 - 插件全量覆盖到本机最新（13 个自研）
 - dsh-yuyu-world：规矩合并去重，新增「先看自己几样」「说了就当场做」「派活规矩」「推送处理」

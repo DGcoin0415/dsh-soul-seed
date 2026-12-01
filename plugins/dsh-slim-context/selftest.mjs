@@ -597,7 +597,7 @@ const asm = apply(asmCtx.ctx, {
   alarmBootScan: false,
   archiveDir: path.join(tmpAsm, 'archive'),
 })
-eq('装配 · 默认挂七项（六块模块 + 安全写入口，告警关）', Object.keys(asm.modules).sort(), ['appender', 'boot', 'foldRounds', 'handoff', 'idle', 'meter', 'trim'])
+eq('装配 · 默认挂八项（六块模块 + 记忆页守卫生 + 安全写入口，告警关）', Object.keys(asm.modules).sort(), ['appender', 'boot', 'foldRounds', 'handoff', 'idle', 'memGuard', 'meter', 'trim'])
 eq('装配 · 默认不挂告警', Boolean(asm.modules.alarm), false)
 
 const asmSession = makeSurfaceSession(bigConversation(24, 40000), 'session-asm-1')

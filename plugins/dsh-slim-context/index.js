@@ -18,6 +18,7 @@
  *
  * 被压掉的原工具输出：<archiveDir>/dropped-YYYYMMDD.jsonl，一条不丢。
  */
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DEFAULTS as PLAN_DEFAULTS, planTrim, buildPlaceholder, dropFileName, isPlaceholder, classify, messageChars } from './lib/plan.mjs'
@@ -32,6 +33,7 @@ import {
 } from './lib/fold-rounds.mjs'
 import { BOOT_DEFAULTS, installBoot, buildBrief } from './lib/boot.mjs'
 import { ALARM_DEFAULTS, installAlarm, alarmPaths } from './lib/alarm.mjs'
+import { MEMGUARD_DEFAULTS, installMemGuard } from './lib/memguard.mjs'
 import {
   IDLE_DEFAULTS, normalizeIdle, planIdleArchive, planToolBatchArchive, createIdleArchive, installIdleArchive,
   detectDoneWords, diffTaskDone, parseTaskStatus, turnHasToolCall,
@@ -215,7 +217,27 @@ export function apply(ctx = {}, config = {}) {
   // 交接只跟着归档/压缩走：先建 writer，再把它交给 idle / trim
   let handoff = null
   if (cfg.enableHandoff) {
-    handoff = installHandoff(ctx, cfg)
+    // 记忆页收拢（2026-11-30 master 定）：只写每会话一份 shared/交接/<会话id>.md，
+    // 不再往 shared/交接.md 做「最近一份」镜像——那份文件从此由 记忆.md 接管入口。
+    handoff = installHandoff(ctx, { ...cfg, handoffMirror: false })
+    // 写入目标切换（2026-12-01 master 定）：每写一份交接，就往 shared\记忆.md 追加一行指针，
+    // 记忆页从此是唯一入口；交接原文仍按会话单独落盘，不搬动。
+    try {
+      const origWrite = typeof handoff?.write === 'function' ? handoff.write.bind(handoff) : null
+      if (origWrite) {
+        const memoryPage = path.join(cfg.workspace, 'shared', '记忆.md')
+        handoff.write = (input = {}) => {
+          const out = origWrite(input)
+          try {
+            const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ')
+            const file = out?.file || out?.path || ''
+            const line = `- ${stamp} · 交接已写${file ? `：${path.basename(String(file))}` : ''}（原文在 shared\\交接\\<会话id>.md）\n`
+            fs.appendFileSync(memoryPage, line, 'utf8')
+          } catch {}
+          return out
+        }
+      }
+    } catch {}
     modules.handoff = handoff
   }
 
@@ -237,6 +259,40 @@ export function apply(ctx = {}, config = {}) {
   }
   if (cfg.enableBoot) modules.boot = installBoot(ctx, cfg)
   if (cfg.enableAlarm) modules.alarm = installAlarm(ctx, cfg, { meter })
+
+  // 原文归档瘦身（2026-12-01 master 定）：落盘只留聊天，超过 7 天的 dropped-*.jsonl 自动压成 .zst
+  void import('./lib/archive.mjs')
+    .then(({ compressOldDropped }) => { try { compressOldDropped(cfg.archiveDir, { days: 7 }) } catch {} })
+    .catch(() => {})
+
+  // 每日提炼（2026-12-01 master 定）：攒满一天的归档 → 抽成轨道草稿/问题草稿，原文只留聊天
+  if (cfg.enableDailyDistill !== false) {
+    void import('./lib/distill.mjs')
+      .then(({ installDailyDistill }) => {
+        try {
+          modules.distill = installDailyDistill(ctx, {
+            droppedDir: cfg.archiveDir,
+            sessionsRoot: path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'sessions'),
+            outDir: path.join(cfg.workspace, 'shared', 'tracks-drafts'),
+            // 全自动：命令进运维页固定轨道，报错进问题集（2026-12-01 master 定）
+            trackFile: path.join(cfg.workspace, 'shared', '资料', '运维.md'),
+            issueFile: path.join(cfg.workspace, '问题集.md'),
+            stateFile: path.join(path.dirname(cfg.stateFile || path.join(cfg.workspace, 'state', 'x')), 'distill.json'),
+          })
+        } catch {}
+      })
+      .catch(() => {})
+  }
+
+  // 记忆页守卫生（2026-11-30 master 定）：体积体检 + 大日志按月切档，只动体积不动内容
+  if (cfg.enableMemGuard !== false) {
+    modules.memGuard = installMemGuard(ctx, {
+      sharedDir: path.join(cfg.workspace, 'shared'),
+      archiveDir: path.join(cfg.workspace, 'shared', '归档'),
+      logFile: path.join(cfg.archiveDir, 'memguard.log'),
+      ...(cfg.memGuard || {}),
+    })
+  }
 
   const enabled = TOGGLES.filter((key) => cfg[key])
   ctx.logger?.info?.(
