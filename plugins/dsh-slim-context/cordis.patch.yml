@@ -1,4 +1,4 @@
-# dsh-slim-context bundle patch（四合一）
+﻿# dsh-slim-context bundle patch（四合一）
 # 上下文管家唯一配置处：裁剪 / 测量 / 交接 / 首轮注入 / 告警的开关和阈值都在这。
 # 每个 enableXxx 都能单独改 false 关掉，关掉一个不影响别的模块。
 #
@@ -26,19 +26,21 @@
         # mode: off       一刀不裁
         #       emergency 只有真实占用 ≥ pressureStartPct 才兜底压最老的工具输出（默认）
         #       turns     老的固定轮数+字数模式，只作最后兜底，默认不启用
-        mode: 'emergency'
+        mode: 'emergency'         # 2026-12-02 晚改：原来写的是 turns（老轮回模式，每轮都裁一点，
+                                  # 每轮都动前缀 → 缓存全失效、命中率暴跌）。emergency 才是「到 65% 才动一次、
+                                  # 压到 45%，落回 65% 以下才重新武装」，平时完全不碰前缀。
         # 起裁线 50%（2026-12-02 调，原 65）：窗口 1048576 里有 256000 是留给回复的 completion，
         # 真正能给消息用的只有约 792k（=75.6%）。按 65% 算，实际已经到 86% 了才动，会先撞上限再压；
         # 现在 50% 相当于原来口径的 66%，跟平台 80% 之间留出安全距离。
-        pressureStartPct: 50
+        pressureStartPct: 55
         # Fresh（2026-12-02 学 CCI）：最新一条工具结果超过这么多字符，不等起裁线也先压一刀。
         # 0 = 关；这里只处理极端大的结果（6 万字符 ≈ 3 万 token）。
         freshMaxChars: 60000
-        pressureTargetPct: 35     # 一次压到 35% 左右就停（折算实际可用输入约 53%）；低于 35% 不反复压
+        pressureTargetPct: 40     # 一次压到 35% 左右就停（折算实际可用输入约 53%）；低于 35% 不反复压
         digestChars: 200          # 被压的工具输出留前多少字（带一行说明）
         keepSystem: true          # system 提示词 + 每轮注入块（根页/规矩/记忆）全留
         keepRecentTurns: true     # mode=turns 时的硬保底：最近 K 轮不许被字数规则砍
-        recentTurns: 8
+        recentTurns: 40
         maxChars: 0               # 默认 0 = 关。只在 mode=turns 下当旧式的固定字数预算
         keepLastTool: true        # 最近一次工具调用 + 结果成对保留（兜底也不动）
         keepCurrentUser: true     # 当前这轮的 user 消息不留掉
@@ -91,14 +93,14 @@
         enableFoldRounds: true       # 对话轮次折叠总开关
         # 折叠线同步下调（2026-12-02）：原 65/30/30/72 按满窗口算，实际可用输入只有 75.6%，
         # 所以折成 50/25/25/55，跟 trim 的 50/35 一套口径走。
-        foldTriggerPct: 50           # 对话正文 ≥ 这个百分比才折叠（扣掉固定注入模板）
+        foldTriggerPct: 70           # 对话正文 ≥ 这个百分比才折叠（扣掉固定注入模板）
         foldKeepOldestPct: 25        # 折完只留最新 25% 正文，旧边折掉 75%
         foldTargetPct: 25            # 一次折到 25% 以下就停（foldKeepOldestPct 的兼容别名）
         keepRecentRounds: 8          # 永远保留最近 8 轮 + 最后一条 user
         foldMaxRounds: 8             # 一次最多折 8 轮
         foldMaxSentences: 8          # 每轮最多留 8 句关键句
         foldCardMaxChars: 600        # 折叠卡片正文上限
-        foldAbsolutePct: 55          # 平台压不动的绝对线
+        foldAbsolutePct: 75          # 平台压不动的绝对线
         allowModelSummary: false     # 默认 false：全程本地、不调模型、不联网、不花钱
 
         # ---------------- 测量（lib/meter.mjs） ----------------

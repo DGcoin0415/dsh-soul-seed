@@ -96,10 +96,23 @@ export function installSafeAppend(ctx = {}, opts = {}) {
         q.shift()
         done += 1
       } catch (error) {
-        // 不许丢：这条留在队首，下一次 step/start 再试
+        // 连续失败到上限就丢弃，别让一条坏记录堵住整条队列（2026-12-02 修：
+        // seq 找不到的占位记录曾把裁剪彻底卡死，上下文一路涨到爆）
         stats.failed += 1
+        item.__tries = (item.__tries || 0) + 1
+        // 按错误类型定上限（2026-12-02）：序号找不到这种永久错误重试没用，3 次就丢；
+        // 文件锁、磁盘忙这类临时错误给足 30 次，别把能救的记录扔了。
+        const permanent = /not found|not in surface|sourceEventSeqs|shadowed surface|must include|ENOENT|找不到|不存在/.test(String(error?.message ?? error))
+        const limit = permanent ? 3 : 30
+        if (item.__tries >= limit) {
+          q.shift()
+          stats.dropped = (stats.dropped || 0) + 1
+          log(`补写占位连续失败 ${item.__tries} 次（${permanent ? '永久错误' : '临时错误'}），丢弃这条以免堵住队列：${error?.message ?? error}`)
+          continue
+        }
+        // 还没到上限：留在队首，下一次 step/start 再试
         stats.requeued += 1
-        log(`补写占位失败，记录留在队首等下一步重试（第 ${stats.failed} 次）：${error?.message ?? error}`)
+        log(`补写占位失败，记录留在队首等下一步重试（第 ${item.__tries} 次）：${error?.message ?? error}`)
         break
       }
     }

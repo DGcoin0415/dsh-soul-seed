@@ -672,7 +672,7 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
   }
 
   /** 只读跑一遍，给自检/真实日志核验用：不写盘、不改会话。 */
-  function planFor(session, step = 1) {
+  function planFor(session, step = 1, force = false) {
     try {
       const entries = readSurface(session)
       let m = { pct: null, pctBody: null, tokens: 0, window: 0, templateRatio: 0 }
@@ -721,7 +721,7 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
     if (!cfg.enabled) { out.reason = 'enabled=false'; return out }
     const st = stateFor(session.id)
     stats.checks += 1
-    const { entries, pct, pctBody, plan, gate } = planFor(session)
+    const { entries, pct, pctBody, plan, gate } = planFor(session, 1, force)
     stats.lastPct = Number.isFinite(pctBody) ? pctBody : stats.lastPct
     stats.lastTotalPct = Number.isFinite(pct) ? pct : stats.lastTotalPct
     if (gate) { stats.skipped += 1; stats.lastReason = gate; out.reason = gate; return out }
@@ -817,9 +817,9 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
     const last = plan.selected[plan.selected.length - 1]
     // sourceEventSeqs 必须覆盖被影子掉的全部 surface 节点（不只是 readSurface 看得见的那些：
     // 有些节点 deriveEventMessage 抛错会被跳过，但 surface 里还在）。
-    const nodes = Array.isArray(session.surface?.nodes) ? [...session.surface.nodes] : []
-    const i0 = nodes.indexOf(first.seqStart)
-    const i1 = nodes.indexOf(last.seqEnd)
+    const nodes = Array.isArray(session.surface?.nodes) ? [...session.surface.nodes].map(Number) : []
+    const i0 = nodes.indexOf(Number(first.seqStart))
+    const i1 = nodes.indexOf(Number(last.seqEnd))
     const seqs = i0 >= 0 && i1 >= i0
       ? nodes.slice(i0, i1 + 1).map(Number)
       : (() => { const out = []; for (let i = first.startIdx; i <= last.endIdx; i++) out.push(Number(entries[i].seq)); return out })()

@@ -394,10 +394,22 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     let queued = 0  // 占位已排队、等 step/start 补写，覆盖多少条原消息（还没落盘）
     if (!cfg.dryRun) {
       for (const run of runs) {
-        const startSeq = entries[run.start].seq
-        const endSeq = entries[run.end].seq
-        const sourceSeqs = []
-        for (let i = run.start; i <= run.end; i++) sourceSeqs.push(entries[i].seq)
+        const startSeq = Number(entries[run.start].seq)
+        const endSeq = Number(entries[run.end].seq)
+        // sourceEventSeqs 必须覆盖被影子掉的全部 surface 节点（2026-12-02 修，和 idle.mjs 对齐）：
+        // 只用 entries 里看得见的 seq 会漏掉「deriveEventMessage 抛错被跳过、但 surface 里还挂着」
+        // 或之前折叠留下的节点，DSH 校验当场报 missing <seq>，补写重试 3 次就被当永久错误丢掉，
+        // 裁剪永远落不了盘、上下文一路涨到爆。
+        const nodes = Array.isArray(session.surface?.nodes) ? [...session.surface.nodes].map(Number) : []
+        const i0 = nodes.indexOf(startSeq)
+        const i1 = nodes.indexOf(endSeq)
+        let sourceSeqs
+        if (i0 >= 0 && i1 >= i0) {
+          sourceSeqs = nodes.slice(i0, i1 + 1)
+        } else {
+          sourceSeqs = []
+          for (let i = run.start; i <= run.end; i++) sourceSeqs.push(Number(entries[i].seq))
+        }
         try {
           const droppedMessages = []
           for (let i = run.start; i <= run.end; i++) droppedMessages.push(entries[i].message)
