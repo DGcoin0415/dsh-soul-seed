@@ -33,7 +33,10 @@ import {
 } from './lib/fold-rounds.mjs'
 import { BOOT_DEFAULTS, installBoot, buildBrief } from './lib/boot.mjs'
 import { ALARM_DEFAULTS, installAlarm, alarmPaths } from './lib/alarm.mjs'
+import { installSessionPrune } from './lib/session-prune.mjs'
+import { installOverflowRescue } from './lib/overflow.mjs'
 import { MEMGUARD_DEFAULTS, installMemGuard } from './lib/memguard.mjs'
+import { installPanel } from './lib/panel.mjs'
 import {
   IDLE_DEFAULTS, normalizeIdle, planIdleArchive, planToolBatchArchive, createIdleArchive, installIdleArchive,
   detectDoneWords, diffTaskDone, parseTaskStatus, turnHasToolCall,
@@ -214,6 +217,13 @@ export function apply(ctx = {}, config = {}) {
   const appender = installSafeAppend(ctx, { tag: 'slim-context', logFile: path.join(cfg.archiveDir, 'slim-context.log') })
   modules.appender = appender
 
+  // 会话面板（2026-12-02 master 定）：宿主 API + slim_retrieve 工具；客户端在 lib/panel-client.js
+  try {
+    modules.panel = installPanel(ctx, cfg)
+  } catch (error) {
+    ctx.logger?.warn?.('[slim-context] 面板挂载失败（不影响裁剪）：' + (error?.message ?? error))
+  }
+
   // 交接只跟着归档/压缩走：先建 writer，再把它交给 idle / trim
   let handoff = null
   if (cfg.enableHandoff) {
@@ -226,13 +236,26 @@ export function apply(ctx = {}, config = {}) {
       const origWrite = typeof handoff?.write === 'function' ? handoff.write.bind(handoff) : null
       if (origWrite) {
         const memoryPage = path.join(cfg.workspace, 'shared', '记忆.md')
+        const counterFile = path.join(cfg.workspace, 'state', 'handoff-count.json')
+        const readCount = () => { try { return JSON.parse(fs.readFileSync(counterFile, 'utf8')) || {} } catch { return {} } }
         handoff.write = (input = {}) => {
           const out = origWrite(input)
           try {
-            const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ')
-            const file = out?.file || out?.path || ''
-            const line = `- ${stamp} · 交接已写${file ? `：${path.basename(String(file))}` : ''}（原文在 shared\\交接\\<会话id>.md）\n`
-            fs.appendFileSync(memoryPage, line, 'utf8')
+            // 2026-12-02 master 定：记忆页一天只记一条，带累计次数；别每写一份交接就追加一行刷屏。
+            const day = new Date().toISOString().slice(0, 10)
+            const c = readCount()
+            const total = Number(c.total || 0) + 1
+            const today = c.day === day ? Number(c.today || 0) + 1 : 1
+            try {
+              fs.mkdirSync(path.dirname(counterFile), { recursive: true })
+              fs.writeFileSync(counterFile, JSON.stringify({ day, today, total }), 'utf8')
+            } catch { /* 计数写不进去不影响写交接 */ }
+            if (today === 1) {
+              const file = out?.file || out?.path || ''
+              const tail = file ? `，首份 ${path.basename(String(file))}` : ''
+              const line = `- ${day} · 今天开始写交接（此前累计 ${total - 1} 次）；原文在 shared\\交接\\<会话id>.md${tail}\n`
+              fs.appendFileSync(memoryPage, line, 'utf8')
+            }
           } catch {}
           return out
         }
@@ -257,8 +280,30 @@ export function apply(ctx = {}, config = {}) {
       logFile: path.join(cfg.archiveDir, 'slim-context.log'),
     })
   }
+  // 溢出抢救（2026-12-02 master 定）：接口报上下文超限时，跳过阈值强制折一轮再放行
+  if (cfg.enableOverflowRescue !== false && modules.foldRounds?.force) {
+    try {
+      modules.overflow = installOverflowRescue(ctx, cfg, {
+        log: (m) => ctx.logger?.info?.(`[slim-context] ${m}`),
+        forceCompact: async (agent) => {
+          const r = modules.foldRounds.force(agent)
+          return { ok: Boolean(r && r.folded), reason: r?.reason || '' }
+        },
+      })
+    } catch (error) {
+      ctx.logger?.warn?.(`[slim-context] 溢出抢救没挂上：${error?.message ?? error}`)
+    }
+  }
   if (cfg.enableBoot) modules.boot = installBoot(ctx, cfg)
   if (cfg.enableAlarm) modules.alarm = installAlarm(ctx, cfg, { meter })
+  // 老会话归档（2026-12-02 master 定）：超过 pruneDays 天的会话目录每天挪一次，侧栏只留最近几天
+  if (cfg.enableSessionPrune !== false) {
+    try {
+      modules.sessionPrune = installSessionPrune(ctx, cfg, { log: (m) => ctx.logger?.info?.(`[slim-context] ${m}`) })
+    } catch (error) {
+      ctx.logger?.warn?.(`[slim-context] 老会话归档没挂上：${error?.message ?? error}`)
+    }
+  }
 
   // 原文归档瘦身（2026-12-01 master 定）：落盘只留聊天，超过 7 天的 dropped-*.jsonl 自动压成 .zst
   void import('./lib/archive.mjs')

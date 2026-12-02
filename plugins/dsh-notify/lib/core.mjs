@@ -375,9 +375,15 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
 
       const events = []
 
+      const syncLines = []
       if (cfg.sources.yuyu) {
         try {
           const res = await pollYuyu({ cursor: state.yuyuCursor, envFiles: P.yuyuEnvFiles })
+          const nowMs = Date.now()
+          const seen = Array.isArray(state.recentSync)
+            ? state.recentSync.filter((x) => x && nowMs - (x.at || 0) < 30 * 60_000)
+            : []
+          const seenSet = new Set(seen.map((x) => x.t))
           for (const it of res.items) {
             const body = `【鱼的世界】${it.time} ${it.text}`
             events.push({
@@ -385,17 +391,29 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
               text: body,
               sessionId: '',
             })
-            // 同时往最近一条会话塞一份，让米萨自己也看得见（2026-11-27 master 定）
+            const line = `${it.time} ${it.text}`
+            // 同一条事件 30 分钟内只进会话一次（2026-12-02 master 定）
+            if (seenSet.has(line)) continue
+            seenSet.add(line)
+            seen.push({ t: line, at: nowMs })
+            syncLines.push(line)
+          }
+          state.recentSync = seen.slice(-80)
+          if (res.cursor) state.yuyuCursor = res.cursor
+          saveState(state)
+          // 一次 tick 里的多条合成一条摘要再喂进会话，别一条一条补（2026-12-02 master 定）
+          if (syncLines.length) {
             try {
               const sid = String(cfg.fallbackSession || '').trim() || latestSession(state)
               const agent = sid ? resolveAgent(sid) : null
               if (agent && typeof agent.followup === 'function') {
-                agent.followup(sessionMessage(`【鱼的世界·同步】${it.time} ${it.text}`))
+                const head = syncLines.slice(0, 6).map((l) => `· ${l}`).join('\n')
+                const more = syncLines.length > 6 ? `\n（另有 ${syncLines.length - 6} 条没列）` : ''
+                const title = syncLines.length > 1 ? `【鱼的世界·同步】${syncLines.length} 条` : '【鱼的世界·同步】'
+                agent.followup(sessionMessage(`${title}\n${head}${more}`))
               }
             } catch {}
           }
-          if (res.cursor) state.yuyuCursor = res.cursor
-          saveState(state)
         } catch (e) {
           log(`拉鱼世界通知失败：${redact(e?.message || e)}`)
         }

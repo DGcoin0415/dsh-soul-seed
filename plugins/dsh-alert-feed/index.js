@@ -236,7 +236,7 @@ export function apply(ctx, config) {
         () =>
           prompt.section({
             name: 'alert-feed',
-            order: 160,
+            order: 1040,
             text,
           }),
         'dsh-alert-feed: recent alerts',

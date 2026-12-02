@@ -20,6 +20,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import {
   classify,
   buildPlaceholder,
@@ -39,6 +40,25 @@ import {
 import { findSessionFile } from './meter.mjs'
 import { atomicWrite } from './handoff.mjs'
 import { isExplicitPath, resolveWorkspace, sessionCwd, workspacePaths } from './workspace.mjs'
+
+/**
+ * 找 causal-client.mjs（联想插件的边库客户端）。跟 fold-rounds.mjs 里那份同源：
+ * 源码副本与运行副本层数不同，按候选路径依次找，找不到返回 null（调用处记日志，别静默吞）。
+ */
+function causalClientUrl() {
+  let here = null
+  try { here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')) } catch {}
+  const cands = [
+    process.env.DSH_CAUSAL_CLIENT_PATH,
+    here && path.resolve(here, '../../../lib/causal-client.mjs'),
+    here && path.resolve(here, '../../../../../lib/causal-client.mjs'),
+    path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'lib', 'causal-client.mjs'),
+  ].filter(Boolean)
+  for (const c of cands) {
+    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch {}
+  }
+  return null
+}
 
 export const IDLE_DEFAULTS = {
   enableIdleArchive: true,      // 闲置/事件归档总开关
@@ -729,6 +749,61 @@ export function createIdleArchive(ctx = {}, config = {}, deps = {}) {
         return { applied: 0, archived: 0, savedChars: 0, maxSeq: -1, failed: true }
       }
     }
+    // 归档成功后两件事一起做（2026-12-02 master 定，跟折叠那条路径对齐）：
+    //   ① 登记「哪段被折了、原文在哪个 jsonl」——之后能顺着索引捞原文；
+    //   ② 把被折内容的「因→果」抽成因果边——之后能顺着因果链查当初为什么这么定。
+    void (async () => {
+      const seqs = droppedEntries.map((d) => Number(d.seq)).filter((n) => Number.isFinite(n))
+      const range = seqs.length ? `${Math.min(...seqs)}..${Math.max(...seqs)}` : ''
+      let recordEvent = null
+      let recordEdge = null
+      try {
+        const clientUrl = causalClientUrl()
+        if (clientUrl) {
+          const client = await import(clientUrl)
+          recordEvent = client.recordEvent || null
+          recordEdge = client.recordEdge || null
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`[slim-context] 因果边库没接上（不影响归档）：${error?.message || error}`)
+      }
+      if (recordEvent) {
+        try {
+          await recordEvent({
+            kind: 'slim.archive',
+            title: `闲置归档 ${droppedEntries.length} 条${range ? `（seq ${range}）` : ''}`,
+            source: `slim-context:${session.id || ''}`,
+          })
+        } catch {}
+      }
+      if (recordEdge && cfg.causalTags !== false) {
+        try {
+          const { extractCausalPairs } = await import('./causal-tags.mjs')
+          const picked = droppedEntries.map((d) => {
+            const msg = d.message ?? d.msg ?? d
+            return {
+              seq: Number(d.seq),
+              text: typeof msg === 'string' ? msg : '',
+              content: msg && typeof msg === 'object' ? msg.content : undefined,
+            }
+          })
+          const pairs = extractCausalPairs(picked, { maxPairs: 8 })
+          for (const p of pairs) {
+            await recordEdge({
+              cause: p.cause,
+              effect: p.effect,
+              tags: [...p.tags, 'slim.archive'],
+              source: `slim-context:${session.id || ''}#${fileName || ''}#seq${p.seq}`,
+            })
+          }
+          if (pairs.length > 0) {
+            ctx.logger?.info?.(`[slim-context] 闲置归档因果标签：抽出 ${pairs.length} 条边（seq ${range}）`)
+          }
+        } catch (error) {
+          ctx.logger?.warn?.(`[slim-context] 因果标签抽取失败（不影响归档）：${error?.message || error}`)
+        }
+      }
+    })()
     if (cfg.dryRun) return { applied: 0, archived: droppedEntries.length, savedChars: 0, maxSeq: -1, dryRun: true }
 
     // 装配错误就当场抛：生产装配必须传 appender；裸 session.append 会把 developer/message

@@ -30,6 +30,10 @@ import {
 import { installTrim, makePlaceholderMessage } from './lib/trim.mjs'
 import { installSafeAppend } from './lib/safe-append.mjs'
 import {
+  parseSavedChars, savedTokensFromChars, parseHitRate, parseRetrieves,
+  retrieveFromDropped, bumpRetrieves, readRetrieves, installPanel,
+} from './lib/panel.mjs'
+import {
   splitStablePrefix, segmentMessages, compressionCost, templateIndexSet,
 } from './lib/prefix.mjs'
 import {
@@ -597,7 +601,7 @@ const asm = apply(asmCtx.ctx, {
   alarmBootScan: false,
   archiveDir: path.join(tmpAsm, 'archive'),
 })
-eq('装配 · 默认挂八项（六块模块 + 记忆页守卫生 + 安全写入口，告警关）', Object.keys(asm.modules).sort(), ['appender', 'boot', 'foldRounds', 'handoff', 'idle', 'memGuard', 'meter', 'trim'])
+eq('装配 · 默认挂十一项（六块模块 + 记忆页守卫生 + 安全写入口 + 会话面板 + 老会话归档 + 溢出抢救，告警关）', Object.keys(asm.modules).sort(), ['appender', 'boot', 'foldRounds', 'handoff', 'idle', 'memGuard', 'meter', 'overflow', 'panel', 'sessionPrune', 'trim'])
 eq('装配 · 默认不挂告警', Boolean(asm.modules.alarm), false)
 
 const asmSession = makeSurfaceSession(bigConversation(24, 40000), 'session-asm-1')
@@ -809,10 +813,13 @@ const idleHandoffText = readText(idleCfg.handoffFile)
 check('归档后 · 写了交接（触发写明是闲置）', idleHandoffText.includes('闲置 20 分钟归档'), idleHandoffText.slice(0, 200))
 check('归档后 · 交接是接续式', idleHandoffText.includes('## 没完的活') && idleHandoffText.includes('## 下一步'))
 
+// 第一次归档可能按段折出多个占位（每段一个，中间的保留内容不动），
+// 所以这里不断言「恰好 1 个」，而是断言「再跑两次不再新增」——这才是去重该保证的。
+const afterFirstArchive = placeholderCount(idleSession)
 await fire(idleCtx.handlers, 'agent/pre-step', { step: 1, agent: { session: idleSession } }, async () => 'next')
 await fire(idleCtx.handlers, 'agent/pre-step', { step: 1, agent: { session: idleSession } }, async () => 'next')
 eq('同一段闲置跑三次 · 只归档一次', idleMod.stats.archives, 1)
-eq('同一段闲置跑三次 · 第二次起没再追加节点', placeholderCount(idleSession), 1)
+eq('同一段闲置跑三次 · 第二次起没再追加节点', placeholderCount(idleSession), afterFirstArchive)
 
 const idleState = JSON.parse(readText(idleCfg.idleStateFile))
 check('state 里记了会话 / 水位线 / 已归档', Boolean(idleState.sessions['session-idle-int'])
@@ -944,6 +951,109 @@ try {
   if (bad.length) process.exitCode = 1
 } catch (e) {
   console.log('正文百分比用例异常：', e && e.message)
+  process.exitCode = 1
+}
+
+// ================================================================ 19. 会话面板（已省 token / 命中率 / 恢复次数）
+try {
+  const panelResults = []
+  const pcheck = (name, ok, detail) => panelResults.push({ name, ok, detail })
+
+  // ① 日志字数累加与折算
+  {
+    const log = [
+      '2026-12-02T01:00:00.000Z [slim-context] 工具批次 → 归档 0 条（腾出约 120 字，保留最近 2 轮）',
+      '2026-12-02T01:05:00.000Z [slim-context] 闲置 40 分钟 → 归档 1 条（腾出 30 字）',
+      '2026-12-02T01:06:00.000Z [slim-context] step/start 补写成功 2 条',
+    ].join('\n')
+    pcheck('日志累加「腾出约 N 字」', parseSavedChars(log) === 150, `得到 ${parseSavedChars(log)}，期望 150`)
+    pcheck('0 字不误加', parseSavedChars('腾出约 0 字 腾出约 0 字') === 0, `得到 ${parseSavedChars('腾出约 0 字 腾出约 0 字')}`)
+    pcheck('字数折 token（160 字 ÷ 1.6 = 100）', savedTokensFromChars(160) === 100, `得到 ${savedTokensFromChars(160)}`)
+  }
+
+  // ② 命中率只取最后 5 条（分母 = inputTokens + cacheReadTokens，不能用 totalTokens）
+  {
+    const usages = [
+      { cacheReadTokens: 99999, inputTokens: 1, totalTokens: 100000 },
+      { cacheReadTokens: 10, inputTokens: 90, totalTokens: 100 },
+      { cacheReadTokens: 20, inputTokens: 80, totalTokens: 100 },
+      { cacheReadTokens: 30, inputTokens: 70, totalTokens: 100 },
+      { cacheReadTokens: 40, inputTokens: 60, totalTokens: 100 },
+      { cacheReadTokens: 50, inputTokens: 50, totalTokens: 500 },
+    ]
+    // 后 5 条：cache 10+20+30+40+50 = 150，分母 (90+10)+(80+20)+(70+30)+(60+40)+(50+50) = 500 → 30%
+    pcheck('命中率取最后 5 条', parseHitRate(usages) === 30, `得到 ${parseHitRate(usages)}，期望 30`)
+    pcheck('无 usage 返回 null', parseHitRate([]) === null, `得到 ${parseHitRate([])}`)
+    pcheck('分母为 0 的样本跳过', parseHitRate([{ cacheReadTokens: 0, inputTokens: 0, totalTokens: 0 }]) === null, 'n/a')
+  }
+
+  // ③ panel-counts 读写
+  {
+    pcheck('坏 JSON 算 0', parseRetrieves('{oops') === 0, `得到 ${parseRetrieves('{oops')}`)
+    pcheck('负数算 0', parseRetrieves('{"retrieves":-3}') === 0, `得到 ${parseRetrieves('{"retrieves":-3}')}`)
+    pcheck('正常值原样读', parseRetrieves('{"retrieves":7}') === 7, `得到 ${parseRetrieves('{"retrieves":7}')}`)
+  }
+
+  // ④ 归档原文找回 + 计数 + API/工具注册（临时目录，不碰真数据）
+  {
+    const dir = tmpWorkspace('panel')
+    const countsFile = path.join(dir, 'panel-counts.json')
+    writeText(path.join(dir, 'dropped-20261202.jsonl'), [
+      JSON.stringify({ ts: 'x', sessionId: 'session-abc-123', seq: 41, reason: 'tool-batch', message: { role: 'tool', content: [{ type: 'text', text: '不要这条' }] } }),
+      JSON.stringify({ ts: 'y', sessionId: 'session-abc-123', seq: 42, reason: 'emergency-prune', message: { role: 'tool', content: [{ type: 'text', text: '这是被裁掉的原文' }] } }),
+    ].join('\n') + '\n')
+    const got = retrieveFromDropped(dir, 'abc-123', 42)
+    pcheck('按 seq + 短 sessionId 找回原文', got && got.text === '这是被裁掉的原文', JSON.stringify(got && (got.text || got.error)))
+    pcheck('找不存在的 seq 返回 error', !!retrieveFromDropped(dir, 'abc-123', 999).error, 'n/a')
+
+    pcheck('初始 retrieves=0', readRetrieves(countsFile) === 0, `得到 ${readRetrieves(countsFile)}`)
+    pcheck('bump 后 =1', bumpRetrieves(countsFile) === 1 && readRetrieves(countsFile) === 1, `得到 ${readRetrieves(countsFile)}`)
+
+    const routes = {}
+    const tools = {}
+    const fakeCtx = {
+      inject(services, cb) {
+        const name = services[0]
+        const c = {
+          webServer: { register: (r) => { routes[r.path] = r; return () => {} } },
+          get(k) {
+            if (k === 'tools') return { register: (def) => { tools[def && def.name] = def; return () => {} } }
+            if (k === 'webServer') return c.webServer
+            return undefined
+          },
+          effect(fn) { fn(); return () => {} },
+        }
+        cb(c)
+      },
+    }
+    installPanel(fakeCtx, { archiveDir: dir })
+    pcheck('API 路由 /api/slim-panel/stats 已注册', !!routes['/api/slim-panel/stats'], Object.keys(routes).join(','))
+    pcheck('工具 slim_retrieve 已注册', !!tools.slim_retrieve, Object.keys(tools).join(','))
+
+    if (routes['/api/slim-panel/stats']) {
+      let body = ''
+      const res = { writeHead() {}, end(s) { body = s } }
+      await routes['/api/slim-panel/stats'].handler({ method: 'GET' }, res)
+      let parsed = null
+      try { parsed = JSON.parse(body) } catch {}
+      pcheck('stats 返回三个字段', !!parsed && ['savedTokens', 'hitRate', 'retrieves'].every((k) => k in parsed), body.slice(0, 160))
+      pcheck('stats 里 retrieves 读的是真实计数', !!parsed && parsed.retrieves === 1, `得到 ${parsed && parsed.retrieves}`)
+    }
+
+    if (tools.slim_retrieve) {
+      const before = readRetrieves(countsFile)
+      const out = await tools.slim_retrieve.execute({ sessionId: 'abc-123', seq: 42 })
+      pcheck('slim_retrieve 返回原文', out && out.text === '这是被裁掉的原文', JSON.stringify(out && (out.text || out.error)))
+      pcheck('每调用一次 retrieves +1', readRetrieves(countsFile) === before + 1, `前 ${before}，后 ${readRetrieves(countsFile)}`)
+    }
+  }
+
+  const badPanel = panelResults.filter((x) => !x.ok)
+  for (const r of panelResults) check(`[会话面板] ${r.name}`, r.ok, r.detail)
+  console.log(`会话面板用例：${panelResults.length - badPanel.length}/${panelResults.length} 通过`)
+  if (badPanel.length) process.exitCode = 1
+} catch (e) {
+  console.log('会话面板用例异常：', e && e.message)
   process.exitCode = 1
 }
 

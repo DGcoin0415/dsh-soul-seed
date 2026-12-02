@@ -1,0 +1,37 @@
+{
+  "name": "dsh-mood",
+  "version": "0.1.0",
+  "private": true,
+  "description": "好感与心情：档位由分数算、每轮注入行为倾向、改分写因果边、每日回落（接管 people.json）",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "selftest.mjs",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "Mood",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-mood",
+    "deepseek-harness",
+    "affinity",
+    "mood"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

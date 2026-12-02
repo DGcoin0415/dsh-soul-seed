@@ -9,6 +9,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 
 export const name = 'dsh-tracks'
 export const inject = ['tools']
@@ -550,6 +552,54 @@ export function run(args = {}) {
 }
 
 export function apply(ctx) {
+  // ------------------------------------------------ 防重做钩子（2026-12-02 master 定）
+  // 改插件源码后自动跑一遍 check-done（这功能以前做过没），结果塞回会话，不等谁提醒。
+  // 注意：DSH 只有 tool/call 事件（事后），没有执行前拦截，所以是「改完立刻提示」，
+  // 不假装能在写之前拦住。
+  try {
+    ctx.on('session/event', (session, event) => {
+      try {
+        if (!event || event.type !== 'tool/call') return
+        const toolName = String(event.data?.name || '')
+        if (toolName !== 'write' && toolName !== 'edit') return
+        let args = {}
+        try { args = JSON.parse(String(event.data?.arguments || '{}')) } catch { return }
+        const filePath = String(args.file_path || args.path || '')
+        if (!/[\\/]plugins[\\/]/.test(filePath)) return
+        const parts = filePath.split(/[\\/]/)
+        const at = parts.map((p) => p.toLowerCase()).lastIndexOf('plugins')
+        const pluginName = String(parts[at + 1] || '')
+        if (!pluginName) return
+        const script = path.join(workspaceDir(), 'check-done.mjs')
+        if (!fs.existsSync(script)) return
+        const query = [pluginName.replace(/^dsh-/, ''), path.basename(filePath).replace(/\.[^.]+$/, '')]
+          .filter(Boolean).join(' ')
+        execFile(
+          process.execPath,
+          [script, query],
+          { cwd: workspaceDir(), timeout: 20000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+          (err, stdout) => {
+            try {
+              const out = String(stdout || '').trim()
+              if (!out || /没查到/.test(out)) return
+              const text = `[轨道·先查做过没] 刚改了 ${pluginName}/${path.basename(filePath)}，自动查了一遍「以前做过没」：\n\n${out.slice(0, 1400)}\n\n命中的话：该补的补、该改的改，别重做。`
+              const msg = {
+                id: randomUUID(),
+                role: 'user',
+                content: [{ type: 'text', text }],
+                source: { kind: 'tracks-check-done', form: 'notice', summary: text.slice(0, 120) },
+              }
+              try {
+                if (session?.status === 'idle') session.followup(msg)
+                else session.inject(msg)
+              } catch {}
+            } catch {}
+          },
+        )
+      } catch {}
+    })
+  } catch {}
+
   ctx.inject(['tools'], (toolCtx) => {
     try {
       toolCtx.tools.register({

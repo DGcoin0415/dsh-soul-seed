@@ -28,7 +28,22 @@ const SLIM_LOG = path.join(os.homedir(), '.dsh', 'slim-context', 'slim-context.l
 const TOOL_STATS = path.join(os.homedir(), '.dsh', 'im', 'tool-gate-stats.json')
 const HANDOFF = path.join(os.homedir(), '.dsh', 'im', 'shared', '交接.md')
 const BOM_CHECK = path.join(os.homedir(), '.dsh', 'im', 'bom-check.mjs')
+const BOM_RUN_LOG = path.join(os.homedir(), '.dsh', 'selfcheck', 'run-bom.log')
 const PROFILE_NM = path.join(os.homedir(), '.dsh', 'profiles', 'desktop', 'node_modules')
+const PROFILE_DIR = path.join(os.homedir(), '.dsh', 'profiles', 'desktop')
+
+/** 从 profile 的 bundles 自动读出该查的自研插件；读不到退回固定名单（2026-12-01 报告 M4） */
+export function readBundlePlugins() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, 'package.json'), 'utf8'))
+    const list = pkg?.dsh?.profile?.bundles
+    if (!Array.isArray(list)) return OWN_PLUGINS
+    const names = list.filter((n) => typeof n === 'string' && /^dsh-/.test(n) && !n.startsWith('@'))
+    return names.length ? names : OWN_PLUGINS
+  } catch {
+    return OWN_PLUGINS
+  }
+}
 
 function clamp(n, lo, hi, dft) {
   const x = Number(n)
@@ -74,7 +89,7 @@ function checkFanshen() {
   // 未来时间（时钟偏差）按刚翻过算
   if (ageMin < -5) return { ok: true, text: `上次翻身 ${name}（时钟偏差，按刚翻身算）` }
   if (ageMin <= 10) return { ok: true, text: `上次翻身 ${name}（${Math.max(0, Math.round(ageMin))} 分钟前）` }
-  return { ok: false, text: `上次翻身 ${name}（${Math.round(ageMin / 60)} 小时前，不像刚翻过）` }
+  return { ok: false, text: `上次翻身 ${name}（${Math.round(ageMin / 60)} 小时前，不像刚翻过；可能 master 手动重启了，没走 fanshen.ps1）` }
 }
 
 function checkPermission(dir) {
@@ -133,26 +148,56 @@ function checkPlugins(plugins) {
 }
 
 function checkSlimArchive() {
-  const lines = tail(SLIM_LOG, 3)
-  if (lines.length === 0) return { ok: false, text: '读不到 slim-context.log' }
-  // 找「腾出 N 字」；0 字=没真腾出空间
-  let latest = null
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const s = lines[i]
-    const m = s.match(/腾出\s*(\d+)\s*字/)
-    if (m) {
-      latest = { n: Number(m[1]), line: s }
-      break
+  // 2026-12-01 master 定：别只看日志里那条「工具批次 → 归档 0 条」（那条常没活干，会一直报 0），
+  // 改成看实际产出——今天的 dropped-*.jsonl 有没有内容、folds/ 里有没有新折叠。
+  const ARCH = path.join(os.homedir(), '.dsh', 'slim-context')
+  const dayKey = (() => {
+    const d = new Date()
+    const p = (n) => String(n).padStart(2, '0')
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`
+  })()
+  const out = []
+  let todayKB = 0
+  try {
+    const f = path.join(ARCH, `dropped-${dayKey}.jsonl`)
+    if (fs.existsSync(f)) todayKB = Math.round(fs.statSync(f).size / 1024)
+  } catch {}
+  if (todayKB > 0) out.push(`今天归档 ${todayKB} KB`)
+
+  let foldCount = 0
+  let lastFoldAt = 0
+  try {
+    // folds/<日期>/fold-*.raw.md 是按天分目录的，得递归找
+    const walk = (dir) => {
+      for (const n of fs.readdirSync(dir)) {
+        const full = path.join(dir, n)
+        const st = fs.statSync(full)
+        if (st.isDirectory()) walk(full)
+        else if (/\.raw\.md$/i.test(n)) {
+          foldCount += 1
+          if (st.mtimeMs > lastFoldAt) lastFoldAt = st.mtimeMs
+        }
+      }
     }
-    if (/腾出/.test(s)) {
-      latest = { n: NaN, line: s }
-      break
-    }
+    walk(path.join(ARCH, 'folds'))
+  } catch {}
+  if (foldCount > 0) {
+    const hours = Math.round((Date.now() - lastFoldAt) / 3_600_000)
+    out.push(`折叠 ${foldCount} 组（最近 ${hours} 小时前）`)
   }
-  if (!latest) return { ok: false, text: '尾部 3 行没看到「腾出」记录' }
-  if (Number.isNaN(latest.n)) return { ok: false, text: '识别不了腾出字数：' + latest.line.slice(0, 100) }
-  if (latest.n <= 0) return { ok: false, text: '最近一轮只腾出 0 字（没真腾出空间）' }
-  return { ok: true, text: `最近一轮腾出 ${latest.n} 字` }
+
+  if (out.length) return { ok: true, text: out.join('；') }
+
+  // 今天还没产出，退回看日志：只要有任一条「腾出 N 字」且 N>0 也算在干活
+  const lines = tail(SLIM_LOG, 8)
+  if (lines.length === 0) return { ok: false, text: '读不到 slim-context.log，也没有归档产出' }
+  let best = 0
+  for (const s of lines) {
+    const m = s.match(/腾出\s*(?:约)?\s*(\d+)\s*字/)
+    if (m) best = Math.max(best, Number(m[1]))
+  }
+  if (best > 0) return { ok: true, text: `日志最近腾出 ${best} 字（今天还没有新归档文件）` }
+  return { ok: false, text: '今天既没有 dropped 文件也没有折叠，日志里腾出也是 0 字' }
 }
 
 function checkToolStats() {
@@ -184,12 +229,19 @@ function checkBasics() {
   const parts = []
   let ok = true
   try {
+    // Electron 当 Node 用必须显式带上这个环境变量，否则 spawn 出来的行为不是标准 node
     const res = spawnSync(process.execPath, [BOM_CHECK], {
       cwd: path.dirname(BOM_CHECK),
       encoding: 'utf8',
       timeout: 60000,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
     })
     const out = ((res.stdout || '') + (res.stderr || '')).trim()
+    // 完整输出落盘：报红时要能回溯到底是哪个文件（2026-12-01 报告 M5）
+    try {
+      const logLine = `[${new Date().toISOString()}] exit=${res.status}\n${out}\n`
+      fs.appendFileSync(BOM_RUN_LOG, logLine, 'utf8')
+    } catch {}
     const tailOut = out.split(/\r?\n/).filter((l) => l.trim()).slice(-1)[0] || ''
     if (res.status === 0 && !/BOM|问题|异常/.test(out)) {
       parts.push('bom 体检过')
@@ -197,7 +249,7 @@ function checkBasics() {
       parts.push('bom 有提示：' + (tailOut || '见 bom-check 输出'))
     } else {
       ok = false
-      parts.push('bom-check 退出 ' + res.status + (tailOut ? '：' + tailOut : ''))
+      parts.push('bom-check 退出 ' + res.status + (tailOut ? '：' + tailOut : '') + `（全文在 ${path.basename(BOM_RUN_LOG)}）`)
     }
   } catch (err) {
     ok = false
@@ -281,7 +333,7 @@ export async function runBootCheck({ dir, cfg, log = () => {}, agents = null, no
 
   add('翻身痕迹', checkFanshen)
   add('权限', () => checkPermission(dataDir))
-  add('插件加载', () => checkPlugins(OWN_PLUGINS))
+  add('插件加载', () => checkPlugins(readBundlePlugins()))
   add('剔除归档', checkSlimArchive)
   add('工具组统计', checkToolStats)
   add('三项常规', checkBasics)

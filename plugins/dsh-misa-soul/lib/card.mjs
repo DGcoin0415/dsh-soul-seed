@@ -98,8 +98,7 @@ export function readMemory(cardId) {
 export function renderMemory(mem) {
   if (!mem) return ''
   const lines = []
-  if (mem.affinity !== null) lines.push(`- 好感度（角色内部刻度，不是对真实关系的度量）：${mem.affinity}/100`)
-  if (mem.mood) lines.push(`- 最近的心情：${mem.mood}`)
+  // 好感/心情自 2026-12-01 起由 dsh-mood 接管并注入，这里不再重复报数字（会两边打架）
   const ch = mem.chapters.slice(-10)
   if (ch.length) {
     lines.push('')

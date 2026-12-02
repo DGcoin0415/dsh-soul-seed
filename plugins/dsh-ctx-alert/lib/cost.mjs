@@ -4,8 +4,31 @@
 //   - 百分比用界面右下角同一套（contextPressure 采样，这里只读不重算）；
 //   - 三档归因，并联动读出三个插件真实状态，按「平台压缩 → 剔除归档 → 工具组关停」顺序给建议。
 import fs from 'node:fs'
+import { recordCost } from './costlog.mjs'
 import path from 'node:path'
 import os from 'node:os'
+
+/**
+ * 这一轮是不是鱼世界唤醒叫起来的（2026-12-01 米芾定：唤醒轮要单独标 reason=wake）
+ * 判断法：读 ~/.dsh/yuyu/wake.json 的 fired，最近一次唤醒离这轮开始不到 5 分钟就算。
+ */
+export function wakeReason(atIso) {
+  try {
+    const home = process.env.USERPROFILE || process.env.HOME || ''
+    const f = path.join(home, '.dsh', 'yuyu', 'wake.json')
+    const j = JSON.parse(fs.readFileSync(f, 'utf8'))
+    const fired = Array.isArray(j.fired) ? j.fired : []
+    const last = fired[fired.length - 1]
+    if (!last) return ''
+    const t = Number(last.at || last.time || 0)
+    if (!t) return ''
+    const roundAt = atIso ? new Date(atIso).getTime() : Date.now()
+    if (!Number.isFinite(roundAt)) return ''
+    return Math.abs(roundAt - t) <= 5 * 60 * 1000 ? 'wake' : ''
+  } catch {
+    return ''
+  }
+}
 
 export const COST_DEFAULTS = {
   enabled: true,
@@ -266,6 +289,13 @@ export function fmtCny(n) {
 export function costVerdict({ rounds, pct, cfg = {}, hints = {}, turn = null, excludeNote = '' }) {
   const c = { ...COST_DEFAULTS, ...cfg }
   const list = Array.isArray(rounds) ? rounds.filter((r) => Number(r.calls) > 0) : []
+  try {
+    const last = list[list.length - 1]
+    if (last) {
+      const atIso = last.at || last.time || ''
+      recordCost({ cny: last.cny, calls: last.calls, at: atIso, turn: last.turn ?? turn, inputTokens: last.inputTokens, outputTokens: last.outputTokens, reason: wakeReason(atIso) })
+    }
+  } catch {}
   // rounds<=1 时按「单轮」判：只看最近一轮的实际花费，不再用几轮平均（2026-11-30 master 定）
   const singleTurn = (Number(c.rounds) || 5) <= 1
   const sampled = singleTurn

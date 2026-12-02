@@ -1,0 +1,4 @@
+# dsh-mood bundle patch: one additive insert row.
+- insert:
+    - id: mood
+      name: 'dsh-mood'

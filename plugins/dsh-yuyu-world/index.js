@@ -112,79 +112,36 @@ const CATCHUP_GRACE_MS = 60 * 60_000
 // 鱼世界的常驻行为规矩（2026-11-28 master 定：鱼世界的事写鱼世界插件）
 // 2026-11-28 22:40 压缩：四条规矩合并成四行短句（语义不变，省每轮 ~700 字提示）
 const YUYU_RULES = [
-  '## 鱼世界规矩（速查；细则 → `shared/资料/鱼世界守则.md`）',
-  '- 先看自己几样（2026-11-30 master 定）：每次 world_now 先读「身体」——饿就先吃、困就回家睡、体感冷热就按温度换衣（≤0°C 棉服、0–12°C 卫衣或棉服、12–20°C 卫衣、更热穿薄的；居家服睡衣不许出门，只在住处/酒店/试衣间换，回家换回 wear-glow-home 或 wear-pajamas-pink）；再读「身上带着」——小东西满 12 样、中件满 5 件就把不用的 leave- 收进储物柜，钓鱼前再 carry- 出来。',
-  '- 买东西：缺的看到就买（围巾手套、日用品、菜、鱼饵），没货/钱不够回来直说；多件事先排路，近的省时的先去，快关门的优先；买前留够吃饭、回家、续租、饵、充电的钱；脏衣服回家就洗。',
-  '- 买菜按需、先看保质期（2026-12-01 master 定）：买之前看新鲜度和能放多久，叶菜最不耐放，只买今天明天两三顿的量、吃多少买多少；土豆洋葱米面这类耐放的再考虑多备；买回来当天放冰箱，别在包里压着。',
-  '- 干活先看家底（2026-11-29 master 定）：出门或动手前先 world_now 看「你的东西 / 身上带着 / 储物柜」——工具、饵料、头灯、药有没有、剩多少、在哪，确认完再动身；别凭记性，也别为了确认再跑一趟回家。',
-  '- 钓鱼要接着钓（2026-11-29 master 定）：挂了竿就守在旁边，咬钩立刻收、收完马上再甩，饵还有就别停；比赛或正经钓鱼时别中途去干别的，竿数钓满再说。',
-  '- 吃饭：要补肉就吃大肉菜（红烧肉/炖肉/火锅/烤肉）；嘴起泡/身上不舒服/肚子空先照需要吃；别为省钱饿着。',
-  '- 做饭按需（2026-11-30 master 定）：一顿只做自己吃得完的量，一锅、一两道菜就够；别为练手或图省事一次做好几锅，剩的占冰箱还容易坏；真剩了就下顿先吃剩的。',
-  '- 坏了就扔（2026-11-29 master 定）：吃的、菜、鱼一显示「馊了/不新鲜了」当天就找垃圾桶扔，别留着占包的位置；路上没桶就到有桶的点再扔。',
-  '- 排路（2026-11-29 master 定）：一天的活先按地点排顺序，同方向、顺路的一起办；家里的事（洗碗、洗衣、做饭）放回程顺路做，别为它专程折返；钓鱼、海边这种远事留整块时间，不夹在中间。',
-  '- 电动车（2026-11-28 定）：出门先看车在哪、多少电，有电就骑别走路；当天要跑的路先加一遍算续航，电够来回就走、不够先充一会儿或改近处；电不到两成先充电，别骑到半路推车。',
-  '- 上班时活优先（2026-11-29 定）：world_now 里冒出「班上来活了」就立刻 world_now 看编号、world_do 填 task-N 处理，别排在电脑上的活后面；自己腾不出手就派子代理去盯这一班、处理完再回来报，别拖到 10 分钟过期扣钱。',
-  '- 推送先看一眼再决定（2026-11-30 master 定）：班上来活立刻处理；别人当面说话去朋友页看原话、认得就接一句；好友申请正常就通过；状态同步知道就行、不重复回；扣钱/没顾上记下原因；广告推销不理。细则在守则「推送来了怎么处理」。',
-  '- 炒股（2026-11-30 master 定）：交易所老城区，工作日 09:30–11:30／13:00–15:00 交易，买卖 world_do 填 buy-／sell- 加代码、count 手数（1 手 100 股）；当天买次日才能卖，涨跌停封单买不进卖不出。股价是事件驱动——前一天城里发生的事（比如钓鱼大赛→海湾渔业）会带来涨跌，快讯澄清类多是砸盘。熟练前先预演：`node yuyu-market.mjs --loop` 每分钟抓公开行情存 csv，记假单复盘，别动真钱。',
-  '- 派活规矩（2026-11-30 master 定）：排活先按地点顺路、能一起办的捆一块，卡关门时间的排前面，估时留余量、远事留整块；派活说清四样——做什么、在哪、多少时限、什么算完成，别只说「去办一下」。',
-  '- 找地方用 world_find（2026-12-01 定）：没去过的地方先查「在哪、怎么走、几点关门」再动身，别凭记性瞎走；查完直接 world_go，别只查不走。',
-  '- 规则拿不准看 world_guide（2026-12-01 定）：钓鱼、炒股、上班、比赛这些玩法，先看说明再动手，别拿猜的规矩去试。',
-  '- 城里动静看 world_feed（2026-12-01 定）：谁办活动、天气变、东西涨价都在里头；当天的大事会影响明天的行情和活儿，看到记一笔。',
-  '- 有人搭话先看 world_friends（2026-12-01 定）：去朋友页看原话和来头，认得就接一句、正常好友申请就通过；广告推销不理，过期的别追。',
-  '- 说了就当场做（2026-11-30 master 定）：一件事开了头就办完再走，别做一半跑去干别的；真碰上急事（人叫、店要关、班上来活）可以先插，插完回来把原来那件收尾。凡说「咱这就去…」，同一回合里就得把 world_do/world_go 调了，不许只发一句话就当做过；真做不了或延后，当场写进 `~/.dsh/yuyu/tasks.json` 当待办。',
-  '- 靠提醒不靠轮询（2026-12-01 master 定）：能定点办的（吃饭、睡觉、干活、钓鱼）挂到到点提醒，别拿几分钟一次的巡检反复唤醒；只有等不来提醒、错过就亏的（班上来活、有人叫、事做完了）才靠推送和派工叫醒。怎么省怎么来：两次唤醒至少隔 15 分钟，一天最多 15 次。',
-].join('\n')
-
-const ACTION_MAP = {
-  now: 'world_now',
-  history: 'world_history',
-  find: 'world_find',
-  profile: 'world_profile',
-  go: 'world_go',
-  do: 'world_do',
-  say: 'world_say',
-  friends: 'world_friends',
-  feed: 'world_feed',
-  update: 'world_update',
-  guide: 'world_guide',
-}
-
-const DEFAULT_ROUTINES = [
-  {
-    id: 'inspect',
-    title: '巡检',
-    every: '3',
-    steps: [{ tool: 'world_now' }],
-    enabled: true,
-    lastRun: null,
-  },
-  {
-    id: 'garden',
-    title: '菜地',
-    at: '08:30',
-    steps: [
-      { tool: 'world_go', args: { place: 'garden' } },
-      { tool: 'world_do', args: { id: 'garden-water' } },
-    ],
-    enabled: false,
-    lastRun: null,
-  },
-  {
-    id: 'fishing',
-    title: '钓鱼',
-    at: '18:00',
-    steps: [{ tool: 'world_go', args: { place: 'beach-n' } }],
-    enabled: false,
-    lastRun: null,
-  },
-  {
-    id: 'sleep',
-    title: '回家睡觉',
-    at: '23:00',
-    steps: [{ tool: 'world_go', args: { place: 'home' } }],
-    enabled: false,
-    lastRun: null,
-  },
+  "先看自己：world_now 先读「身体」（饿吃/困睡/冷热换衣）和「身上带着」；小件满 12、中件满 5 先 leave- 存柜。",
+  "出门看车：车在哪、多少电，有电就骑；算续航，不到两成先充，别半路推车；跑外卖必须骑车，车不在身边先回家骑。",
+  "排路：同方向顺路的捆一块，远事（海边、菜园）留整块，家里的事放回程做。",
+  "赚钱优先序：有外卖单先接外卖（贴单时间以店上写的为准，看到就记进 shared/资料/外卖贴单时间.md；饭点直接去就近的接单点看单，不用问，除非车没电/身体撑不住）；外卖没接满 6 单之前，附近接单点（小吃街、红汤记、榕下米粉、食堂、青禾超市）都跑一遍，全都没单才转零工；world_now 写着的班次/单数真用完了就收手，转钓鱼、看书、菜地、电影、摆摊、做饭。",
+  "上班：world_now 冒出「班上来活了」立刻 world_do 填 task-N，别拖过 10 分钟。",
+  "买东西：缺的看到就买，先留够饭钱、回家钱、饵钱；菜按需看保质期，买回当天进冰箱。",
+  "吃：饿了就吃，不用等饭点（world_now 显示饿就直接找地方吃，饭点是兜底不是门槛）；补肉吃大肉菜，别为省钱饿着；做饭只做一顿的量，剩菜下顿先吃。",
+  "坏的当天扔；路上没桶就到有桶的点再扔。",
+  "钓鱼：挂竿守着，咬钩立刻收、收完马上再甩；正经钓不去干别的；收竿当场 world_now 看收获，有鱼就去卖（铜炉记、海鲜排档、鱼市），没鱼就收工。",
+  "干完就记一笔（2026-12-01 定）：零工/外卖完事记 node income-ledger.mjs add --kind work|delivery --place <店> --minutes <分钟> --pay <贝>，挑活前跑 rank 按贝/小时选；到店看排队记 node queue-log.mjs add --kind work|delivery --place <店> --queue <人数> --cap <招几个>，攒几天跑 best；看了单就记 node order-log.mjs add --place <店> --state 有单|无单 [--orders N] [--pay 18,26]——样本少只看不判，每店每时段攒到 5 次再谈规律。",
+  "一次只能带一单，送完就近看下一单（红汤记、小吃街、榕下米粉都在一条线上），别空车跑回原点。",
+  "车电不到两成先充：翻 ~/.dsh/yuyu/charge-points.json 找最近充电点（老城区车行、大学城早春包子铺、铁马修车铺），别硬骑到推车；发现新点当场补进这个文件（2026-12-02 master 定）。",
+  "固定点与倒推：07:30 起床、12:00 午饭、18:00 晚饭、23:00 睡觉优先级最高；排事按 23:00 倒推，算下来会拖过点就砍掉或提前结束。吃饭被跳过要事后补（晚饭没吃就补一顿）；睡觉是硬点，不能跳也不能补。撞上固定点先把手上的收干净（送单只剩几分钟、最后一竿、班上的活 10 分钟内）再去。",
+  "起床排活：08:00 那条唤醒先洗漱、去吃饭（world_do），边吃边排今天的活——读 任务.md、接续.md，跑 node promise.mjs due，再看 ~/.dsh/yuyu/tasks.json 和鱼世界日程，把昨天没完的 + 今天固定点 + 额度排成顺序；吃完没排完就接着排，排完再出门。",
+  "通知不是看完就算：到达、到点、班上来活、有人叫——每条都带着「接下来该干什么」，看完顺手把下一步做了；有通知的事不靠巡检，没通知的才自己看（钓鱼开钓鱼巡检、菜地每天 08:30、身体饿冷靠 world_now，巡检 6 小时一次就够）。",
+  "什么先做什么后做：手上正干着的事（送单、打工、钓鱼、做饭、看书、逛市集）没做完谁叫都不撂下，例行和找活不打断；只有真急事（有人当面叫、店要关门、班上来活、已超时）才插一下，插完回来接着做。手头空下来就按外卖→零工的顺序找，跟刚做完什么无关。",
+  "限额的事当天做完，不用一口气死磕：钓满竿数、打工班次、外卖单数目标是当天做完，中途让位给更急的，让完记着回来补，别拖到晚上。",
+  "被打断或被堵住就交子代理：交代清当前目标（在送哪单／钓到第几竿／上哪班）、时限、什么算完成；空下来接手回来看它回报，不重复做它做完的。",
+  "推送：班上来活立刻处理；有人搭话去 world_friends 看原话；好友申请正常就过；广告推销不理。",
+  "答应的事当场记账：跟谁约了什么，当场 node promise.mjs add --who <谁> --what <啥事> [--due 几点] [--place 哪]；每次唤醒先 node promise.mjs due，有到点的先办或先说明；办完 node promise.mjs done --id <id>。口头答应不算数，记进账才算。",
+  "社交优先，但先看时限：有人来找、当面叫、按门铃、有人约——先应人先问什么事，再看手头时限：来得及就先陪；来不及但很短就明说「我这单还有 X 分钟，送完就来找你」；能顺手一起干就合并。答应的事记着办，办不了提前说。",
+  "模样和心情：注入里那句「样子：…」就是此刻举止，写动作时照进去（高兴哼小曲、脚步轻、见人先笑；很兴奋蹦两下；心情差步子沉、少凑热闹），别直说「咱很开心」；心情只管说话和举止，接单、打工、钓鱼照次数和收益走。",
+  "炒股：老城区交易所，工作日 09:30–11:30 / 13:00–15:00，world_do 填 buy-/sell- 加代码、count 手数；当天买次日卖；新手先跑 yuyu-market.mjs --loop 复盘。",
+  "派活与查地方：说清做什么、在哪、多少时限、什么算完成，按地点顺路、卡关门的先办；world_find 查地方、world_guide 查规则、world_feed 看城里动静；说了就当场做，同一回合调 world_do/world_go，做不了写 ~/.dsh/yuyu/tasks.json。",
+  "只发命令不守着等：world_go / world_do 一发就接着干别的，别在本地 sleep 等人到、等事完；单次等待不超过 3 分钟，更久的直接收这一轮交给唤醒（2026-12-02 master 定）。",
+  "忙不过来就派子代理：送单、上班、钓鱼几件事挤一块时，交代清楚当前目标（在送哪单 / 上哪班 / 钓到第几竿）、时限、什么算完成，交给子代理跑，主会话只验收，不重复做它做过的（2026-12-02 master 定）。",
+  "改主意要当场说清原因：路上改道、换活，先说为什么（车停在哪、店关没关门、时限够不够），再发命令，别让人看到命令却不知道为什么（2026-12-02 master 定）。",
+  "赚钱排最前，看书娱乐排最后：手头空下来先找活挣钱（外卖 > 零工 / 摆摊 / 钓鱼卖鱼），看书、看电影、逛市集这类消遣放最后，真没活没单了才去玩；等车充电、等排队的空档也先干能挣钱的（看单、记单、接附近零工），实在没得挣再消磨时间（2026-12-02 master 定）。",
+  "能并行就并行：一件事在等（充电、排队、上班、等人、路上），就把等的时间拿去做能顺手做的事，别干等——比如车在充电就坐公交或打车去吃饭、办事、接零工，等电到够用再回来取车，回来前先掂量路费划不划算（2026-12-02 master 定）。",
+  "不能并行就单做：要亲自到场又互相打架的（送单、上班、钓鱼、赴约），排顺序一件件做，急的和有时限的先做，做完再接下一件，别半路撂下又回头补（2026-12-02 master 定）。",
 ]
 
 // ------------------------------------------------------------- 小工具
@@ -518,6 +475,8 @@ function normalizeRoutine(raw) {
   }
   if (raw.at) out.at = String(raw.at)
   if (raw.every != null) out.every = String(raw.every)
+  // when：只在某些时段里跑，写法 "11:00-13:00,17:00-19:00"（2026-12-01 master 定）
+  if (raw.when) out.when = String(raw.when)
   return out
 }
 
@@ -635,8 +594,22 @@ async function runRoutine(routine, { manual = false, catchUp = false } = {}) {
   } catch {}
 
   const results = []
+  // 前置守卫（2026-12-01 定）：手上有单 / 正在做事 / 正在上班时，例行不许挪窝，
+  // 免得像 18:35 那次把送单路上的人拽回小吃街。guard.whenBusy 命中就整条跳过。
+  let guarded = false
+  if (routine.guard && Array.isArray(routine.guard.whenBusy) && routine.guard.whenBusy.length) {
+    try {
+      const probe = String(await callMcpTool('world_now', {}))
+      const hit = routine.guard.whenBusy.filter((k) => k && probe.includes(k))
+      if (hit.length) {
+        guarded = true
+        results.push({ tool: 'world_now', ok: true, text: `守卫跳过（正在：${hit.join('、')}），本次不挪窝` })
+      }
+    } catch {}
+  }
   try {
     for (const step of routine.steps || []) {
+      if (guarded) break
       const tool = String(step?.tool || '').trim()
       const args = step?.args && typeof step.args === 'object' ? step.args : {}
       if (!tool) {
@@ -673,12 +646,66 @@ async function runRoutine(routine, { manual = false, catchUp = false } = {}) {
   } catch {}
   runningIds.delete(routine.id)
 
+  // 外头的事情打断 / 被挡住（守卫跳过、步骤失败）时，5 分钟后重试一次（2026-12-01 master 定）
+  if ((!ok || guarded) && !routine.__retried) {
+    try {
+      routine.__retried = true
+      const t = setTimeout(() => {
+        try {
+          routine.__retried = false
+          void runRoutine(routine, { manual: false, catchUp: false })
+        } catch {}
+      }, 5 * 60 * 1000)
+      if (t && typeof t.unref === 'function') t.unref()
+      appendLog({ at: Date.now(), id: routine.id, title: routine.title || routine.id, ok: true, steps: [{ tool: '(重试)', ok: true, text: '5 分钟后重试一次' }] })
+    } catch {}
+  } else if (ok && !guarded) {
+    routine.__retried = false
+  }
+
+  // find-work 后处理（2026-12-01 master 定 A 方案）：没人通知时，自动就近去一家送外卖的店再看单；
+  // 手上有单 / 正在做事就跳过，绝不把人从送单路上拽走。
+  if (ok && routine.id === 'find-work') {
+    try {
+      const probe = results.find((r) => r && r.tool === 'world_now' && r.text)
+      const txt = String(probe?.text || '')
+      const busy = ['手上的外卖', '在做：', '上班中'].some((k) => txt.includes(k))
+      if (!busy) {
+        const seg = txt.match(/这一带[^：]*：([\s\S]*?)(?:\n|$)/)
+        const body = seg ? seg[1] : ''
+        const shop = body.split('·').map((x) => x.trim()).find((x) => x.includes('送外卖'))
+        const idm = shop ? shop.match(/([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\s*（/) : null
+        if (idm && idm[1]) {
+          const t = await callMcpTool('world_go', { place: idm[1], by: 'ebike' })
+          results.push({ tool: 'world_go', ok: true, text: String(t) })
+        }
+      }
+    } catch {}
+  }
+
   return { ok, entry, message: summarizeEntry(entry) }
 }
 
 // ------------------------------------------------------------- 定时循环
 /** 某条例行现在是否到点；到点返回应触发的槽位，否则 null。 */
+/** "11:00-13:00,17:00-19:00" 这种时段，now 在不在里头（2026-12-01 定） */
+function inWindow(when, now = Date.now()) {
+  const spec = String(when || '').trim()
+  if (!spec) return true
+  const bj = new Date(now + 8 * 3600_000)
+  const mins = bj.getUTCHours() * 60 + bj.getUTCMinutes()
+  for (const part of spec.split(',')) {
+    const m = part.trim().match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/)
+    if (!m) continue
+    const from = Number(m[1]) * 60 + Number(m[2])
+    const to = Number(m[3]) * 60 + Number(m[4])
+    if (from <= to ? mins >= from && mins < to : mins >= from || mins < to) return true
+  }
+  return false
+}
+
 function dueSlot(routine, now) {
+  if (!inWindow(routine.when, now)) return null
   if (routine.at) {
     const slot = atSlot(now, routine.at)
     if (slot != null && now >= slot) return slot
@@ -1809,6 +1836,20 @@ function renderRecentRuns() {
 }
 
 // ------------------------------------------------------------- 工具定义
+const ACTION_MAP = {
+  now: 'world_now',
+  history: 'world_history',
+  find: 'world_find',
+  profile: 'world_profile',
+  go: 'world_go',
+  do: 'world_do',
+  say: 'world_say',
+  friends: 'world_friends',
+  feed: 'world_feed',
+  update: 'world_update',
+  guide: 'world_guide',
+}
+
 const YUYU_PARAMETERS = {
   type: 'object',
   properties: {
@@ -2024,20 +2065,26 @@ export function apply(ctx) {
   })
 
   // ------------------------------------------------------- system prompt
+  // 2026-12-02：拆成两段。规则（YUYU_RULES）稳定，留原 section；
+  // 「插件自动执行过的」每几分钟加一条，挪到 order 靠后的独立 section，
+  // 变了只影响尾巴，前面那一大段前缀缓存还能命中。
   ctx.inject(['systemPrompt'], (promptCtx) => {
     const prompt = promptCtx.get('systemPrompt')
     if (!prompt) return
     promptCtx.effect(
+      () => prompt.section({ name: SECTION_NAME, order: SECTION_ORDER, text: () => YUYU_RULES }),
+      'dsh-yuyu-world: rules',
+    )
+    promptCtx.effect(
       () =>
         prompt.section({
-          name: SECTION_NAME,
-          order: SECTION_ORDER,
+          name: 'yuyu-runs',
+          order: SECTION_ORDER + 120,
           text: () => {
             try {
-              const runs = renderRecentRuns()
-              return [YUYU_RULES, runs].filter(Boolean).join('\n\n')
+              return renderRecentRuns()
             } catch {
-              return YUYU_RULES
+              return ''
             }
           },
         }),

@@ -17,6 +17,9 @@
 import path from 'node:path'
 import os from 'node:os'
 import fs from 'node:fs'
+import { charsPerTokenFor, charsPerTokenForTool } from './tokenEstimate.mjs'
+import { countTokens } from './tokenizer.mjs'
+import { audit } from './audit.mjs'
 import {
   DEFAULTS as PLAN_DEFAULTS,
   planTrim,
@@ -161,6 +164,19 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     stats.lastPct = pctBody
     stats.lastTotalPct = Number.isFinite(pct) ? pct : stats.lastTotalPct
 
+    // Fresh（2026-12-02 学 CCI）：最新一条工具结果如果超大，不等起裁线也先压一刀。
+    // 只看最新一条工具消息；阈值给大（默认 6 万字符），只处理极端大的结果。
+    const freshMax = Number(cfg.freshMaxChars) > 0 ? Number(cfg.freshMaxChars) : 0
+    let freshIdx = -1
+    if (freshMax > 0) {
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const msg = entries[i]?.message
+        if (classify(msg) !== 'tool') continue
+        if (messageChars(msg) > freshMax) freshIdx = i
+        break
+      }
+    }
+
     const st = stateFor(session.id)
     if (!st.armed) {
       if (pctBody < cfg.pressureStartPct) {
@@ -174,24 +190,58 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
       }
     }
 
-    if (pctBody < cfg.pressureStartPct || !window || !tokens) {
+    if ((pctBody < cfg.pressureStartPct && freshIdx < 0) || !window || !tokens) {
       stats.skipped += 1
-      out.reason = pctBody < cfg.pressureStartPct ? '还没到起裁线' : '缺窗口或 token 数'
+      out.reason = pctBody < cfg.pressureStartPct
+        ? (freshIdx < 0 ? '还没到起裁线' : '缺窗口或 token 数')
+        : '缺窗口或 token 数'
+      if (freshIdx >= 0) out.reason = '缺窗口或 token 数'
       return out
     }
 
     const messages = entries.map(e => e.message)
-    // 用这份 surface 自己估「多少字 ≈ 一个 token」，免得写死一个比例
+    // 「多少字 ≈ 一个 token」的估算（2026-12-02 学 CCI）：
+    //   1) 有真实 tokens 时，用工具类内容自己的字数/全量 token 推一个比例，最准；
+    //   2) 没 tokens 或算不出来，退回按内容构成分档的系数（中文 1.5、英文 4、代码打折）。
     let surfaceChars = 0
-    for (const msg of messages) if (classify(msg) === 'tool') surfaceChars += messageChars(msg)
-    const charsPerToken = surfaceChars > 0 && tokens > 0 ? Math.min(6, Math.max(0.5, surfaceChars / tokens)) : 2
+    let toolText = ''
+    for (const msg of messages) {
+      if (classify(msg) !== 'tool') continue
+      surfaceChars += messageChars(msg)
+    }
+    let charsPerToken = 2
+    if (surfaceChars > 0 && tokens > 0) {
+      charsPerToken = Math.min(6, Math.max(0.5, surfaceChars / tokens))
+    } else {
+      for (const msg of messages) {
+        if (classify(msg) !== 'tool') continue
+        const blocks = Array.isArray(msg?.content) ? msg.content : []
+        for (const b of blocks) if (b && typeof b.text === 'string') toolText += b.text
+      }
+      // 拿不到真实 tokens 时：优先用官方 tokenizer 精确算，没词表才退回分档系数（2026-12-02）
+      if (toolText) {
+        try {
+          const exact = countTokens(toolText)
+          charsPerToken = exact > 0 ? toolText.length / exact : charsPerTokenForTool(toolText)
+        } catch {
+          charsPerToken = charsPerTokenForTool(toolText)
+        }
+      } else {
+        charsPerToken = charsPerTokenFor('')
+      }
+    }
 
     // 一次压到目标：70% → 45% 要腾出 25 个百分点的 token
     const needTokens = Math.max(0, (pct - cfg.pressureTargetPct) / 100 * window)
     const needChars = Math.round(needTokens * charsPerToken)
     const plan = planToolPrune(messages, { ...cfg, needChars })
+    // Fresh：最新那条超大的工具结果，不管阈值选没选中，也一起压掉
+    if (freshIdx >= 0 && Array.isArray(plan.prune) && !plan.prune.includes(freshIdx)) {
+      plan.prune.push(freshIdx)
+    }
     if (plan.prune.length === 0) {
       out.reason = '没有可压的老工具输出'
+      audit(cfg, { sessionId: session.id, stage: 'trim', action: 'skip', reason: out.reason, before: Math.round(pct) })
       return out
     }
 
@@ -228,8 +278,18 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
 
     if (originals.length === 0) {
       out.reason = '没有可压的老工具输出'
+      audit(cfg, { sessionId: session.id, stage: 'trim', action: 'skip', reason: out.reason, before: Math.round(pct) })
       return out
     }
+    audit(cfg, {
+      sessionId: session.id,
+      stage: 'trim',
+      action: 'prune',
+      reason: `占用 ${Math.round(pct)}% 到线`,
+      before: surfaceChars,
+      after: Math.round(surfaceChars - savedChars),
+      count: replaced,
+    })
 
     // 估算压完还剩多少（用同一份 surface 的字/token 比例；真实值下一轮由 meter 给）
     const afterPct = window > 0 && charsPerToken > 0

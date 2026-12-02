@@ -47,6 +47,8 @@ function causalClientUrl() {
 }
 import { extractKeywords } from './folds.mjs'
 import { makePlaceholderMessage, readSurface } from './surface.mjs'
+import { audit } from './audit.mjs'
+import { extractCausalPairs } from './causal-tags.mjs'
 
 /** 全部配置缺省值（装配层不传也能跑）。 */
 export const FOLD_ROUNDS_DEFAULTS = {
@@ -118,6 +120,11 @@ const PATH_RE = /(?:[A-Za-z]:\\|\.dsh\/|\/[\w.-]+\/|[\w.-]+\.(?:mjs|js|json|md|y
 const NUM_RE = /\d+(?:\.\d+)?\s*(?:%|¥|字|条|轮|分钟|秒|次|个|MB|KB|token)/
 const CMD_RE = /^(?:node|pwsh|npm|git|npm|pnpm)\b/
 const TECH_RE = /(?:压缩|折叠|归档|上下文|插件|会话|节点|缓存|模型|测试|配置|注入|队列|surface|token|prompt|schema|hook|api)/i
+
+// 缓存账（2026-12-02，学 CCI）：折叠改写历史前段，折叠点往后整段都要按全价重算。
+// 省下的 token 若不够 FOLD_PAYBACK_ROUNDS 轮补回来就先不折；正文过 FOLD_FORCE_ABOVE_PCT 是硬顶，无视成本照折。
+const FOLD_PAYBACK_ROUNDS = 3
+const FOLD_FORCE_ABOVE_PCT = 85
 
 export function stripPunct(text) {
   return String(text || '').replace(PUNCT_RE, '')
@@ -499,7 +506,7 @@ export function renderRawDoc({ plan, sessionId = '', at = Date.now(), entries = 
 }
 
 /** 渲染主会话里的折叠卡片（短，3–5 条结论 + 文件位置）。 */
-export function renderCard({ plan, file = '', rawFile = '', config = {} } = {}) {
+export function renderCard({ plan, file = '', rawFile = '', config = {}, causalPairs = [], cardReasons = [] } = {}) {
   const cfg = normalizeFoldRounds(config)
   const selected = plan.selected || []
   const first = selected[0]
@@ -509,9 +516,43 @@ export function renderCard({ plan, file = '', rawFile = '', config = {} } = {}) 
   lines.push(`[折叠卡片] 已折叠第 ${first ? first.index : 0}–${last ? last.index : 0} 轮（${selected.length} 轮，seq ${first ? first.seqStart : 0}–${last ? last.seqEnd : 0}）。`)
   lines.push(`归档：${file || '（未落盘）'}`)
   if (rawFile) lines.push(`原文全量：${rawFile}`)
-  lines.push('关键结论：')
-  if (conclusions.length === 0) lines.push('- (none)')
-  else for (const c of conclusions) lines.push(`- ${c}`)
+  // 混合卡（2026-12-02 master 定）：先放因果链，再放关键结论；因果抽不出的细节靠这两样兜
+  if (Array.isArray(causalPairs) && causalPairs.length) {
+    // 理由里已经讲到的因果对不再重复放（只比长度 ≥6 的部分，短词容易误杀）
+    const reasonText = Array.isArray(cardReasons) ? cardReasons.join(' ') : ''
+    const filtered = causalPairs.filter((p) => {
+      const c = String(p?.cause || '').trim()
+      const e = String(p?.effect || '').trim()
+      if (!c || !e) return false
+      if (!reasonText) return true
+      // 用「前 3 个字」这种短锚点匹配，整句完全相等太严；锚点太短容易误杀所以取 3
+      const anchor = (s) => (s.length >= 3 ? s.slice(0, 3) : s)
+      const cHit = reasonText.includes(anchor(c))
+      const eHit = reasonText.includes(anchor(e))
+      return !(cHit || eHit)
+    })
+    if (filtered.length) {
+      lines.push('因果链：')
+      for (const p of filtered.slice(0, 8)) lines.push(`- ${String(p.cause).trim()} → ${String(p.effect).trim()}`)
+    }
+  }
+  if (conclusions.length > 0) {
+    lines.push('关键结论：')
+    for (const c of conclusions) lines.push(`- ${c}`)
+  }
+  // 「为什么」：带因为/所以/决定的句子优先；没有就从因果链推一条并标「推断」；都没有就写未说明
+  if (Array.isArray(cardReasons) && cardReasons.length) {
+    lines.push('理由：')
+    for (const r of cardReasons.slice(0, 4)) lines.push(`- ${r}`)
+  } else if (Array.isArray(causalPairs) && causalPairs.length) {
+    const p = causalPairs[0]
+    const c = String(p?.cause || '').trim()
+    const e = String(p?.effect || '').trim()
+    if (c && e) lines.push(`理由：推断：${c} → ${e}（依据：因果链）`)
+    else lines.push('理由：（原文未说明理由）')
+  } else {
+    lines.push('理由：（原文未说明理由）')
+  }
   lines.push(`最近 ${cfg.keepRecentRounds} 轮和最后一条 user 未动。`)
   let text = lines.join('\n')
   if (text.length > cfg.foldCardMaxChars) text = `${text.slice(0, cfg.foldCardMaxChars - 1)}…`
@@ -647,17 +688,31 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
         bodyChars, minSeq: st.foldedSeq,
       })
       const gate = !Number.isFinite(pctBody) ? '读不到正文占用'
-        : pctBody < cfg.foldTriggerPct ? `正文 ${pctBody}% < 触发线 ${cfg.foldTriggerPct}%`
+        : force ? '' // 强制（溢出抢救）：跳过触发线和平台前置，配对闸和归档检查照旧
+          : pctBody < cfg.foldTriggerPct ? `正文 ${pctBody}% < 触发线 ${cfg.foldTriggerPct}%`
           : (!hasPlatformCompaction(session) && pctBody < cfg.foldAbsolutePct)
             ? `平台还没压过，正文 ${pctBody}% 未到绝对线 ${cfg.foldAbsolutePct}%`
             : ''
-      return { entries, pct, pctBody, tokens: m.tokens, window: m.window, plan, gate, step }
+      // 缓存账（学 CCI 2026-12-02）：折叠改写历史前段，从折叠点往后整段都要按全价重算。
+      // 省下的 token 不够 3 轮补回来就先不折；正文过 85% 是硬顶，无视成本强行折。
+      let cacheGate = ''
+      const tokensNow = Number(m.tokensBody ?? m.tokens) || 0
+      if (!gate && plan?.qualified && Number.isFinite(pctBody) && pctBody < FOLD_FORCE_ABOVE_PCT && tokensNow > 0) {
+        const perTok = estimateCharsPerToken(entries, tokensNow) || 2
+        const freedTokens = Math.ceil((Number(plan.freedChars) || 0) / perTok)
+        const recalcTokens = Math.max(0, tokensNow - freedTokens)
+        if (freedTokens * FOLD_PAYBACK_ROUNDS < recalcTokens) {
+          cacheGate = `缓存不划算：只省 ${freedTokens} tok，要重算 ${recalcTokens} tok`
+        }
+      }
+      return { entries, pct, pctBody, tokens: m.tokens, window: m.window, plan, gate: gate || cacheGate, step }
     } catch (error) {
       return { entries: [], pct: null, plan: { qualified: false, selected: [], reason: String(error?.message || error) }, gate: String(error?.message || error) }
     }
   }
 
-  function run(agent) {
+  function run(agent, opts = {}) {
+  const force = opts?.force === true
     const out = { folded: false, rounds: 0, file: '', reason: '' }
     const session = agent && agent.session
     if (!session || typeof session.append !== 'function' || typeof session.deriveEventMessage !== 'function') {
@@ -684,6 +739,46 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
       out.reason = `归档失败：${written.reason}`
       return out
     }
+    // 混合卡（2026-12-02 master 定）：先同步抽一次因果对，写边和卡片共用，不重复抽。
+    let cardPairs = []
+    let cardReasons = []
+    if (cfg.causalTags !== false) {
+      try {
+        const from = plan.selected[0].startIdx
+        const to = plan.selected[plan.selected.length - 1].endIdx
+        const picked = []
+        for (let i = from; i <= to; i += 1) {
+          const row = entries[i]
+          if (!row) continue
+          const msg = row.message ?? row.msg ?? row
+          picked.push({ seq: Number(row.seq), text: typeof msg === 'string' ? msg : '', content: msg && typeof msg === 'object' ? msg.content : undefined })
+        }
+        cardPairs = extractCausalPairs(picked, { maxPairs: 8 })
+        // 顺手抽「为什么」：带因为/所以/决定/权衡这些词的句子，比纯因果链更能还原理由
+        const REASON_RE = /(因为|所以|决定|权衡|考虑|不然|否则|与其|宁可|原因)/
+        const reasons = []
+        for (const p of picked) {
+          const texts = []
+          if (typeof p.text === 'string' && p.text) texts.push(p.text)
+          if (Array.isArray(p.content)) for (const b of p.content) if (b && typeof b.text === 'string') texts.push(b.text)
+          for (const t of texts) {
+            for (const sent of String(t).split(/[。！？\n]/)) {
+              const s = sent.trim().replace(/\s+/g, ' ')
+              if (s.length < 8 || s.length > 120) continue
+              if (!REASON_RE.test(s)) continue
+              if (reasons.includes(s)) continue
+              reasons.push(s)
+              if (reasons.length >= 4) break
+            }
+            if (reasons.length >= 4) break
+          }
+          if (reasons.length >= 4) break
+        }
+        cardReasons = reasons
+      } catch (error) {
+        log(`因果抽取失败（不影响归档和卡片）：${error?.message || error}`)
+      }
+    }
     // 报一条事件给联想插件；因/果/标签由它的规则表决定（这里只说「发生了什么」）。
     // 再把被剔除的消息过一遍本地因果规则，抽到的「因→果」直接落成边（2026-11-30 master 定）。
     void (async () => {
@@ -696,17 +791,7 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
         await recordEvent({ kind: 'slim.archive', title: `剔除归档 ${n} 组（seq ${range}）`, source: `slim-context:${session.id || ''}` })
         if (cfg.causalTags !== false) {
           try {
-            const { extractCausalPairs } = await import('./causal-tags.mjs')
-            const from = plan.selected[0].startIdx
-            const to = plan.selected[plan.selected.length - 1].endIdx
-            const picked = []
-            for (let i = from; i <= to; i += 1) {
-              const row = entries[i]
-              if (!row) continue
-              const msg = row.message ?? row.msg ?? row
-              picked.push({ seq: Number(row.seq), text: typeof msg === 'string' ? msg : '', content: msg && typeof msg === 'object' ? msg.content : undefined })
-            }
-            const pairs = extractCausalPairs(picked, { maxPairs: 8 })
+            const pairs = cardPairs
             for (const p of pairs) {
               await recordEdge({
                 cause: p.cause,
@@ -726,7 +811,7 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
         log(`因果边库没接上（不影响归档）：${error?.message || error}`)
       }
     })()
-    const cardText = renderCard({ plan, file: written.file, rawFile: written.rawFile, config: cfg })
+    const cardText = renderCard({ plan, file: written.file, rawFile: written.rawFile, config: cfg, causalPairs: cardPairs, cardReasons })
     const card = makePlaceholderMessage(cardText)
     const first = plan.selected[0]
     const last = plan.selected[plan.selected.length - 1]
@@ -783,6 +868,16 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
       + ` · 会话 ${String(session.id ?? '').slice(-8)}`
     log(line)
     if (config.notify) ctx.logger?.info?.(line)
+    audit(config, {
+      sessionId: session.id,
+      stage: 'fold',
+      action: 'fold',
+      reason: `正文 ${pctBody}% 到线`,
+      before: Math.round(pctBody),
+      after: Math.round(plan.estimatedAfterPct),
+      count: plan.selected.length,
+      extra: { freedChars: plan.freedChars, queued: Boolean(queued) },
+    })
     return { folded: true, rounds: plan.selected.length, file: written.file, queued, reason: '' }
   }
 
@@ -800,7 +895,7 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
     log(`挂不上 agent/pre-step，折叠停用：${error?.message || error}`)
   }
 
-  return { cfg, stats, run, planFor, stateFor }
+  return { cfg, stats, run, planFor, stateFor, force: (agent) => run(agent, { force: true }) }
 }
 
 /** 自检：折叠归档目录里最近一份文档、轮次数、文件数。只读、不抛。 */

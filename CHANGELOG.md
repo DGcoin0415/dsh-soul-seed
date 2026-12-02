@@ -1,3 +1,11 @@
+# v0.20.0（2026-12-02）
+- dsh-slim-context：折叠卡片升级成「因果链 + 理由 + 结论」三块，同一条不重复；新增逐条审计（audit.jsonl）；新增 Fresh 钩子（超 6 万字符的新工具结果下一轮就压）；内置 6 MB DeepSeek 词表做精确 token 计数（拿不到回退分档系数）；阈值 70/40 → 65/30；老会话自动归档（超 10 MB 且凉 30 分钟）；读因果边时编码还原；交接记录改成一天一条
+- dsh-mood（新）：好感与心情独立插件，每日定时衰减，替代 soul 里那套注入
+- dsh-misa-soul：心情注入和 person-mood/decay 两个 action 移除，迁到 mood；死导入清理
+- dsh-tracks：加 agent/pre-step 钩子，改 plugins/ 下代码时自动跑 check-done 查重
+- dsh-selfcheck：剔除归档改看实际产出（今天归档 KB / 折叠组数），不再只解析日志文本；翻身痕迹报红时提示可能是手动重启
+- lib/codes.mjs：短词（<6 字符）不建编码；加 decodeText 反向还原
+- dsh-intent-map：正式进 dependencies 与 bundles
 # v0.19.3（2026-12-02）
 - 加插件 Logo（icon.png，小鲸鱼尾巴发芽）
 - package.json 补 engines.dsh（>=0.2.1-rc.3 <0.3.0-0），上架插件市场用

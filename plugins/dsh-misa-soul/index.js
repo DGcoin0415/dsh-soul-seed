@@ -11,7 +11,6 @@ import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
 import {
   appendHistory,
-  decayAll,
   ensureSoulDir,
   ensurePerson,
   isGrudge,
@@ -54,11 +53,11 @@ const TOOL_PARAMETERS = {
   properties: {
     action: {
       type: 'string',
-      enum: ['init', 'where', 'tree', 'read', 'note', 'person-get', 'person-bump', 'person-mood', 'decay', 'rag-index', 'rag-recall', 'leaves', 'tidy'],
+      enum: ['init', 'where', 'tree', 'read', 'note', 'person-get', 'person-bump', 'rag-index', 'rag-recall', 'leaves', 'tidy'],
       description:
         'init 首次启用时建好目录骨架（只补缺的，不覆盖已有）；where 看记忆目录和根页大小；tree 列整棵树；read 读某个枝（file 参数）；' +
         'note 往当月历史追加一条结论（text 参数）；person-get 查某人账本（key）；' +
-        'person-bump 加减好感（key、delta）；person-mood 设某人心情分（key、score、label、intent）；' +
+        'person-bump 加减好感（key、delta）；（心情相关已迁到 mood 工具）；' +
         'decay 把所有人的心情按半衰期衰减一遍；rag-index 把 shared/长文 里的原文建向量索引（模糊回忆）；rag-recall 按语义检索旧对话（query 参数）。',
     },
     query: { type: 'string', description: 'rag-recall 用：想找的事，随便描述' },
@@ -192,27 +191,48 @@ export function apply(ctx) {
               '> 定了什么事，用 soul 工具 action=note 往当月历史追加一条。',
               '> 对方提到「上次 / 那个 / 之前说的」这类指代物，而你想不起来：先用 soul 工具 action=rag-recall 找出来，再答。',
             ]
-            // 跨渠道同步：QQ / 微信 / 群里的对话都写进实时页，这里带最近三条，
-            // 让任何会话都能看到别的渠道刚说了什么（每轮约 60~100 token）。
+            // 易变内容（跨渠道最近几条 / 旧原话 / 好感心情）2026-12-02 挪到独立的
+            // misa-live section（order 靠后）：它们每轮都可能变，混在根页里会让整段
+            // 系统提示前缀作废、缓存全废。稳定内容和易变内容分开，缓存才保得住。
+            return out.join('\n')
+          },
+        }),
+      'dsh-misa-soul: root page',
+    )
+  })
+
+  // ------------------------------------------- 易变内容（2026-12-02 拆出来保缓存）
+  // 跨渠道最近几条、旧原话、好感心情每轮都可能变；放在根页里会让整段系统提示前缀
+  // 作废。单独注册一个 order 最靠后的 section，变了只影响它自己后面那点。
+  ctx.inject(['systemPrompt'], (liveCtx) => {
+    const livePrompt = liveCtx.get('systemPrompt')
+    if (!livePrompt) return
+    liveCtx.effect(
+      () =>
+        livePrompt.section({
+          name: 'misa-live',
+          order: SECTION_ORDER + 860,
+          text: () => {
+            const out = []
             try {
               const tail = crossChannelTail(3)
               if (tail.length) {
-                out.push('', '【其他渠道最近几条】（只供知晓，别重复答）')
+                out.push('【其他渠道最近几条】（只供知晓，别重复答）')
                 for (const line of tail) out.push('> ' + String(line).slice(0, 110))
               }
             } catch {}
-            // 自动记忆：上一轮用户消息命中的旧原话，带 3 条（30 分钟内有效）
-            // 默认关（SOUL_ORIGINAL_AUTO=1 才开）：原话库只做最后保底，平时靠 rag-recall 现查
             try {
               if (ORIGINAL_AUTO && autoMemCache.text && Date.now() - autoMemCache.at < 30 * 60 * 1000) {
                 out.push('', '【相关旧原话】（自动检索，只在相关时用）')
                 for (const line of autoMemCache.text.split('\n')) out.push('> ' + line)
               }
             } catch {}
+            // 好感/心情的注入已交给 dsh-mood 插件（2026-12-02 master 定），
+            // 这里不再重复往系统提示里塞第二份；账本 people.json、记忆、mood 工具都照旧。
             return out.join('\n')
           },
         }),
-      'dsh-misa-soul: root page',
+      'dsh-misa-soul: live strip',
     )
   })
 
@@ -732,11 +752,10 @@ export function apply(ctx) {
           return { message: `已记到 ${file}（${stamp}）` }
         }
 
-        if (action === 'decay') {
-          const ledger = loadLedger()
-          const changed = decayAll(ledger)
-          if (changed) saveLedger(ledger)
-          return { message: `衰减完成，变动 ${changed} 人` }
+        // 心情相关的两个动作已迁到 dsh-mood 插件（2026-12-02 master 定）：
+        // soul 只留账本本身（好感/笔记/画像/物件），心情的设分与衰减由 mood 接管。
+        if (action === 'decay' || action === 'person-mood') {
+          return { message: `${action} 已迁到 mood 插件，用 mood 工具（action=decay / set / trigger）` }
         }
 
         if (!input.key) return { message: '缺少 key（账号键）' }
@@ -765,23 +784,8 @@ export function apply(ctx) {
           return { message: `${person.name || input.key} 好感 → ${person.affinity}` }
         }
 
-        if (action === 'person-mood') {
-          const person = ensurePerson(ledger, input.key, input.name)
-          const next = clamp(input.score ?? 50, 0, 100)
-          person.moodScore = next
-          person.moodAt = new Date().toISOString()
-          if (input.label) person.mood = input.label
-          if (input.intent) person.intent = input.intent
-          saveLedger(ledger)
-          await recordSoulCausal('soul.person', `${person.name || input.key} 心情 → ${next}${input.label ? `（${input.label}）` : ''}`, 'soul:person-mood')
-          const grudged = isGrudge(ledger, person)
-          return {
-            message: `${person.name || input.key} 心情 → ${next}${input.label ? `（${input.label}）` : ''}` +
-              (grudged ? '　低于门槛，记着了' : ''),
-          }
-        }
-
-        return { message: `未知 action：${action}` }
+        // person-mood 同样已迁到 dsh-mood（2026-12-02），soul 不再写心情分。
+        return { message: `未知 action：${action}（心情相关的 person-mood / decay 已迁到 mood 工具）` }
       },
     }
 

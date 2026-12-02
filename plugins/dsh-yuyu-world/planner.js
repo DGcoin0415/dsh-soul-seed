@@ -81,7 +81,8 @@ export const DEFAULT_PLANNER_CONFIG = {
   // 空档填「跑外卖 / 打零工」的上限
   maxFillers: 3,
   fillers: [
-    { id: 'delivery', text: '跑外卖', durationMin: 50, prefer: 'snack-street' },
+    // windows：只有落在这个时段里才排（分钟）。跑外卖只在上下午两个饭点贴单（2026-12-01 master 定）。
+    { id: 'delivery', text: '跑外卖', durationMin: 50, prefer: 'snack-street', windows: [[660, 810], [1020, 1230]] },
     { id: 'part-time', text: '打零工', durationMin: 60, prefer: 'canteen' },
   ],
 }
@@ -98,8 +99,14 @@ export function normalizeConfig(raw) {
           durationMin: positive(x.durationMin, 50),
           prefer: String(x.prefer || '').trim(),
           maxPerDay: positive(x.maxPerDay, 2),
+          // 允许时段：[[startMin, endMin], ...]；空数组 = 不限时
+          windows: Array.isArray(x.windows)
+            ? x.windows
+                .filter((w) => Array.isArray(w) && w.length === 2 && Number.isFinite(Number(w[0])) && Number.isFinite(Number(w[1])))
+                .map((w) => [Number(w[0]), Number(w[1])])
+            : [],
         }))
-    : d.fillers.map((x) => ({ ...x, maxPerDay: 2 }))
+    : d.fillers.map((x) => ({ ...x, maxPerDay: 2, windows: x.windows || [] }))
   return {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : d.enabled,
     sleepAt: parseHHMM(src.sleepAt) == null ? d.sleepAt : String(src.sleepAt).trim(),
@@ -524,6 +531,13 @@ export function fillGaps({ items = [], nowMin, hardEnd, cfg, business = {} }) {
         if (b && Number.isFinite(b.shiftsLeft) && b.shiftsLeft <= 0) continue
         const travel = b && Number.isFinite(b.travelMin) ? b.travelMin : cfg.defaultTravelMin
         const start = cursor
+        // 有时段限制的（比如外卖只在饭点贴单），整个动作必须落在窗口里
+        const arr = start + travel
+        const fin = arr + f.durationMin
+        if (Array.isArray(f.windows) && f.windows.length) {
+          const inWin = f.windows.some(([ws, we]) => arr >= ws && fin <= we)
+          if (!inWin) continue
+        }
         const end = start + travel + f.durationMin
         if (end > hardEnd) continue
         if (b && Number.isFinite(b.closesMin) && start + travel + cfg.bufferMin > b.closesMin) continue

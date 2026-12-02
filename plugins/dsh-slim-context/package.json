@@ -6,6 +6,7 @@
   "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./lib/panel-client.js",
     "./package.json": "./package.json"
   },
   "files": [
@@ -22,6 +23,10 @@
     "displayName": "Slim Context",
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
     }
   },
   "keywords": [

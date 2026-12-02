@@ -555,14 +555,53 @@ function loadEdges() {
     edges.push({
       id,
       ts: String(obj.ts == null ? '' : obj.ts).trim(),
-      cause,
-      effect,
+      cause: decodeEdgeText(cause),
+      effect: decodeEdgeText(effect),
       tags: normalizeGroup(splitList(obj.tags)),
-      source: String(obj.source == null ? '' : obj.source).trim()
+      source: String(obj.source == null ? '' : obj.source).trim(),
+      // 互动三层（2026-12-02 master 定）：谁 · 对什么 · 在哪
+      who: String(obj.who == null ? '' : obj.who).trim(),
+      what: String(obj.what == null ? '' : obj.what).trim(),
+      place: String(obj.place == null ? '' : obj.place).trim()
     })
   }
   if (bad) pluginLog(`因果文件有 ${bad} 条坏行，已跳过：${file}`)
   return { ok: true, file, edges, bad }
+}
+
+// 编码替换的反向：边里如果存过 T01/C02 这类码，读出来先换回原名（2026-12-02 master 定）。
+// 认不出的码原样保留；codes.json 读不到就整段原样返回，绝不让查询失败。
+let _codeCache = { at: 0, map: null }
+function codesForDecode() {
+  try {
+    const home = process.env.USERPROFILE || process.env.HOME || ''
+    const file = path.join(home, '.dsh', 'memory-index', 'codes.json')
+    const st = fs.statSync(file)
+    if (_codeCache.map && _codeCache.at === st.mtimeMs) return _codeCache.map
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const map = {}
+    for (const book of Object.values(j)) {
+      if (!book || typeof book !== 'object' || Array.isArray(book)) continue
+      for (const [code, name] of Object.entries(book)) if (code && name) map[code] = String(name)
+    }
+    _codeCache = { at: st.mtimeMs, map }
+    return map
+  } catch {
+    return {}
+  }
+}
+function decodeEdgeText(s) {
+  const src = String(s == null ? '' : s)
+  if (!src) return src
+  const map = codesForDecode()
+  const codes = Object.keys(map).sort((a, b) => b.length - a.length)
+  if (!codes.length) return src
+  let out = src
+  for (const code of codes) {
+    const re = new RegExp(`(^|[^A-Za-z0-9])${code}(?![0-9A-Za-z])`, 'g')
+    out = out.replace(re, (m, p1) => p1 + map[code])
+  }
+  return out
 }
 
 // tags 归一 + 用同一张词表扩词（「压缩」顺带带上「折叠」「压缩上下文」）。
@@ -688,13 +727,26 @@ export function memoryEdge(args = {}) {
     }
 
     const file = loaded.file
+    const who = String(args.who == null ? '' : args.who).trim()
+    const what = String(args.what == null ? '' : args.what).trim()
+    const place = String(args.place == null ? '' : args.place).trim()
+    // 人 / 物 / 地自动进标签（2026-12-02 master 定）：联想的词表就能按人、按物扩词
+    const autoTags = [...tagList]
+    if (who && !autoTags.includes(who)) autoTags.push(who)
+    if (what && !autoTags.includes(what)) autoTags.push(what)
+    if (place && !autoTags.includes(place)) autoTags.push(place)
+    if ((who || what) && !autoTags.includes('互动')) autoTags.push('互动')
+
     const record = {
       id: `e-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       ts: localIso(),
       cause,
       effect,
-      tags: tagList,
-      source: String(args.source == null ? '' : args.source).trim()
+      tags: autoTags,
+      source: String(args.source == null ? '' : args.source).trim(),
+      who,
+      what,
+      place
     }
 
     // 读旧内容（含坏行）原样接着写，再原子替换整份文件。
@@ -1362,6 +1414,73 @@ export function apply(ctx) {
         })
       } catch (err) {
         pluginLog(`注册 memory_cluster 失败：${err?.stack || err}`)
+      }
+
+      try {
+        toolCtx.tools.register({
+          name: 'memory_holdings',
+          description:
+            '查人物状态与互动：谁现在拿着什么、以前拿过什么、跟谁做过什么（买/给/借/偷/用/帮…）。' +
+            '按人查传 who，按物查传 what，按类别查传 kind；带 since/until 可按时间筛（ISO 日期）。' +
+            '数据读 holdings.json 与 interactions.jsonl。',
+          parameters: {
+            type: 'object',
+            properties: {
+              who: { type: 'string', description: '人名（可空）' },
+              what: { type: 'string', description: '物品或事件名（可空）' },
+              kind: { type: 'string', description: 'person / item / event / place（可空）' },
+              since: { type: 'string', description: '起始时间，ISO 日期或 yyyy-mm-dd（可空）' },
+              until: { type: 'string', description: '结束时间（可空）' },
+              limit: { type: 'integer', description: '互动最多几条，缺省 20' }
+            },
+            required: []
+          },
+          output: {
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
+          },
+          async execute(args) {
+            const a = args || {}
+            const fs = await import('node:fs')
+            const dir = path.join(HOME, '.dsh', 'memory-index')
+            const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) } catch { return d } }
+            const readLines = (f) => {
+              try {
+                return fs.readFileSync(path.join(dir, f), 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+              } catch { return [] }
+            }
+            const inTime = (iso) => {
+              if (!iso) return true
+              const t = String(iso).slice(0, 10)
+              if (a.since && t < String(a.since).slice(0, 10)) return false
+              if (a.until && t > String(a.until).slice(0, 10)) return false
+              return true
+            }
+            const state = readJson('holdings.json', { people: {} })
+            const people = Object.entries(state.people || {})
+              .filter(([, p]) => !a.who || p.name === a.who)
+              .map(([code, p]) => ({ code, name: p.name, current: p.current || [], past: p.past || [] }))
+            const interactions = readLines('interactions.jsonl')
+              .filter((r) => (!a.who || r.who === a.who) && (!a.what || String(r.what || '').includes(a.what)) && (!a.kind || r.kind === a.kind) && inTime(r.at))
+              .slice(-(Number(a.limit) || 20))
+              .reverse()
+            {
+              const codes = readJson('codes.json', {})
+              const flat = Object.entries(codes).flatMap(([t, b]) => Object.entries(b || {}).map(([code, name]) => ({ t, code, name })))
+              const wc = a.who ? (flat.find((x) => x.name === a.who)?.code || '') : ''
+              const edges = readLines('causal.jsonl')
+                .filter((e) => {
+                  if (a.who && e.who !== wc && e.who !== a.who && !(e.tags || []).includes(wc)) return false
+                  if (a.what && !String(e.what || '').includes(a.what) && !String(e.cause || '').includes(a.what)) return false
+                  return inTime(e.ts)
+                })
+                .slice(-(Number(a.limit) || 20))
+                .reverse()
+              return { ok: true, people, interactions, edges, counts: { people: people.length, interactions: interactions.length, edges: edges.length } }
+            }
+          }
+        })
+      } catch (err) {
+        pluginLog(`注册 memory_holdings 失败：${err?.stack || err}`)
       }
 
       try {

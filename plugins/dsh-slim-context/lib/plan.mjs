@@ -7,6 +7,7 @@
 
 import path from 'node:path'
 import os from 'node:os'
+import { skeletonize, looksLikeSource } from './skeleton.mjs'
 
 export const DEFAULTS = {
   enabled: true,
@@ -388,6 +389,28 @@ export function pruneToolMessage(message, keepChars = 200) {
   for (const b of blocks) if (b && typeof b.text === 'string') total += b.text.length
   if (total <= keepChars * 2) return null
 
+  // 学 CCI 的 codeSkeleton（2026-12-02）：源码类结果先压成骨架再截头，
+  // 同样留 200 字，留下的是 import/签名/报错行，而不是代码中段。
+  if (total >= 3000) {
+    const joined = blocks.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('')
+    if (looksLikeSource(joined)) {
+      const sk = skeletonize(joined)
+      if (sk && sk.charsAfter < total * 0.85) {
+        const replaced = [{ type: 'text', text: sk.text }]
+        const cut = prunePlainBlocks(replaced, keepChars)
+        if (cut) return { ...cut, skeleton: true, charsBefore: total, charsAfter: cut.charsAfter }
+      }
+    }
+  }
+  return prunePlainBlocks(blocks, keepChars)
+}
+
+/** 老的截头逻辑（原文照旧，抽出来复用） */
+function prunePlainBlocks(blocks, keepChars = 200) {
+  let total = 0
+  for (const b of blocks) if (b && typeof b.text === 'string') total += b.text.length
+  if (total <= keepChars * 2) return null
+
   const out = []
   let consumed = 0
   let markerPut = false
@@ -411,7 +434,7 @@ export function pruneToolMessage(message, keepChars = 200) {
     consumed += len
   }
   if (!markerPut) return null
-  const before = messageChars(message)
+  const before = messageChars({ content: blocks })
   const after = messageChars({ content: out })
   if (after >= before) return null
   return { content: out, charsBefore: before, charsAfter: after }

@@ -1,0 +1,365 @@
+/**
+ * dsh-slim-context — 会话面板宿主半边
+ *
+ * 三个数，全部读本地文件，不调模型：
+ *   ① 已省 token：slim-context.log 里所有「腾出约 N 字」累加 ÷ 1.6
+ *   ② 缓存命中率：最新会话 session.v4.jsonl.zstd 里最后 5 条 assistant/message
+ *      的 usage.cacheReadTokens / usage.totalTokens
+ *   ③ 恢复次数：<archiveDir>/panel-counts.json 的 retrieves
+ *
+ * 另外挂：
+ *   · GET /api/slim-panel/stats        （客户端滑条读它）
+ *   · 工具 slim_retrieve               （按 sessionId + seq 从 dropped-*.jsonl 捞原文，调用就 +1）
+ *
+ * 每条路都单独 try/catch：任何一路失败只让那个数是 null，不影响别的。
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { decodeZstdFrames } from './meter.mjs'
+
+export const PANEL_DEFAULTS = {
+  charsPerToken: 1.6,
+  cacheSamples: 5,
+  maxRetrieveChars: 20000,
+}
+
+const SAVE_RE = /腾出\s*约?\s*(\d+)\s*字/g
+
+/** 日志里「腾出约 N 字」的 N 全部加起来（字，不是 token）。 */
+export function parseSavedChars(logText) {
+  const text = String(logText || '')
+  let sum = 0
+  const re = new RegExp(SAVE_RE.source, 'g')
+  let m
+  while ((m = re.exec(text)) !== null) {
+    const n = Number(m[1])
+    if (Number.isFinite(n) && n > 0) sum += n
+  }
+  return sum
+}
+
+/** 字数折算 token，四舍五入。 */
+export function savedTokensFromChars(chars, cfg = {}) {
+  const ratio = Number(cfg.charsPerToken || PANEL_DEFAULTS.charsPerToken) || PANEL_DEFAULTS.charsPerToken
+  const n = Number(chars || 0)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return Math.round(n / ratio)
+}
+
+/**
+ * 命中率：取最后 N 条有 usage 的记录，cacheReadTokens / (inputTokens + cacheReadTokens)。
+ * 注：totalTokens 本身已含 cacheReadTokens，拿它当分母永远接近 100%，不能用（2026-12-02 修）。
+ * 返回 0-100 的整数；没有可用样本返回 null。
+ */
+export function parseHitRate(usages, cfg = {}) {
+  const limit = Number(cfg.cacheSamples || PANEL_DEFAULTS.cacheSamples) || 5
+  const list = (Array.isArray(usages) ? usages : []).filter((u) => {
+    if (!u || typeof u !== 'object') return false
+    const denom = Number(u.inputTokens || 0) + Number(u.cacheReadTokens || 0)
+    return Number.isFinite(denom) && denom > 0
+  })
+  const last = list.slice(-limit)
+  if (last.length === 0) return null
+  let cache = 0
+  let total = 0
+  for (const u of last) {
+    cache += Number(u.cacheReadTokens || 0) || 0
+    total += (Number(u.inputTokens || 0) || 0) + (Number(u.cacheReadTokens || 0) || 0)
+  }
+  if (!(total > 0)) return null
+  return Math.round((cache * 100) / total)
+}
+
+/** panel-counts.json 里的 retrieves；不存在/坏文件都算 0。 */
+export function parseRetrieves(text) {
+  try {
+    const o = JSON.parse(String(text || ''))
+    const n = Number(o && o.retrieves)
+    if (!Number.isFinite(n) || n <= 0) return 0
+    return Math.floor(n)
+  } catch {
+    return 0
+  }
+}
+
+export function readRetrieves(file) {
+  try {
+    return parseRetrieves(fs.readFileSync(file, 'utf8'))
+  } catch {
+    return 0
+  }
+}
+
+/** retrieves + 1 并落盘；写失败也不抛，返回能确定的值。 */
+export function bumpRetrieves(file) {
+  const prev = readRetrieves(file)
+  const next = prev + 1
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({ retrieves: next }) + '\n', 'utf8')
+    return next
+  } catch {
+    return prev
+  }
+}
+
+/** 从解压后的 jsonl 文本里取 assistant/message 的 usage 列表（按出现顺序）。 */
+export function extractUsages(jsonlText) {
+  const out = []
+  for (const line of String(jsonlText || '').split(/\r?\n/)) {
+    if (!line || !line.includes('"type":"assistant/message"')) continue
+    try {
+      const o = JSON.parse(line)
+      if (o && o.type === 'assistant/message' && o.data && o.data.usage) out.push(o.data.usage)
+    } catch {}
+  }
+  return out
+}
+
+/** 在 sessions 根下找修改时间最新的 session.v4.jsonl.zstd（两层目录）。 */
+export function latestSessionFile(sessionsRoot) {
+  const root = String(sessionsRoot || '')
+  if (!root) return ''
+  let best = null
+  let bestMtime = -1
+  let groups = []
+  try {
+    groups = fs.readdirSync(root, { withFileTypes: true })
+  } catch {
+    return ''
+  }
+  for (const g of groups) {
+    if (!g.isDirectory()) continue
+    const gdir = path.join(root, g.name)
+    let subs = []
+    try {
+      subs = fs.readdirSync(gdir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const s of subs) {
+      if (!s.isDirectory()) continue
+      const file = path.join(gdir, s.name, 'session.v4.jsonl.zstd')
+      try {
+        const st = fs.statSync(file)
+        if (st.isFile() && st.mtimeMs > bestMtime) {
+          bestMtime = st.mtimeMs
+          best = file
+        }
+      } catch {}
+    }
+  }
+  return best || ''
+}
+
+/** 读会话文件 → usage 列表。带 mtime+size 缓存，客户端每 5 秒轮询也不重读。 */
+const usageCache = new Map()
+
+export function readUsagesFromSession(file) {
+  if (!file) return []
+  try {
+    const st = fs.statSync(file)
+    const key = `${file}|${st.mtimeMs}|${st.size}`
+    const hit = usageCache.get(file)
+    if (hit && hit.key === key) return hit.usages
+    const text = decodeZstdFrames(fs.readFileSync(file))
+    const usages = extractUsages(text)
+    usageCache.set(file, { key, usages })
+    return usages
+  } catch {
+    return []
+  }
+}
+
+/**
+ * 在 dropped-*.jsonl 里按 sessionId + seq 找原文。
+ * sessionId 允许带/不带 "session-" 前缀；seq 必须对上。
+ */
+export function retrieveFromDropped(archiveDir, sessionId, seq) {
+  const wantedSeq = Number(seq)
+  if (!Number.isFinite(wantedSeq)) return { error: 'seq 不是数字' }
+  const want = String(sessionId || '').trim()
+  if (!want) return { error: 'sessionId 为空' }
+  const norm = (v) => String(v || '').replace(/^session-/, '')
+  const wantNorm = norm(want)
+  let files = []
+  try {
+    files = fs.readdirSync(archiveDir)
+      .filter((n) => /^dropped-.*\.jsonl$/i.test(n))
+      .map((n) => path.join(archiveDir, n))
+      .sort()
+  } catch {
+    return { error: '找不到归档目录' }
+  }
+  // 从新到旧扫，命中就停
+  for (let fi = files.length - 1; fi >= 0; fi -= 1) {
+    let text = ''
+    try {
+      const st = fs.statSync(files[fi])
+      if (st.size > 64 * 1024 * 1024) continue
+      text = fs.readFileSync(files[fi], 'utf8')
+    } catch {
+      continue
+    }
+    const lines = text.split(/\r?\n/)
+    for (let li = lines.length - 1; li >= 0; li -= 1) {
+      const line = lines[li]
+      if (!line || !line.includes('"seq"')) continue
+      let o
+      try {
+        o = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (!o || Number(o.seq) !== wantedSeq) continue
+      const sid = norm(o.sessionId)
+      if (sid !== wantNorm && !sid.endsWith(wantNorm) && !wantNorm.endsWith(sid)) continue
+      const msg = o.message
+      let out = ''
+      if (msg && Array.isArray(msg.content)) {
+        out = msg.content
+          .map((c) => (c && typeof c.text === 'string' ? c.text : ''))
+          .filter(Boolean)
+          .join('\n')
+      } else if (msg && typeof msg.content === 'string') {
+        out = msg.content
+      } else {
+        out = JSON.stringify(msg ?? o, null, 2)
+      }
+      const cap = PANEL_DEFAULTS.maxRetrieveChars
+      const truncated = out.length > cap
+      return {
+        sessionId: o.sessionId,
+        seq: o.seq,
+        file: path.basename(files[fi]),
+        reason: o.reason || '',
+        truncated,
+        text: truncated ? out.slice(0, cap) + '\n…（已截断，原文更长）' : out,
+      }
+    }
+  }
+  return { error: `没找到 session=${want} seq=${wantedSeq} 的原文` }
+}
+
+/** 汇总三个数，每一项单独兜底。 */
+export function collectStats(cfg = {}) {
+  const archiveDir = cfg.archiveDir || ''
+  const savedTokens = (() => {
+    try {
+      const log = fs.readFileSync(path.join(archiveDir, 'slim-context.log'), 'utf8')
+      return savedTokensFromChars(parseSavedChars(log), cfg)
+    } catch {
+      return null
+    }
+  })()
+  const hitRate = (() => {
+    try {
+      const root = cfg.sessionsRoot || path.join(os.homedir(), '.dsh', 'sessions')
+      const file = latestSessionFile(root)
+      const usages = readUsagesFromSession(file)
+      return parseHitRate(usages, cfg)
+    } catch {
+      return null
+    }
+  })()
+  const retrieves = (() => {
+    try {
+      return readRetrieves(path.join(archiveDir, 'panel-counts.json'))
+    } catch {
+      return null
+    }
+  })()
+  return { savedTokens, hitRate, retrieves }
+}
+
+function sendJson(res, status, payload) {
+  try {
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.end(JSON.stringify(payload))
+  } catch {}
+}
+
+/**
+ * 把 API 和工具挂进宿主。ctx 上没有 webServer / tools 服务时安静跳过。
+ * @returns {{stats:Function, toolName:string, route:string}}
+ */
+export function installPanel(ctx, cfg = {}) {
+  const panel = {
+    stats: () => collectStats(cfg),
+    toolName: 'slim_retrieve',
+    route: '/api/slim-panel/stats',
+  }
+  const handler = async (req, res) => {
+    try {
+      if (String(req.method || 'GET').toUpperCase() !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'GET only' })
+        return
+      }
+      sendJson(res, 200, collectStats(cfg))
+    } catch (error) {
+      sendJson(res, 500, { ok: false, error: String(error && error.message ? error.message : error) })
+    }
+  }
+  // 只读状态端点
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['webServer'], (webCtx) => {
+        try {
+          const web = webCtx.webServer || (typeof webCtx.get === 'function' ? webCtx.get('webServer') : null)
+          if (!web || typeof web.register !== 'function') return
+          const reg = () => web.register({ kind: 'exact', path: panel.route, handler })
+          if (typeof webCtx.effect === 'function') webCtx.effect(reg, 'slim-context: panel stats')
+          else reg()
+        } catch {}
+      })
+    }
+  } catch {}
+  // 原文恢复工具
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['tools'], (c) => {
+        try {
+          const tools = typeof c.get === 'function' ? c.get('tools') : null
+          if (!tools || typeof tools.register !== 'function') return
+          const definition = {
+            name: 'slim_retrieve',
+            description: '按会话 id + 消息序号，从 slim-context 归档（dropped-*.jsonl）里取回被裁掉的原文。每调用一次，面板上的「恢复次数」加 1。',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionId: { type: 'string', description: '会话 id，可带 session- 前缀，也可只写短 id' },
+                seq: { type: 'number', description: '被裁掉那条消息的 seq（见裁剪占位符）' },
+              },
+              required: ['sessionId', 'seq'],
+              additionalProperties: false,
+            },
+            output: {
+              schema: { type: 'object', additionalProperties: true },
+              render: (_args, value) => [{
+                type: 'text',
+                text: String((value && (value.text || value.error)) || ''),
+              }],
+            },
+            execute: async (args) => {
+              const countsFile = path.join(cfg.archiveDir || '', 'panel-counts.json')
+              let result
+              try {
+                result = retrieveFromDropped(cfg.archiveDir || '', args && args.sessionId, args && args.seq)
+              } catch (error) {
+                result = { error: String(error && error.message ? error.message : error) }
+              }
+              // 每调用一次 +1（不管找没找到）
+              bumpRetrieves(countsFile)
+              return result
+            },
+          }
+          c.effect(() => tools.register(definition), 'slim-context: slim_retrieve tool')
+        } catch {}
+      })
+    }
+  } catch {}
+  return panel
+}
+
+export default { parseSavedChars, savedTokensFromChars, parseHitRate, parseRetrieves, collectStats, installPanel }

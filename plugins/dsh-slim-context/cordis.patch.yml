@@ -27,7 +27,10 @@
         #       emergency 只有真实占用 ≥ pressureStartPct 才兜底压最老的工具输出（默认）
         #       turns     老的固定轮数+字数模式，只作最后兜底，默认不启用
         mode: 'emergency'
-        pressureStartPct: 70      # 起裁线 70%：留够一次大工具输出的余量，再晚就容易被拒
+        pressureStartPct: 65      # 起裁线 65%：赶在平台 80% 之前动手（2026-12-02 master 定）
+        # Fresh（2026-12-02 学 CCI）：最新一条工具结果超过这么多字符，不等起裁线也先压一刀。
+        # 0 = 关；这里只处理极端大的结果（6 万字符 ≈ 3 万 token）。
+        freshMaxChars: 60000
         pressureTargetPct: 45     # 一次压到 45% 左右就停；低于 45% 后不反复压，涨回 70% 才再压
         digestChars: 200          # 被压的工具输出留前多少字（带一行说明）
         keepSystem: true          # system 提示词 + 每轮注入块（根页/规矩/记忆）全留
@@ -72,7 +75,7 @@
         # 一个真人轮里工具链太长（只有 1 个真人轮的长任务）时，按「工具批次」归档：
         # 当前轮里跑完的工具调用 ≥ toolBatchMinCalls 次，或工具输出累计 ≥ toolBatchMinChars 字，
         # 就把较老的那段（assistant tool-call + tool 结果成对）归档，保留最近 toolBatchKeep 对。
-        enableToolBatchArchive: true   # 工具批次归档总开关
+        enableToolBatchArchive: false   # 工具批次归档总开关（2026-12-02 关掉：工具结果压缩交给 CCI，避免两边抢同一批内容；enableTrim 留作 70% 兜底）
         toolBatchMinCalls: 8           # 跑完的工具调用够几次就动手
         toolBatchMinChars: 30000       # 或工具输出累计够多少字也动手；0 = 只按次数
         toolBatchKeep: 3               # 最近几对「tool-call + 结果」完整保留
@@ -83,9 +86,9 @@
         # 每轮产出一份 8 块归档文档（FILTER-RULES.md，规则式与模型共用），原文另存全量，
         # 主会话原位换成一张短卡片；shared/折叠.md 追加一条节点。默认不调模型。
         enableFoldRounds: true       # 对话轮次折叠总开关
-        foldTriggerPct: 70           # 对话正文 ≥ 这个百分比才折叠（扣掉固定注入模板）
-        foldKeepOldestPct: 40        # 折完只留最新 40% 正文，旧边折掉 60%
-        foldTargetPct: 40            # 一次折到 40% 以下就停，别砍太狠（foldKeepOldestPct 的兼容别名）
+        foldTriggerPct: 65           # 对话正文 ≥ 这个百分比才折叠（扣掉固定注入模板）
+        foldKeepOldestPct: 30        # 折完只留最新 30% 正文，旧边折掉 70%（2026-12-02 压狠点，让平台够不着）
+        foldTargetPct: 30            # 一次折到 30% 以下就停，别砍太狠（foldKeepOldestPct 的兼容别名）
         keepRecentRounds: 8          # 永远保留最近 8 轮 + 最后一条 user
         foldMaxRounds: 8             # 一次最多折 8 轮
         foldMaxSentences: 8          # 每轮最多留 8 句关键句
