@@ -1,0 +1,4 @@
+# dsh-selfcheck bundle patch: one additive insert row.
+- insert:
+    - id: selfcheck
+      name: 'dsh-selfcheck'

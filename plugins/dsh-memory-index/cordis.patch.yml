@@ -1,0 +1,4 @@
+# dsh-memory-index bundle patch: one additive insert row.
+- insert:
+    - id: memory-index
+      name: 'dsh-memory-index'

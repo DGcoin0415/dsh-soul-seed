@@ -1,0 +1,41 @@
+{
+  "name": "dsh-agent-watch",
+  "version": "0.1.0",
+  "private": true,
+  "description": "子代理看护：周期检查各会话派出的子代理，连续运行超过阈值就提醒父会话；首轮注入五条子代理规矩。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "Subagent Watch",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-agent-watch",
+    "deepseek-harness",
+    "subagent",
+    "watchdog"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

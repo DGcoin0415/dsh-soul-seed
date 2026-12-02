@@ -19,8 +19,6 @@ import os from "node:os";
 import path from "node:path";
 
 const FILE = path.join(soulHome(), "memory.json");
-// 约定改存 yuyu 那边认的位置（2026-12-01 姐姐确认：promise 不在记忆库里）
-const PROMISES = process.env.DSH_PROMISES_FILE || path.join(os.homedir(), ".dsh", "yuyu", "promises.jsonl");
 const argv = process.argv.slice(2);
 const cmd = argv[0] ?? "recall";
 const VALUED = new Set(["imp", "tag", "n"]);
@@ -51,14 +49,6 @@ function load() {
     return Array.isArray(j.items) ? j : { version: 1, items: [] };
   } catch { return { version: 1, items: [] } }
 }
-function appendPromise(rec) {
-  try {
-    fs.mkdirSync(path.dirname(PROMISES), { recursive: true })
-    fs.appendFileSync(PROMISES, JSON.stringify(rec) + '\n', 'utf8')
-    return true
-  } catch { return false }
-}
-
 function save(db) {
   fs.mkdirSync(path.dirname(FILE), { recursive: true });
   fs.writeFileSync(FILE, JSON.stringify(db, null, 2), "utf8");
@@ -91,23 +81,7 @@ if (cmd === "promise") {
     .join(" ")
     .trim()
 
-  const store = (() => {
-    const legacy = load().items.filter((m) => m.kind === "promise")
-    let modern = []
-    try {
-      if (fs.existsSync(PROMISES)) {
-        modern = fs.readFileSync(PROMISES, "utf8").split("\n").filter(Boolean).map((l) => {
-          try { return JSON.parse(l) } catch { return null }
-        }).filter(Boolean)
-        // 同一件事以文件里最后一条为准
-        const byText = new Map()
-        for (const m of legacy) byText.set(m.text, m)
-        for (const m of modern) byText.set(m.text, m)
-        return [...byText.values()].filter((m) => m.kind === "promise" || m.text)
-      }
-    } catch {}
-    return legacy
-  })()
+  const store = load().items
 
   if (wantList) {
     const open = store.filter((m) => m.kind === "promise" && (all || m.status !== "完成"))
@@ -127,27 +101,23 @@ if (cmd === "promise") {
     process.exit(1)
   }
 
-  // 同一件事再记一次 = 更新（追加一条新记录，读的时候以最后一条为准）
+  // 同一件事再记一次 = 更新，不新增
   const same = store.find((m) => m.kind === "promise" && m.text === text)
   if (same) {
-    const rec = {
-      ...same,
-      at: atI >= 0 ? rest[atI + 1] : same.at,
-      status: done ? "完成" : (stI >= 0 ? rest[stI + 1] : (same.status || "待办")),
-      updatedAt: new Date().toISOString(),
-    }
-    const ok = appendPromise(rec)
-    if (!ok) {
-      // 写不进去时退回老位置，至少别丢
-      const db2 = load()
-      db2.items = store.map((m) => (m.text === text ? rec : m))
-      save(db2)
-    }
-    console.log("更新约定：" + text + "（" + (rec.status || "待办") + "）→ " + (ok ? PROMISES : "memory.json"))
+    if (atI >= 0) same.at = rest[atI + 1]
+    if (stI >= 0) same.status = rest[stI + 1]
+    if (done) same.status = "完成"
+    same.updatedAt = Date.now()
+    save(load())
+    const db2 = load()
+    db2.items = store
+    save(db2)
+    console.log("更新约定：" + text + "（" + (same.status || "待办") + "）")
     process.exit(0)
   }
 
-  const rec = {
+  const db3 = load()
+  db3.items.push({
     id: "p" + Date.now().toString(36),
     kind: "promise",
     text,
@@ -156,18 +126,10 @@ if (cmd === "promise") {
     progress: "",
     tags: ["约定"],
     imp: 5,
-    at: atI >= 0 ? rest[atI + 1] : new Date().toISOString().slice(0, 10),
-    createdAt: new Date().toISOString(),
-  }
-  const ok = appendPromise(rec)
-  if (!ok) {
-    const db3 = load()
-    db3.items.push(rec)
-    save(db3)
-    console.log("记下约定（写到老位置，因为 " + PROMISES + " 写不进）：" + text)
-  } else {
-    console.log("记下约定：" + text + (rec.at ? "（期限 " + rec.at + "）" : "") + " → " + PROMISES)
-  }
+    at_ts: Date.now(),
+  })
+  save(db3)
+  console.log("记下约定：" + text + (atI >= 0 ? "（期限 " + rest[atI + 1] + "）" : ""))
   process.exit(0)
 
 } else if (cmd === "add") {

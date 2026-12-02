@@ -1,0 +1,34 @@
+{
+  "name": "dsh-boot-brief",
+  "version": "0.1.0",
+  "description": "新会话第一轮自动摆出手头没完的活：从任务.md 的进行中/待办和 shared/接续.md 的没完的里取，最多 6 行塞进系统提示，之后不再注入。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "Boot Brief",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-boot-brief",
+    "deepseek-harness",
+    "task",
+    "continuity"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

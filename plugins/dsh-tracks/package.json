@@ -1,0 +1,35 @@
+{
+  "name": "dsh-tracks",
+  "version": "0.1.0",
+  "private": true,
+  "description": "把运维页的「固定轨道」小节和插件关联起来：列、看、搜、补一条、记一次运行。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "selftest.mjs",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "Tracks",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-tracks",
+    "deepseek-harness",
+    "runbook"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

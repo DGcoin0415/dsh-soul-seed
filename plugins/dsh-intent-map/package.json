@@ -1,0 +1,24 @@
+{
+  "name": "dsh-intent-map",
+  "version": "0.1.0",
+  "description": "master 的日常说法 → 他到底要什么 → 该用哪个插件/工具（纯本地规则，不调模型）",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  },
+  "dsh": {
+    "displayName": "意图对照表",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "compatibility": {
+      "dsh": ">=0.2.0-rc.2"
+    }
+  }
+}

@@ -1,0 +1,4 @@
+# dsh-boot-brief bundle patch: one additive insert row.
+- insert:
+    - id: boot-brief
+      name: 'dsh-boot-brief'

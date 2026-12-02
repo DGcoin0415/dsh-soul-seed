@@ -1,0 +1,845 @@
+/**
+ * dsh-slim-context · fold-rounds —— 对话轮次折叠归档
+ *
+ * 2026-11-30 master 定：老的「工具输出」压完还不够时，把最老的一批**对话轮次**
+ * （user / assistant 的文字消息）折叠归档：
+ *   - 每轮产出一份 8 块的归档文档（FILTER-RULES.md 是唯一口径，规则式与模型共用）；
+ *   - 原文另存全量文件，一条不丢；
+ *   - 主会话里把被折叠的轮次换成一张短卡片；
+ *   - `shared/折叠.md` 追加一条节点（复用 lib/folds.mjs，不另造一套）。
+ *
+ * 触发顺序（2026-11-30 master 定）：
+ *   平台 compact 永远排前面；只有平台压过至少一次、占用仍 ≥ foldTriggerPct（默认 65%）
+ *   才折叠。平台压不动、占用撞到绝对线（默认 72%）时，就算还没见过平台压缩也要接着折叠。
+ *
+ * 默认不调模型：allowModelSummary=false。打开也只留接口，不实现调用。
+ *
+ * 铁律：全包 try/catch、失败只记日志、配置有缺省值、不写死绝对路径、不动 system/injected。
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { classify, messageChars, PLUGIN_SOURCE_KIND } from './plan.mjs'
+
+/**
+ * 找 causal-client.mjs（联想插件的边库客户端）。
+ * 源码副本装在 ~/.dsh/plugins/<name>/lib，运行副本装在
+ * ~/.dsh/profiles/<profile>/node_modules/<name>/lib —— 两者层数不同，
+ * 写死一个相对路径必然有一边找不到（2026-11-30 实测就是这条把因果标签静默废掉的）。
+ * 按候选路径依次找，找不到返回 null，让调用处记日志，别再静默吞掉。
+ */
+function causalClientUrl() {
+  let here = null
+  try { here = path.dirname(fileURLToPath(import.meta.url)) } catch {}
+  const cands = [
+    process.env.DSH_CAUSAL_CLIENT_PATH,
+    // 源码副本：~/.dsh/plugins/<name>/lib → ~/.dsh/lib
+    here && path.resolve(here, '../../../lib/causal-client.mjs'),
+    // 运行副本：~/.dsh/profiles/<profile>/node_modules/<name>/lib → ~/.dsh/lib
+    here && path.resolve(here, '../../../../../lib/causal-client.mjs'),
+    // 兜底：按 home 直接拼，不依赖层数
+    path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'lib', 'causal-client.mjs'),
+  ].filter(Boolean)
+  for (const c of cands) {
+    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch {}
+  }
+  return null
+}
+import { extractKeywords } from './folds.mjs'
+import { makePlaceholderMessage, readSurface } from './surface.mjs'
+
+/** 全部配置缺省值（装配层不传也能跑）。 */
+export const FOLD_ROUNDS_DEFAULTS = {
+  enabled: true,
+  foldTriggerPct: 70,       // 正文占用 ≥ 这个百分比才折叠
+  foldTargetPct: 40,        // 兼容旧配置：一次折到这个百分比以下就停
+  foldKeepOldestPct: 40,    // 折完只留最新 40% 正文，旧边折掉 60%
+  keepRecentRounds: 8,      // 永远保留最近 N 轮完整对话
+  foldMaxRounds: 8,         // 一次最多折几轮（防止一口气砍光）
+  foldMaxSentences: 8,      // 每轮最多保留几句关键句
+  foldCardMaxChars: 600,    // 折叠卡片正文上限
+  foldAbsolutePct: 72,      // 平台压不动的绝对线：到这儿即使没见过平台压缩也折叠
+  allowModelSummary: false, // 默认不调模型（不花钱）
+  archiveDir: '',           // 空 = 走 cfg.archiveDir / ~/.dsh/slim-context
+  foldArchiveSubdir: 'folds', // 归档子目录（沿用 archive.mjs 的日期分法）
+}
+
+export function normalizeFoldRounds(config = {}) {
+  const src = config && typeof config === 'object' ? config : {}
+  const num = (v, d, min, max) => {
+    const n = Number(v)
+    if (!Number.isFinite(n)) return d
+    return Math.min(max, Math.max(min, Math.trunc(n)))
+  }
+  const cfg = { ...FOLD_ROUNDS_DEFAULTS, ...src }
+  // 显式开关优先 enableFoldRounds；否则跟插件总开关 enabled 一致（默认 true）
+  cfg.enabled = src.enableFoldRounds !== undefined
+    ? Boolean(src.enableFoldRounds)
+    : (src.enabled === undefined ? FOLD_ROUNDS_DEFAULTS.enabled : Boolean(src.enabled))
+  cfg.foldTriggerPct = num(src.foldTriggerPct, FOLD_ROUNDS_DEFAULTS.foldTriggerPct, 1, 100)
+  cfg.foldTargetPct = Math.min(cfg.foldTriggerPct, num(src.foldTargetPct, FOLD_ROUNDS_DEFAULTS.foldTargetPct, 1, 100))
+  cfg.foldKeepOldestPct = num(src.foldKeepOldestPct, FOLD_ROUNDS_DEFAULTS.foldKeepOldestPct, 1, 99)
+  cfg.keepRecentRounds = num(src.keepRecentRounds, FOLD_ROUNDS_DEFAULTS.keepRecentRounds, 1, 100)
+  cfg.foldMaxRounds = num(src.foldMaxRounds, FOLD_ROUNDS_DEFAULTS.foldMaxRounds, 1, 40)
+  cfg.foldMaxSentences = num(src.foldMaxSentences, FOLD_ROUNDS_DEFAULTS.foldMaxSentences, 1, 20)
+  cfg.foldCardMaxChars = num(src.foldCardMaxChars, FOLD_ROUNDS_DEFAULTS.foldCardMaxChars, 200, 2000)
+  cfg.foldAbsolutePct = Math.max(cfg.foldTriggerPct, num(src.foldAbsolutePct, FOLD_ROUNDS_DEFAULTS.foldAbsolutePct, 1, 100))
+  cfg.allowModelSummary = src.allowModelSummary === true
+  cfg.archiveDir = typeof src.archiveDir === 'string' ? src.archiveDir.trim() : ''
+  cfg.foldArchiveSubdir = typeof src.foldArchiveSubdir === 'string' && src.foldArchiveSubdir.trim()
+    ? src.foldArchiveSubdir.trim().replace(/^[\\/]+/, '')
+    : FOLD_ROUNDS_DEFAULTS.foldArchiveSubdir
+  return cfg
+}
+
+/** 8 个区块的名字，顺序固定（FILTER-RULES.md 第一节）。 */
+export const BLOCK_TITLES = [
+  '主要请求和意图',
+  '关键技术概念',
+  '文件和代码',
+  '错误和修复',
+  '没干完的活',
+  '当前在做',
+  '下一步',
+  '关键上下文',
+]
+
+const NONE = '(none)'
+const PUNCT_RE = /[\s，。！？；：、,.!?;:'"“”‘’（）()【】\[\]…—-]+/g
+
+const DECISION_WORDS = ['结论是', '结论', '决定', '定了', '改成', '就按这个', '已经', '完成', '没办成', '不做', '确认', '拍板']
+// 卡片/摘要只取「真拍板」的句子：已经/完成太宽，单拎出来
+const STRONG_DECISION_WORDS = ['结论是', '结论：', '决定', '定了', '改成', '就按这个', '拍板', '确认：', '没办成', '没做成', '不做']
+const TODO_WORDS = ['待办', '下一步', '下次', '还要', '没完', '剩', '继续', 'TODO', '回头', '未完成', '剩下']
+const ERROR_WORDS = ['错误', '失败', '报错', '修好', '修了', 'bug', 'Bug', '异常', '挂了', '不生效', '根因']
+const CHITCHAT_WHITELIST = new Set(['嗯', '好的', '好', '收到', '在', '谢谢', '行', '可以', 'ok', 'OK', '收到，按老顺序'])
+
+const PATH_RE = /(?:[A-Za-z]:\\|\.dsh\/|\/[\w.-]+\/|[\w.-]+\.(?:mjs|js|json|md|yml|yaml|ts|ps1|zstd|jsonl)\b)/
+const NUM_RE = /\d+(?:\.\d+)?\s*(?:%|¥|字|条|轮|分钟|秒|次|个|MB|KB|token)/
+const CMD_RE = /^(?:node|pwsh|npm|git|npm|pnpm)\b/
+const TECH_RE = /(?:压缩|折叠|归档|上下文|插件|会话|节点|缓存|模型|测试|配置|注入|队列|surface|token|prompt|schema|hook|api)/i
+
+export function stripPunct(text) {
+  return String(text || '').replace(PUNCT_RE, '')
+}
+
+/** 流水账判定（FILTER-RULES.md 第二节）。 */
+export function isChitchat(text) {
+  const raw = String(text || '').trim()
+  if (!raw) return true
+  if (CHITCHAT_WHITELIST.has(raw)) return true
+  if (/^[\s\p{Emoji}\p{P}]+$/u.test(raw)) return true
+  const flat = stripPunct(raw)
+  if (flat.length < 8 && !/\d/.test(flat) && !/[A-Za-z]{2,}/.test(flat) && !PATH_RE.test(raw)) return true
+  return false
+}
+
+/** 切句：按 。！？；和换行，去空行，保留原顺序。 */
+export function splitSentences(text) {
+  const out = []
+  const raw = String(text || '')
+  for (const line of raw.split(/\r?\n/)) {
+    const pieces = line.split(/(?<=[。！？；!?;])/)
+    for (const piece of pieces) {
+      const s = piece.replace(/\s+/g, ' ').trim()
+      if (s) out.push(s)
+    }
+  }
+  return out
+}
+
+/** 句子上限 200 字，截断加 …（FILTER-RULES 第三节）。 */
+export function clipSentence(s, max = 200) {
+  const text = String(s || '').trim()
+  if (!text) return ''
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`
+}
+
+/** 按 FILTER-RULES 第三节打分。 */
+export function scoreSentence(sentence) {
+  const s = String(sentence || '')
+  if (!s) return 0
+  let score = 0
+  if (DECISION_WORDS.some(w => s.includes(w))) score += 2
+  if (PATH_RE.test(s) || NUM_RE.test(s) || CMD_RE.test(s.trim())) score += 2
+  if (TODO_WORDS.some(w => s.includes(w))) score += 2
+  if (/(master 说|master 定|你说|要求)/.test(s)) score += 1
+  if (isChitchat(s)) score -= 3
+  return score
+}
+
+/** 每轮取分数 > 0 的 ≤N 句，按原文顺序，去重。 */
+export function pickKeySentences(texts, max = 8) {
+  const seen = new Set()
+  const scored = []
+  const all = []
+  for (const text of Array.isArray(texts) ? texts : [texts]) {
+    for (const s of splitSentences(text)) {
+      const clipped = clipSentence(s)
+      if (!clipped || seen.has(clipped)) continue
+      seen.add(clipped)
+      const score = scoreSentence(clipped)
+      const order = all.length
+      all.push(clipped)
+      if (score > 0) scored.push({ text: clipped, score, order })
+    }
+  }
+  scored.sort((a, b) => (b.score - a.score) || (a.order - b.order))
+  return scored.slice(0, Math.max(1, max)).sort((a, b) => a.order - b.order).map(x => x.text)
+}
+
+/** 抽出「带细节」的句子：路径/命令/数字/配置项。 */
+function detailSentences(sentences, max = 6) {
+  const out = []
+  for (const s of sentences) {
+    if (PATH_RE.test(s) || NUM_RE.test(s) || CMD_RE.test(s.trim()) || /`[^`]+`/.test(s)) out.push(s)
+    if (out.length >= max) break
+  }
+  return out
+}
+
+// 配对闸：一段折叠区间里，每个 assistant 的 tool-call 都要有同 callId 的 tool/result，
+// 每条 tool/result 也都要有配对调用。缺一边就不折——宁可留着，也不制造孤立的调用/结果。
+function pairCoverage(entries, from, to) {
+  const calls = new Map()
+  const results = new Map()
+  for (let i = from; i <= to; i += 1) {
+    const message = entries[i]?.message
+    if (!message) continue
+    if (message.role === 'assistant') {
+      const content = Array.isArray(message.content) ? message.content : []
+      const ids = content
+        .filter((block) => block && (block.type === 'tool-call' || block.type === 'tool_call') && block.id)
+        .map((block) => String(block.id))
+      if (ids.length) calls.set(i, ids)
+    } else if (message.role === 'tool') {
+      const id = String(message.toolCallId || '')
+      if (id) results.set(i, id)
+    }
+  }
+  const resultIds = new Set(results.values())
+  for (const [seq, ids] of calls) {
+    for (const id of ids) {
+      if (!resultIds.has(id)) {
+        return { ok: false, reason: `跳过折叠（seq ${from}..${to}）：调用 ${id} 没有配对结果（seq ${seq}）` }
+      }
+    }
+  }
+  for (const [seq, id] of results) {
+    let paired = false
+    for (const ids of calls.values()) if (ids.includes(id)) { paired = true; break }
+    if (!paired) return { ok: false, reason: `跳过折叠（seq ${from}..${to}）：结果 ${id} 没有配对调用（seq ${seq}）` }
+  }
+  return { ok: true }
+}
+
+function firstText(message) {
+  const content = Array.isArray(message?.content) ? message.content : []
+  for (const block of content) {
+    if (block && typeof block.text === 'string' && block.text.trim()) return block.text.trim()
+  }
+  return ''
+}
+
+function allText(message) {
+  const content = Array.isArray(message?.content) ? message.content : []
+  const parts = []
+  for (const block of content) {
+    if (block && typeof block.text === 'string' && block.text.trim()) parts.push(block.text)
+  }
+  return parts.join('\n')
+}
+
+const KEYWORD_SKIP = new Set(['master', 'start', 'step', 'user', 'assistant', 'message', 'true', 'false', 'null', 'undefined', 'json', 'text', 'type', 'role'])
+function cleanKeywords(list) {
+  const out = []
+  for (const raw of Array.isArray(list) ? list : []) {
+    const k = String(raw || '')
+    if (!k || KEYWORD_SKIP.has(k.toLowerCase())) continue
+    if (/^[0-9a-f]{6,16}$/i.test(k)) continue // 会话 id 片段/哈希
+    if (/^\d+$/.test(k)) continue
+    if (!out.includes(k)) out.push(k)
+  }
+  return out.slice(0, 6)
+}
+
+/**
+ * 把 surface entries 切成「轮」：每轮从一个真 user 消息开始，到下一条真 user 之前。
+ * 跳过 system / injected / placeholder / tool / assistant-tool（都不算对话文字）。
+ */
+export function buildRounds(entries) {
+  const list = Array.isArray(entries) ? entries : []
+  const userIdx = []
+  for (let i = 0; i < list.length; i++) {
+    if (classify(list[i].message) === 'user') userIdx.push(i)
+  }
+  const rounds = []
+  for (let k = 0; k < userIdx.length; k++) {
+    const start = userIdx[k]
+    const end = k + 1 < userIdx.length ? userIdx[k + 1] - 1 : list.length - 1
+    const userText = firstText(list[start].message)
+    const assistantTexts = []
+    for (let i = start + 1; i <= end; i++) {
+      const kind = classify(list[i].message)
+      if (kind === 'assistant') {
+        const t = allText(list[i].message)
+        if (t) assistantTexts.push(t)
+      }
+    }
+    const chars = (() => {
+      let n = 0
+      for (let i = start; i <= end; i++) {
+        const kind = classify(list[i].message)
+        if (kind === 'user' || kind === 'assistant') n += messageChars(list[i].message)
+      }
+      return n
+    })()
+    rounds.push({
+      index: rounds.length + 1,
+      startIdx: start,
+      endIdx: end,
+      seqStart: Number(list[start].seq),
+      seqEnd: Number(list[end].seq),
+      userText,
+      assistantTexts,
+      chars,
+      chitchat: isChitchat(userText) && assistantTexts.every(t => isChitchat(t)),
+      keywords: cleanKeywords(extractKeywords([userText, ...assistantTexts].join('\n'), { min: 3, max: 8 })),
+    })
+  }
+  return rounds
+}
+
+/** 一轮 → 8 个块（规则式；缺信息写 (none)）。 */
+export function buildRoundBlocks(round) {
+  const userText = clipSentence(round.userText, 80)
+  const sentences = []
+  for (const text of round.assistantTexts) sentences.push(...splitSentences(text))
+  const keys = pickKeySentences([round.assistantTexts.join('\n')], 8)
+  const decisions = keys.filter(s => STRONG_DECISION_WORDS.some(w => s.includes(w))).slice(0, 3)
+  const details = detailSentences(sentences, 6)
+  const errors = keys.filter(s => ERROR_WORDS.some(w => s.includes(w))).slice(0, 3)
+  const todos = keys.filter(s => TODO_WORDS.some(w => s.includes(w))).slice(0, 3)
+  const last = keys.length ? keys[keys.length - 1] : ''
+
+  if (round.chitchat) {
+    return {
+      blocks: BLOCK_TITLES.map((title) => ({ title, text: title === '主要请求和意图' ? '（流水账，仅存原文）' : NONE })),
+      decisions: [],
+      todos: [],
+      keywords: round.keywords,
+    }
+  }
+
+  const blocks = [
+    { title: '主要请求和意图', text: userText || NONE },
+    { title: '关键技术概念', text: round.keywords.length ? round.keywords.join('、') : NONE },
+    { title: '文件和代码', text: details.length ? `关键细节：${details.join('；')}` : NONE },
+    { title: '错误和修复', text: errors.length ? errors.join('；') : NONE },
+    { title: '没干完的活', text: todos.length ? `未完成项：${todos.join('；')}` : NONE },
+    { title: '当前在做', text: last || NONE },
+    { title: '下一步', text: todos[0] || NONE },
+    { title: '关键上下文', text: keys.length ? keys.join('；') : NONE },
+  ]
+  return { blocks, decisions, todos, keywords: round.keywords }
+}
+
+/** 估算「多少字 ≈ 一个 token」，用 surface 自己的字/token 比，别写死。 */
+export function estimateCharsPerToken(entries, tokens) {
+  let chars = 0
+  for (const e of Array.isArray(entries) ? entries : []) {
+    const kind = classify(e.message)
+    if (kind === 'user' || kind === 'assistant') chars += messageChars(e.message)
+  }
+  const t = Number(tokens)
+  if (chars > 0 && Number.isFinite(t) && t > 0) return Math.min(6, Math.max(0.5, chars / t))
+  return 2
+}
+
+/**
+ * 算折叠方案（纯函数，不写盘、不改会话）。
+ * @returns {{qualified, reason, rounds, selected, keepRounds, lastUserIdx, needChars,
+ *            freedChars, estimatedAfterPct, roundRecords}}
+ */
+export function planFoldRounds(entries, options = {}) {
+  const cfg = normalizeFoldRounds(options)
+  const pct = Number(options.pct)
+  const window = Number(options.window) || 0
+  const tokens = Number(options.tokens) || 0
+  const list = Array.isArray(entries) ? entries : []
+  const rounds = buildRounds(list)
+  const lastUserIdx = (() => {
+    for (let i = list.length - 1; i >= 0; i--) if (classify(list[i].message) === 'user') return i
+    return -1
+  })()
+  const empty = {
+    qualified: false, reason: '', rounds, selected: [], keepRounds: [], lastUserIdx,
+    needChars: 0, freedChars: 0, estimatedAfterPct: pct, roundRecords: [],
+  }
+  if (!cfg.enabled) return { ...empty, reason: 'enabled=false' }
+  if (!Number.isFinite(pct)) return { ...empty, reason: '读不到占用' }
+  if (pct < cfg.foldTriggerPct) return { ...empty, reason: `占用 ${pct}% < 触发线 ${cfg.foldTriggerPct}%` }
+  if (rounds.length === 0) return { ...empty, reason: '没有对话轮次' }
+
+  const keepRounds = rounds.slice(Math.max(0, rounds.length - cfg.keepRecentRounds))
+  const keepFromIdx = keepRounds.length ? keepRounds[0].startIdx : list.length
+  const minSeq = Number(options.minSeq)
+  // 候选 = 最近 N 轮之前、且整轮都在最后一条 user 之前的老轮次；
+  // 水位线（上次折叠到的 seq）之前的已经折过，不再重复选。
+  const candidates = rounds.filter(r => r.startIdx < keepFromIdx && r.endIdx < lastUserIdx
+    && (!Number.isFinite(minSeq) || Number(r.seqStart) > minSeq))
+  if (candidates.length === 0) return { ...empty, keepRounds, reason: '老轮次都被保留规则挡住了' }
+
+  const charsPerToken = estimateCharsPerToken(list, tokens)
+  const needChars = Number(options.needChars) > 0
+    ? Math.trunc(options.needChars)
+    : (window > 0 && Number.isFinite(pct)
+      ? Math.max(0, Math.round(((pct - cfg.foldTargetPct) / 100) * window * charsPerToken))
+      : 0)
+
+  const selected = []
+  let freed = 0
+  // 从 seq 最小的老轮次开始折：一直折到剩余正文 ≤ bodyChars*foldKeepOldestPct% 或 foldMaxRounds 上限
+  const bodyChars = Number(options.bodyChars) > 0
+    ? Math.trunc(options.bodyChars)
+    : list.reduce((sum, e) => sum + messageChars(e.message), 0)
+  const keepTargetChars = Math.max(0, Math.round(bodyChars * cfg.foldKeepOldestPct / 100))
+  for (const round of candidates) {
+    if (selected.length >= cfg.foldMaxRounds) break
+    if (bodyChars > 0 && bodyChars - freed <= keepTargetChars) break
+    selected.push(round)
+    freed += round.chars
+  }
+  if (selected.length === 0) return { ...empty, keepRounds, reason: '没有可折叠的老轮次' }
+
+  const estimatedAfterPct = (tokens > 0 && charsPerToken > 0 && Number.isFinite(pct))
+    ? Math.max(0, Math.round((pct - (freed / charsPerToken) / tokens * 100) * 10) / 10)
+    : pct
+  const roundRecords = selected.map(r => ({ round: r, ...buildRoundBlocks(r) }))
+  return {
+    qualified: true, reason: '', rounds, selected, keepRounds, lastUserIdx,
+    needChars, freedChars: freed, estimatedAfterPct, roundRecords, charsPerToken,
+    bodyChars, keepTargetChars,
+  }
+}
+
+/** 3–5 条关键结论（卡片和 doc 头部共用）。 */
+export function collectConclusions(plan) {
+  const out = []
+  for (const rec of plan.roundRecords || []) {
+    for (const d of rec.decisions || []) {
+      const clipped = clipSentence(d, 90)
+      if (clipped && !out.includes(clipped)) out.push(clipped)
+      if (out.length >= 5) return out
+    }
+  }
+  return out
+}
+
+/** 渲染归档文档（8 块 + 顶部摘要）。 */
+export function renderArchiveDoc({ plan, sessionId = '', at = Date.now(), rawFile = '' } = {}) {
+  const selected = plan.selected || []
+  const first = selected[0]
+  const last = selected[selected.length - 1]
+  const stamp = new Date(Number(at) || Date.now()).toISOString()
+  const lines = []
+  lines.push(`# 对话轮次折叠归档 · 会话 ${String(sessionId || 'unknown').slice(-8)}`)
+  lines.push('')
+  lines.push(`- 归档时间：${stamp}`)
+  lines.push(`- 覆盖轮次：第 ${first ? first.index : 0}–${last ? last.index : 0} 轮（共 ${selected.length} 轮，seq ${first ? first.seqStart : 0}–${last ? last.seqEnd : 0}）`)
+  lines.push(`- 原文全量：${rawFile || '（同目录 .raw.md）'}`)
+  lines.push(`- 估算占用：${plan.estimatedAfterPct}%（释放约 ${plan.freedChars} 字）`)
+  lines.push('')
+  lines.push('## 折叠摘要')
+  lines.push('')
+  const conclusions = collectConclusions(plan)
+  lines.push('关键结论：')
+  if (conclusions.length === 0) lines.push('- (none)')
+  else for (const c of conclusions) lines.push(`- ${c}`)
+  lines.push('')
+  for (const rec of plan.roundRecords || []) {
+    const r = rec.round
+    lines.push(`## 第 ${r.index} 轮（seq ${r.seqStart}–${r.seqEnd}）`)
+    lines.push('')
+    for (const block of rec.blocks) {
+      lines.push(`### ${block.title}`)
+      lines.push(block.text || NONE)
+      lines.push('')
+    }
+  }
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n')
+}
+
+/** 渲染全量原文备份（一条不丢，按轮分节）。 */
+export function renderRawDoc({ plan, sessionId = '', at = Date.now(), entries = [] } = {}) {
+  const stamp = new Date(Number(at) || Date.now()).toISOString()
+  const lines = [`# 折叠轮次原文全量 · 会话 ${String(sessionId || 'unknown').slice(-8)}`, '', `- 归档时间：${stamp}`, '']
+  for (const rec of plan.roundRecords || []) {
+    const r = rec.round
+    lines.push(`## 第 ${r.index} 轮（seq ${r.seqStart}–${r.seqEnd}）`)
+    lines.push('')
+    lines.push(`### user（seq ${r.seqStart}）`)
+    lines.push('```text')
+    lines.push(r.userText || '（空）')
+    lines.push('```')
+    lines.push('')
+    let n = 0
+    for (let i = r.startIdx + 1; i <= r.endIdx; i++) {
+      const kind = classify(entries[i]?.message)
+      if (kind !== 'assistant') continue
+      n++
+      lines.push(`### assistant ${n}（seq ${entries[i].seq}）`)
+      lines.push('```text')
+      lines.push(allText(entries[i].message) || '（空）')
+      lines.push('```')
+      lines.push('')
+    }
+  }
+  return lines.join('\n')
+}
+
+/** 渲染主会话里的折叠卡片（短，3–5 条结论 + 文件位置）。 */
+export function renderCard({ plan, file = '', rawFile = '', config = {} } = {}) {
+  const cfg = normalizeFoldRounds(config)
+  const selected = plan.selected || []
+  const first = selected[0]
+  const last = selected[selected.length - 1]
+  const conclusions = collectConclusions(plan)
+  const lines = []
+  lines.push(`[折叠卡片] 已折叠第 ${first ? first.index : 0}–${last ? last.index : 0} 轮（${selected.length} 轮，seq ${first ? first.seqStart : 0}–${last ? last.seqEnd : 0}）。`)
+  lines.push(`归档：${file || '（未落盘）'}`)
+  if (rawFile) lines.push(`原文全量：${rawFile}`)
+  lines.push('关键结论：')
+  if (conclusions.length === 0) lines.push('- (none)')
+  else for (const c of conclusions) lines.push(`- ${c}`)
+  lines.push(`最近 ${cfg.keepRecentRounds} 轮和最后一条 user 未动。`)
+  let text = lines.join('\n')
+  if (text.length > cfg.foldCardMaxChars) text = `${text.slice(0, cfg.foldCardMaxChars - 1)}…`
+  return text
+}
+
+function pad2(n) { return String(n).padStart(2, '0') }
+
+/** 归档目录：<archiveDir>/folds/YYYYMMDD/（沿用 archive.mjs 的日期分法）。 */
+export function foldArchiveDir(config = {}, date = new Date()) {
+  const cfg = normalizeFoldRounds(config)
+  const base = cfg.archiveDir || config.archiveDir || ''
+  if (!base) return ''
+  return path.join(base, cfg.foldArchiveSubdir,
+    `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}`)
+}
+
+/** 原子写：临时文件 + 改名，UTF-8 无 BOM。 */
+export function writeFileAtomic(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+  fs.writeFileSync(tmp, String(text), { encoding: 'utf8' })
+  fs.renameSync(tmp, file)
+  return file
+}
+
+/**
+ * 落盘：归档文档 + 原文全量。
+ * @returns {{ok:boolean, file:string, rawFile:string, reason:string}}
+ */
+export function writeFoldArchive({ plan, entries = [], sessionId = '', at = Date.now(), config = {} } = {}) {
+  try {
+    const dir = foldArchiveDir(config, new Date(Number(at) || Date.now()))
+    if (!dir) return { ok: false, file: '', rawFile: '', reason: '没配 archiveDir' }
+    const selected = plan.selected || []
+    if (selected.length === 0) return { ok: false, file: '', rawFile: '', reason: '没有选中的轮次' }
+    const sid = String(sessionId || 'unknown').replace(/[^0-9A-Za-z._-]/g, '').slice(-12) || 'unknown'
+    const base = `fold-${sid}-${selected[0].seqStart}-${selected[selected.length - 1].seqEnd}`
+    const file = path.join(dir, `${base}.md`)
+    const rawFile = path.join(dir, `${base}.raw.md`)
+    writeFileAtomic(file, renderArchiveDoc({ plan, sessionId, at, rawFile }))
+    writeFileAtomic(rawFile, renderRawDoc({ plan, sessionId, at, entries }))
+    return { ok: true, file, rawFile, reason: '' }
+  } catch (error) {
+    return { ok: false, file: '', rawFile: '', reason: String(error?.message || error) }
+  }
+}
+
+/** 折叠节点正文（不含节点头，节点头由 folds.appendFoldNode 按「折叠第 N 次」补上）。 */
+export function buildFoldNodeText({ plan, file = '', at = Date.now() } = {}) {
+  const selected = plan.selected || []
+  const first = selected[0]
+  const last = selected[selected.length - 1]
+  const cons = collectConclusions(plan).slice(0, 3)
+  const keywords = []
+  for (const rec of plan.roundRecords || []) for (const k of rec.keywords || []) if (!keywords.includes(k)) keywords.push(k)
+  return [
+    `  摘要：折叠第 ${first ? first.index : 0}–${last ? last.index : 0} 轮（${selected.length} 轮）：${cons[0] || '（无明确结论）'}`,
+    `  关键词：${keywords.slice(0, 6).join(' ') || '（没抽到）'}`,
+    `  关键结论：${cons.length ? cons.join('；') : '（无）'}`,
+    `  原文：${file || '（未落盘）'}`,
+  ].join('\n')
+}
+
+/**
+ * 模型总结接口（本次不实现，默认不调用）。
+ * 打开 allowModelSummary 时：system prompt = FILTER-RULES.md 全文，输入 = 本轮原文，
+ * 输出必须严格是 8 个区块（缺信息写 (none)），不许编造。
+ */
+export async function summarizeRoundWithModel(_round, _options = {}) {
+  throw new Error('allowModelSummary 的模型调用本次未实现（默认 false，不花钱）')
+}
+
+/** 平台压过没有：看会话日志里有没有 compaction 事务的结束标记。 */
+export function hasPlatformCompaction(session) {
+  try {
+    const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : []
+    for (let i = events.length - 1; i >= 0; i--) {
+      const t = events[i]?.type
+      if (t === 'compaction/end' || t === 'compaction/summary') return true
+    }
+  } catch { /* 读不到就当没压过，交给绝对线兜底 */ }
+  return false
+}
+
+/**
+ * 挂上「对话轮次折叠」。只注册一个 agent/pre-step，跟平台 compact 的先后关系靠门控保证：
+ *   - 平台压过（会话里有 compaction/end|summary）且占用仍 ≥ foldTriggerPct → 折叠；
+ *   - 还没压过但占用已撞 foldAbsolutePct（默认 72%）→ 也折叠（平台压不动了，接上）。
+ */
+export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
+  const cfg = normalizeFoldRounds(config)
+  const meter = deps.meter || null
+  const appender = deps.appender || null
+  const appendFold = deps.appendFold || null
+  const logFile = deps.logFile || path.join(config.archiveDir || '', 'slim-context.log')
+  const states = new Map()
+  const stats = {
+    checks: 0, folded: 0, rounds: 0, chars: 0, cards: 0, errors: 0, skipped: 0,
+    lastPct: null, lastAfterPct: null, lastFile: '', lastReason: '',
+  }
+
+  function log(text) {
+    try { deps.log?.(text) } catch {}
+    try {
+      if (!logFile) return
+      fs.mkdirSync(path.dirname(logFile), { recursive: true })
+      fs.appendFileSync(logFile, `${new Date().toISOString()} [slim-context] ${text}\n`, 'utf8')
+    } catch { /* 日志写不了不影响折叠 */ }
+  }
+
+  function stateFor(sid) {
+    const key = String(sid || '')
+    let s = states.get(key)
+    if (!s) { s = { foldedSeq: -1, folds: 0, lastAt: 0 }; states.set(key, s) }
+    return s
+  }
+
+  /** 只读跑一遍，给自检/真实日志核验用：不写盘、不改会话。 */
+  function planFor(session, step = 1) {
+    try {
+      const entries = readSurface(session)
+      let m = { pct: null, pctBody: null, tokens: 0, window: 0, templateRatio: 0 }
+      try { m = (meter && meter.measure(session)) || m } catch {}
+      const pct = Number(m.pct)
+      const pctBody = Number.isFinite(Number(m.pctBody)) ? Number(m.pctBody) : pct
+      const st = stateFor(session?.id)
+      const totalChars = entries.reduce((sum, e) => sum + messageChars(e.message), 0)
+      const templateUrl = Number(m.templateRatio) > 0 && Number(m.templateRatio) < 1 ? Number(m.templateRatio) : 0
+      const bodyChars = Math.max(0, Math.round(totalChars * (1 - templateUrl)))
+      const plan = planFoldRounds(entries, {
+        ...cfg, pct: pctBody, tokens: m.tokensBody ?? m.tokens, window: m.windowBody ?? m.window,
+        bodyChars, minSeq: st.foldedSeq,
+      })
+      const gate = !Number.isFinite(pctBody) ? '读不到正文占用'
+        : pctBody < cfg.foldTriggerPct ? `正文 ${pctBody}% < 触发线 ${cfg.foldTriggerPct}%`
+          : (!hasPlatformCompaction(session) && pctBody < cfg.foldAbsolutePct)
+            ? `平台还没压过，正文 ${pctBody}% 未到绝对线 ${cfg.foldAbsolutePct}%`
+            : ''
+      return { entries, pct, pctBody, tokens: m.tokens, window: m.window, plan, gate, step }
+    } catch (error) {
+      return { entries: [], pct: null, plan: { qualified: false, selected: [], reason: String(error?.message || error) }, gate: String(error?.message || error) }
+    }
+  }
+
+  function run(agent) {
+    const out = { folded: false, rounds: 0, file: '', reason: '' }
+    const session = agent && agent.session
+    if (!session || typeof session.append !== 'function' || typeof session.deriveEventMessage !== 'function') {
+      out.reason = '没有可用会话'; return out
+    }
+    if (!cfg.enabled) { out.reason = 'enabled=false'; return out }
+    const st = stateFor(session.id)
+    stats.checks += 1
+    const { entries, pct, pctBody, plan, gate } = planFor(session)
+    stats.lastPct = Number.isFinite(pctBody) ? pctBody : stats.lastPct
+    stats.lastTotalPct = Number.isFinite(pct) ? pct : stats.lastTotalPct
+    if (gate) { stats.skipped += 1; stats.lastReason = gate; out.reason = gate; return out }
+    if (!plan.qualified) { stats.skipped += 1; stats.lastReason = plan.reason; out.reason = plan.reason; return out }
+    // 配对闸：折叠区间必须成对（assistant tool-call + 同 callId 的 tool/result）。
+    // 宁可这一轮不折，也绝不把 tool/result 单独折掉，否则下一条请求会被接口整包拒收
+    // （2026-11-30 微信会话 INTERNAL_UNKNOWN 事故）。
+    const pair = pairCoverage(entries, plan.selected[0].startIdx, plan.selected[plan.selected.length - 1].endIdx)
+    if (!pair.ok) { stats.skipped += 1; stats.lastReason = pair.reason; log(pair.reason); out.reason = pair.reason; return out }
+
+    const written = writeFoldArchive({ plan, entries, sessionId: session.id, config: cfg })
+    if (!written.ok) {
+      stats.errors += 1
+      log(`折叠归档没写成：${written.reason}`)
+      out.reason = `归档失败：${written.reason}`
+      return out
+    }
+    // 报一条事件给联想插件；因/果/标签由它的规则表决定（这里只说「发生了什么」）。
+    // 再把被剔除的消息过一遍本地因果规则，抽到的「因→果」直接落成边（2026-11-30 master 定）。
+    void (async () => {
+      try {
+        const clientUrl = causalClientUrl()
+        if (!clientUrl) throw new Error('找不到 causal-client.mjs（候选路径都不存在）')
+        const { recordEvent, recordEdge } = await import(clientUrl)
+        const n = plan.selected.length
+        const range = `${plan.selected[0].seqStart}..${plan.selected[plan.selected.length - 1].seqEnd}`
+        await recordEvent({ kind: 'slim.archive', title: `剔除归档 ${n} 组（seq ${range}）`, source: `slim-context:${session.id || ''}` })
+        if (cfg.causalTags !== false) {
+          try {
+            const { extractCausalPairs } = await import('./causal-tags.mjs')
+            const from = plan.selected[0].startIdx
+            const to = plan.selected[plan.selected.length - 1].endIdx
+            const picked = []
+            for (let i = from; i <= to; i += 1) {
+              const row = entries[i]
+              if (!row) continue
+              const msg = row.message ?? row.msg ?? row
+              picked.push({ seq: Number(row.seq), text: typeof msg === 'string' ? msg : '', content: msg && typeof msg === 'object' ? msg.content : undefined })
+            }
+            const pairs = extractCausalPairs(picked, { maxPairs: 8 })
+            for (const p of pairs) {
+              await recordEdge({
+                cause: p.cause,
+                effect: p.effect,
+                tags: [...p.tags, 'slim.archive'],
+                source: `slim-context:${session.id || ''}#${written.file || ''}#seq${p.seq}`,
+              })
+            }
+            stats.causalEdges = Number(stats.causalEdges || 0) + pairs.length
+            if (pairs.length > 0) log(`因果标签：抽出 ${pairs.length} 条边（seq ${range}）`)
+          } catch (error) {
+            log(`因果标签抽取失败（不影响归档）：${error?.message || error}`)
+          }
+        }
+      } catch (error) {
+        // 别静默：之前这里吞掉异常，导致因果标签一条没写还查不出来（2026-11-30 修）
+        log(`因果边库没接上（不影响归档）：${error?.message || error}`)
+      }
+    })()
+    const cardText = renderCard({ plan, file: written.file, rawFile: written.rawFile, config: cfg })
+    const card = makePlaceholderMessage(cardText)
+    const first = plan.selected[0]
+    const last = plan.selected[plan.selected.length - 1]
+    // sourceEventSeqs 必须覆盖被影子掉的全部 surface 节点（不只是 readSurface 看得见的那些：
+    // 有些节点 deriveEventMessage 抛错会被跳过，但 surface 里还在）。
+    const nodes = Array.isArray(session.surface?.nodes) ? [...session.surface.nodes] : []
+    const i0 = nodes.indexOf(first.seqStart)
+    const i1 = nodes.indexOf(last.seqEnd)
+    const seqs = i0 >= 0 && i1 >= i0
+      ? nodes.slice(i0, i1 + 1).map(Number)
+      : (() => { const out = []; for (let i = first.startIdx; i <= last.endIdx; i++) out.push(Number(entries[i].seq)); return out })()
+    const surfaceOp = { op: 'replace', startSeq: first.seqStart, endSeq: last.seqEnd }
+    let queued = true
+    if (appender && typeof appender.append === 'function') {
+      queued = !appender.append(session, 'developer/message', { message: card }, { surfaceOp, sourceEventSeqs: seqs })
+    } else {
+      try {
+        session.append('developer/message', { message: card }, { surfaceOp, sourceEventSeqs: seqs })
+        queued = false
+      } catch (error) {
+        stats.errors += 1
+        log(`折叠卡片写入失败：${error?.message || error}`)
+        out.reason = String(error?.message || error)
+        return out
+      }
+    }
+    st.foldedSeq = last.seqEnd
+    st.folds += 1
+    st.lastAt = Date.now()
+    stats.folded += 1
+    stats.rounds += plan.selected.length
+    stats.chars += plan.freedChars
+    stats.cards += 1
+    stats.lastAfterPct = plan.estimatedAfterPct
+    stats.lastFile = written.file
+
+    // shared/折叠.md 节点：复用 folds.appendFoldNode，不另造一套
+    if (appendFold && typeof appendFold === 'function') {
+      try {
+        appendFold({
+          workspace: deps.workspace || '',
+          sessionId: String(session.id || ''),
+          nodeText: buildFoldNodeText({ plan, file: written.file, sessionId: session.id }),
+          at: Date.now(),
+          config: cfg,
+          logFile,
+        })
+      } catch (error) { log(`写折叠节点失败：${error?.message || error}`) }
+    }
+
+    const line = `[slim-context] 折掉旧边 ${plan.selected.length} 轮（第 ${first.index}–${last.index} 轮，seq ${first.seqStart}–${last.seqEnd}）`
+      + `，释放约 ${plan.freedChars} 字，正文 ${pctBody}% → ${plan.estimatedAfterPct}%（总 ${pct}%）`
+      + (queued ? '，卡片排队等 step/start 补写' : '，卡片已落盘')
+      + ` · 会话 ${String(session.id ?? '').slice(-8)}`
+    log(line)
+    if (config.notify) ctx.logger?.info?.(line)
+    return { folded: true, rounds: plan.selected.length, file: written.file, queued, reason: '' }
+  }
+
+  try {
+    ctx.on('agent/pre-step', async (payload, next) => {
+      try {
+        if (!config.onlyOnTurnStart || payload?.step === 1) run(payload?.agent)
+      } catch (error) {
+        stats.errors += 1
+        try { log(`折叠失败（不影响这一轮）：${error?.message || error}`) } catch {}
+      }
+      return next()
+    })
+  } catch (error) {
+    log(`挂不上 agent/pre-step，折叠停用：${error?.message || error}`)
+  }
+
+  return { cfg, stats, run, planFor, stateFor }
+}
+
+/** 自检：折叠归档目录里最近一份文档、轮次数、文件数。只读、不抛。 */
+export function healthFoldRounds({ config = {}, now = Date.now() } = {}) {
+  const out = { ok: false, dir: '', files: 0, latest: '', latestAt: '', rounds: 0, note: '' }
+  try {
+    const cfg = normalizeFoldRounds(config)
+    const base = cfg.archiveDir || config.archiveDir || ''
+    out.dir = base ? path.join(base, cfg.foldArchiveSubdir) : ''
+    if (!out.dir || !fs.existsSync(out.dir)) {
+      out.note = '还没有折叠归档（目录不存在）'
+      out.ok = true
+      return out
+    }
+    const files = []
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (/\.md$/i.test(entry.name) && !/\.raw\.md$/i.test(entry.name)) files.push(full)
+      }
+    }
+    walk(out.dir)
+    out.files = files.length
+    if (files.length === 0) { out.ok = true; return out }
+    files.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)
+    out.latest = files[0]
+    out.latestAt = new Date(fs.statSync(files[0]).mtimeMs).toISOString()
+    try {
+      const text = fs.readFileSync(files[0], 'utf8')
+      const m = text.match(/覆盖轮次：第 \d+–\d+ 轮（共 (\d+) 轮/)
+      out.rounds = m ? Number(m[1]) : 0
+    } catch { /* 读不到就 0 */ }
+    out.ok = true
+    return out
+  } catch (error) {
+    out.note = String(error?.message || error)
+    return out
+  }
+}
+
+export const _internals = { detailSentences, firstText, allText, pairCoverage, DECISION_WORDS, TODO_WORDS, ERROR_WORDS, TECH_RE, PLUGIN_SOURCE_KIND, makePlaceholderMessage, readSurface }
