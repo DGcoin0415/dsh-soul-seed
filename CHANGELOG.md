@@ -1,3 +1,7 @@
+# v0.19.3（2026-12-02）
+- 加插件 Logo（icon.png，小鲸鱼尾巴发芽）
+- package.json 补 engines.dsh（>=0.2.1-rc.3 <0.3.0-0），上架插件市场用
+- dsh.icon 指向 ./icon.png，files 收进图标
 # v0.19.2（2026-12-01）
 - 插件全量覆盖到本机最新（14 个自研）
 - dsh-intent-map：正式写进 dependencies 与 bundles，去掉 cordis.patch.yml 的手写 insert；补齐 exports/engines/displayName
