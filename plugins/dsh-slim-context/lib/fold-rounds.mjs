@@ -513,7 +513,7 @@ export function renderCard({ plan, file = '', rawFile = '', config = {}, causalP
   const last = selected[selected.length - 1]
   const conclusions = collectConclusions(plan)
   const lines = []
-  lines.push(`[折叠卡片] 已折叠第 ${first ? first.index : 0}–${last ? last.index : 0} 轮（${selected.length} 轮，seq ${first ? first.seqStart : 0}–${last ? last.seqEnd : 0}）。`)
+  lines.push(`[折叠卡片·不是用户原话] 已折叠第 ${first ? first.index : 0}–${last ? last.index : 0} 轮（${selected.length} 轮，seq ${first ? first.seqStart : 0}–${last ? last.seqEnd : 0}）。`)
   lines.push(`归档：${file || '（未落盘）'}`)
   if (rawFile) lines.push(`原文全量：${rawFile}`)
   // 混合卡（2026-12-02 master 定）：先放因果链，再放关键结论；因果抽不出的细节靠这两样兜

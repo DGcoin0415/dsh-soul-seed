@@ -1,3 +1,7 @@
+# v0.20.4（2026-12-02 深夜）
+- dsh-slim-context：裁剪占位和折叠卡片都加显式抬头——`[压缩摘要·不是用户原话]` / `[折叠卡片·不是用户原话]`。起因是当晚一次真幻觉：上下文压缩后断了一截，模型把断裂自己补成一条「用户说会话重置」，实际那个用户消息从来不存在（会话原文里 assistant 侧 65 次、user 侧 0 次）。抬头是为了让模型一眼看出这些块是插件写的、不是 master 的话
+- 规则配套：im/AGENTS.md 加「引用必核」——转述「你说过/你问的是」之前，先在本轮输入里找到原句，找不到就改问，不许把断裂补成用户的话
+
 # v0.20.3（2026-12-02 晚）
 - dsh-slim-context 修「压了但写不回」：trim 和 fold 构造 sourceEventSeqs 时只取看得见的消息，漏掉被 shadow 的节点（deriveEventMessage 抛错跳过的），DSH 的 surface 校验报 `missing 6580`，补写重试 3 次后按永久错误丢弃，于是压缩一直算出来、一条也落不回会话。改成从 session.surface.nodes 的 startSeq..endSeq 取全集，与 idle.mjs 一致。实测同一会话补写成功 382 条，占用从 794k token 降到 20%
 - dsh-slim-context 配置：mode 从 turns（每轮裁一点、每次都动前缀、缓存全失效）改成 emergency；起裁 55、目标 40；折叠线推到 70/75，让 trim 先干、折叠只做最后兜底

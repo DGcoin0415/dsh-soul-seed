@@ -140,7 +140,7 @@ export function buildPlaceholder(droppedMessages, fileName) {
   const ends = [first ? `最早「${first}」` : '', last ? `最晚「${last}」` : ''].filter(Boolean).join(' ')
   // 不带日期文件名：同一段内容压两次，占位字节必须一致（2026-11-28 21:13 master 定）
   const file = fileName ? '；原文在归档（dropped-*.jsonl）' : ''
-  return `已裁 ${list.length} 条：${parts.join(' / ')}${ends ? '，' + ends : ''}${file}`
+  return `[压缩摘要·不是用户原话] 已裁 ${list.length} 条：${parts.join(' / ')}${ends ? '，' + ends : ''}${file}`
 }
 
 /**
