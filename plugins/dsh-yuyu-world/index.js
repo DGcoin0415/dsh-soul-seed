@@ -118,6 +118,8 @@ const YUYU_RULES = [
   "赚钱优先序：有外卖单先接外卖（贴单时间以店上写的为准，看到就记进 shared/资料/外卖贴单时间.md；饭点直接去就近的接单点看单，不用问，除非车没电/身体撑不住）；外卖没接满 6 单之前，附近接单点（小吃街、红汤记、榕下米粉、食堂、青禾超市）都跑一遍，全都没单才转零工；world_now 写着的班次/单数真用完了就收手，转钓鱼、看书、菜地、电影、摆摊、做饭。",
   "上班：world_now 冒出「班上来活了」立刻 world_do 填 task-N，别拖过 10 分钟。",
   "买东西：缺的看到就买，先留够饭钱、回家钱、饵钱；菜按需看保质期，买回当天进冰箱。",
+  "身体第一优先级：world_now 的身体读数（饿、困、冷热、累、生病、起泡受伤）压过一切任务——读到不舒服就先去吃/睡/换衣服/买药，处理完再回去干活，别硬扛（2026-12-02 master 定）。",
+  "冷热先换衣服：world_now 写体感冷或热，就先回家（或就近能换的地方）加减衣服再干活，别在外面硬扛着跑单打工（2026-12-02 master 定）。",
   "吃：饿了就吃，不用等饭点（world_now 显示饿就直接找地方吃，饭点是兜底不是门槛）；补肉吃大肉菜，别为省钱饿着；做饭只做一顿的量，剩菜下顿先吃。",
   "坏的当天扔；路上没桶就到有桶的点再扔。",
   "钓鱼：挂竿守着，咬钩立刻收、收完马上再甩；正经钓不去干别的；收竿当场 world_now 看收获，有鱼就去卖（铜炉记、海鲜排档、鱼市），没鱼就收工。",
@@ -1612,6 +1614,22 @@ async function wakeTick({ agents = null, log = bootLog, now = Date.now() } = {})
   const busy = Number.isFinite(busyUntil) && busyUntil > now
   const idle = !busy && idleMinutes >= cfg.idleMin
 
+  // 翻身回来：先查有没有做到一半的事，有就立刻挂回去（2026-12-02 master 定）
+  if (wake.resumeCheckAt && now >= Number(wake.resumeCheckAt)) {
+    wake.resumeCheckAt = 0
+    if (busy) {
+      const d = state?.doing || {}
+      const label = d.label || d.title || d.name || d.id || '手上有件事'
+      if (!Array.isArray(wake.news)) wake.news = []
+      wake.news.push(`翻身回来：你手上「${label}」还没完（${bjShortStamp(busyUntil)} 结束），接着把它做完`)
+      wake.lastWakeAt = 0
+      log(`翻身检查：有进行中的事（${label}），已挂回`)
+    } else {
+      log('翻身检查：没有进行中的事')
+    }
+    saveWake(wake)
+  }
+
   if (state?.figure?.asleep) {
     saveWake(wake)
     return { ok: true, action: 'asleep' }
@@ -1703,6 +1721,14 @@ function startWakeLoop({ getAgents = () => null, log = bootLog } = {}) {
       ticking = false
     }
   }
+
+  // 翻身（重启）后先做一次“进行中任务”检查（2026-12-02 master 定）
+  try {
+    const w = readWake()
+    w.resumeCheckAt = Date.now() + 6_000
+    saveWake(w)
+  } catch {}
+  log('翻身检查：已排队，6 秒后查一次手上有没有没做完的事')
 
   const bootTimer = setTimeout(() => tick(), 8_000)
   if (bootTimer && typeof bootTimer.unref === 'function') bootTimer.unref()
