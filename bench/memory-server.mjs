@@ -18,7 +18,7 @@ import path from 'node:path'
 const HIST = process.env.BENCH_HISTORY_FILE || path.join(process.cwd(), 'bench', 'history.jsonl')
 const BLOCK = Number(process.env.BENCH_BLOCK_TURNS || 4)
 const TOPK = Number(process.env.BENCH_TOPK || 8)
-const MAXPROMPT = Number(process.env.BENCH_MAX_PROMPT_CHARS || 6000)
+const MAXPROMPT = Number(process.env.BENCH_MAX_PROMPT_CHARS || 4000)
 
 /** 历史：内存数组，ingest 增量追加，也落盘一份便于调试 */
 let turns = []
@@ -84,28 +84,54 @@ function retrieve(question, nowIso, cutoff) {
   for (const b of blocks) for (const tk of b.toks) df.set(tk, (df.get(tk) || 0) + 1)
   const N = blocks.length
   const idf = (tk) => Math.log(1 + N / (1 + (df.get(tk) || 0)))
+  // 问句里的 2–4 字词（去掉高频虚词）——专名、人名、店名大多落在这里
+  const STOP = new Set(['什么', '怎么', '是不', '不是', '这个', '那个', '一下', '可以', '我们', '你们', '他们', '知道', '记得', '时候', '现在', '最近', '一个', '没有', '就是', '因为', '所以', '要不要', '是不是'])
+  const qPhrases = [...String(question).matchAll(/[\u4e00-\u9fff]{2,4}/g)].map((m) => m[0]).filter((w) => !STOP.has(w))
+  // 聚合题（几次/哪些/一共）要多给块；时间题要把带日期/约定的块往前排
+  const AGG = /(几次|多少次|几个|几条|哪些|一共|都买|都说过|都有)/
+  const TIME_Q = /(今天|明天|后天|下周|周[一二三四五六日天]|几号|月底|到期|多久|什么时候|几天)/
+  const topK = AGG.test(question) ? TOPK * 2 : TOPK
   const qDigits = /[0-9]/.test(question)
   const scored = blocks.map((b) => {
     let hit = 0
     for (const tk of qToks) if (b.toks.has(tk)) hit += idf(tk) * (/^[a-z0-9_.-]{2,}$/.test(tk) ? 2 : 1)
     let s = hit / Math.sqrt(Math.max(1, qToks.size))
+    // 专名精确匹配：问句里的词在块里出现几次加多少分（上限防刷）
+    let phrase = 0
+    for (const ph of qPhrases) {
+      if (!b.text.includes(ph)) continue
+      phrase += Math.min(2, b.text.split(ph).length - 1)
+    }
+    s += phrase * 0.2
     // 时间近的块略加权（越接近 now 越高），但衰减很缓
     if (b.time && nowMs) {
       const days = Math.max(0, (nowMs - b.time) / 86400000)
       s *= 1 + 0.6 / (1 + days / 30)
     }
-    // 问句里带数字/专名，块里也带数字/专名的加分
+    // 问句里带数字、块里也带数字的加分
     if (qDigits && /[0-9]/.test(b.text)) s *= 1.1
+    // 时间问句：块里带日期/星期/约定词，往前排
+    if (TIME_Q.test(question) && /(今天|明天|后天|下周|周[一二三四五六日天]|号|月底|到期|约定|说好|提醒)/.test(b.text)) s *= 1.3
     return { b, s }
   })
   scored.sort((a, b) => b.s - a.s)
-  const top = scored.slice(0, TOPK)
-  const used = []
-  const parts = []
-  for (const { b } of top) {
-    used.push(b.end)
-    parts.push(`【第 ${b.start}–${b.end} 轮】\n${b.text}`)
+  // 选块：先按分数取 topK，再把最后两块（最近 6 轮左右）保底补进来
+  const chosen = []
+  const seenEnd = new Set()
+  for (const { b } of scored.slice(0, topK)) {
+    if (seenEnd.has(b.end)) continue
+    seenEnd.add(b.end)
+    chosen.push(b)
   }
+  for (const b of blocks.slice(-2)) {
+    if (!seenEnd.has(b.end)) {
+      seenEnd.add(b.end)
+      chosen.push(b)
+    }
+  }
+  chosen.sort((a, b) => a.start - b.start)
+  const used = chosen.map((b) => b.end)
+  const parts = chosen.map((b) => `【第 ${b.start}–${b.end} 轮】\n${b.text.slice(0, 1200)}`)
   const body = parts.join('\n\n')
   const prompt = `以下是你记得的对话片段（按时间顺序）：\n\n${body.slice(0, MAXPROMPT)}`
   return { prompt, used_turns: used }

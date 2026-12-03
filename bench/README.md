@@ -27,9 +27,18 @@ python -m bench22.natural run --release ../dataset --natural ../dataset/natural 
 
 ## 检索做法（当前版本）
 
-`memory-server.mjs` 把历史按 4 轮分块，用「问句分词命中 + 时间接近 now 加权 + 数字/专名加权」打分，取前 8 块拼成记忆文本（上限 6000 字）。全部本地计算，不调模型；记忆文本的 token 按 flash 输入价计入 C。
+`memory-server.mjs` 把历史按 4 轮分块打分：
 
-## 冒烟
+- 问句分词命中（idf 加权，数字/拉丁词 ×2）；
+- 专名加权：问句里 2–4 字的词（去掉虚词）在块里出现就加分；
+- 时间加权：越接近题目 `now` 的块分越高（衰减很缓）；
+- 时间题（今天/下周/几号/到期…）：块里带日期、星期、约定词的再 ×1.3；
+- 聚合题（几次/哪些/一共…）：候选块扩大到 16 块；
+- 最近窗口保底：最后两块（最近约 6 轮）总是带上。
+
+记忆文本上限 4000 字（`BENCH_MAX_PROMPT_CHARS` 可调），按 flash 输入价计入 C。
+
+## 冒烟与自测
 
 ```bash
 node bench/memory-server.mjs <<'EOF'
@@ -37,6 +46,9 @@ node bench/memory-server.mjs <<'EOF'
 {"cmd":"ingest","turn":{"turn":1,"time":"2026-09-01T08:00:00+08:00","user":"我下周三去北京","assistant":"好，记下了"}}
 {"cmd":"retrieve","question":"我下周三去哪儿？","now":"2026-09-03T00:00:00+08:00","cutoff":1}
 EOF
+
+# 适配层自测：泄漏边界 / 回退 / 聚合 / 最近窗口 / 空历史
+node bench/selftest.mjs
 
 # Python 适配器自检（不依赖 bench22 包）
 python bench/bench22_system.py
