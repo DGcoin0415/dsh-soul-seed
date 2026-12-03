@@ -95,6 +95,17 @@ await call({ cmd: 'reset' })
 const rEmpty = await call({ cmd: 'retrieve', question: '随便问问', now: '2026-09-01T00:00:00+08:00', cutoff: 0 })
 check('空历史返回空 prompt', rEmpty.prompt === '' && (rEmpty.used_turns || []).length === 0)
 
+// 7) 因果边 + 稀有专名：接 soul-seed 的检索思路
+await call({ cmd: 'reset' })
+for (let i = 1; i <= 6; i++) {
+  await call({ cmd: 'ingest', turn: T(i, i === 4 ? '因为下雨，所以没去成爬山' : `第${i}轮闲聊`) })
+}
+await call({ cmd: 'ingest', turn: T(7, '今天遇到覃玲，她说下周回老家') })
+const rCausal = await call({ cmd: 'retrieve', question: '为什么没去爬山？', now: '2026-09-08T10:00:00+08:00', cutoff: 7 })
+check('因果块能召回', /下雨/.test(rCausal.prompt), rCausal.prompt.slice(0, 200))
+const rRare = await call({ cmd: 'retrieve', question: '覃玲是谁？', now: '2026-09-08T10:00:00+08:00', cutoff: 7 })
+check('稀有专名块能召回', /覃玲/.test(rRare.prompt), rRare.prompt.slice(0, 200))
+
 console.log(`\n自测：${pass} 通过 / ${fail} 失败`)
 srv.stdin.end()
 srv.kill()

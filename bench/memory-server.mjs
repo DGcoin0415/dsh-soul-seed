@@ -15,6 +15,18 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+// 接 soul-seed 的检索扩展（词团扩展 + 多召回触发）；拿不到就退回本地词表
+let expandQueryFn = null
+let needsMoreRe = null
+try {
+  const mod = await import('../lib/rag.mjs')
+  if (typeof mod.expandQuery === 'function') expandQueryFn = mod.expandQuery
+  if (mod.NEEDS_MORE instanceof RegExp) needsMoreRe = mod.NEEDS_MORE
+} catch {}
+
+// 因果边（ingest 时规则抽）：{ cause, effect, turn }
+let causalEdges = []
+
 const HIST = process.env.BENCH_HISTORY_FILE || path.join(process.cwd(), 'bench', 'history.jsonl')
 const BLOCK = Number(process.env.BENCH_BLOCK_TURNS || 4)
 const TOPK = Number(process.env.BENCH_TOPK || 8)
@@ -84,18 +96,21 @@ function retrieve(question, nowIso, cutoff) {
   for (const b of blocks) for (const tk of b.toks) df.set(tk, (df.get(tk) || 0) + 1)
   const N = blocks.length
   const idf = (tk) => Math.log(1 + N / (1 + (df.get(tk) || 0)))
+  // 接 soul-seed 的词团扩展 + 多召回触发（NEEDS_MORE）
+  const qt = expandQueryFn ? expandQueryFn(question, new Set(qToks)) : qToks
+  const wantMore = needsMoreRe ? needsMoreRe.test(String(question)) : false
   // 问句里的 2–4 字词（去掉高频虚词）——专名、人名、店名大多落在这里
   const STOP = new Set(['什么', '怎么', '是不', '不是', '这个', '那个', '一下', '可以', '我们', '你们', '他们', '知道', '记得', '时候', '现在', '最近', '一个', '没有', '就是', '因为', '所以', '要不要', '是不是'])
   const qPhrases = [...String(question).matchAll(/[\u4e00-\u9fff]{2,4}/g)].map((m) => m[0]).filter((w) => !STOP.has(w))
   // 聚合题（几次/哪些/一共）要多给块；时间题要把带日期/约定的块往前排
   const AGG = /(几次|多少次|几个|几条|哪些|一共|都买|都说过|都有)/
   const TIME_Q = /(今天|明天|后天|下周|周[一二三四五六日天]|几号|月底|到期|多久|什么时候|几天)/
-  const topK = AGG.test(question) ? TOPK * 2 : TOPK
+  const topK = AGG.test(question) || wantMore ? TOPK * 2 : TOPK
   const qDigits = /[0-9]/.test(question)
   const scored = blocks.map((b) => {
     let hit = 0
-    for (const tk of qToks) if (b.toks.has(tk)) hit += idf(tk) * (/^[a-z0-9_.-]{2,}$/.test(tk) ? 2 : 1)
-    let s = hit / Math.sqrt(Math.max(1, qToks.size))
+    for (const tk of qt) if (b.toks.has(tk)) hit += idf(tk) * (/^[a-z0-9_.-]{2,}$/.test(tk) ? 2 : 1)
+    let s = hit / Math.sqrt(Math.max(1, qt.size))
     // 专名精确匹配：问句里的词在块里出现几次加多少分（上限防刷）
     let phrase = 0
     for (const ph of qPhrases) {
@@ -112,9 +127,32 @@ function retrieve(question, nowIso, cutoff) {
     if (qDigits && /[0-9]/.test(b.text)) s *= 1.1
     // 时间问句：块里带日期/星期/约定词，往前排
     if (TIME_Q.test(question) && /(今天|明天|后天|下周|周[一二三四五六日天]|号|月底|到期|约定|说好|提醒)/.test(b.text)) s *= 1.3
+    // 因果边：问句提到「果」或「因」，对应块加分
+    for (const e of causalEdges) {
+      if (typeof e.turn === 'number' && b.end < e.turn) continue
+      const qs = String(question)
+      if (e.effect && qs.includes(e.effect.slice(0, 5))) s += 0.12
+      if (e.cause && qs.includes(e.cause.slice(0, 5))) s += 0.08
+    }
     return { b, s }
   })
   scored.sort((a, b) => b.s - a.s)
+  // 稀有词直查（soul-seed rag 的思路）：全历史只出现几处的词，含它的块直接进候选
+  const rareToks = [...qt].filter((tk) => {
+    const d = df.get(tk) || 0
+    return d > 0 && d <= Math.max(8, Math.ceil(N * 0.05)) && tk.length >= 2
+  })
+  const rareBlocks = []
+  if (rareToks.length) {
+    for (const b of blocks) {
+      for (const tk of rareToks) {
+        if (b.toks.has(tk)) {
+          rareBlocks.push(b)
+          break
+        }
+      }
+    }
+  }
   // 选块：先按分数取 topK，再把最后两块（最近 6 轮左右）保底补进来
   const chosen = []
   const seenEnd = new Set()
@@ -129,6 +167,12 @@ function retrieve(question, nowIso, cutoff) {
       chosen.push(b)
     }
   }
+  // 稀有词块强制进候选（防止向量/关键词都漏掉专名）
+  for (const b of rareBlocks) {
+    if (seenEnd.has(b.end)) continue
+    seenEnd.add(b.end)
+    chosen.push(b)
+  }
   chosen.sort((a, b) => a.start - b.start)
   const used = chosen.map((b) => b.end)
   const parts = chosen.map((b) => `【第 ${b.start}–${b.end} 轮】\n${b.text.slice(0, 1200)}`)
@@ -141,6 +185,11 @@ function handle(msg) {
   const cmd = String(msg.cmd || '')
   if (cmd === 'ingest' && msg.turn) {
     turns.push(msg.turn)
+    // 因果边：规则抽「因为…所以/导致/于是…」这种句子，检索时带上相关块
+    const text = `${msg.turn.user || ''} ${msg.turn.assistant || ''}`
+    for (const m of text.matchAll(/(?:因为|由于)([^，。；！？]{2,40}?)(?:所以|就|才|导致|于是)([^，。；！？]{2,40})/g)) {
+      causalEdges.push({ cause: m[1], effect: m[2], turn: Number(msg.turn.turn) || 0 })
+    }
     persist()
     return { ok: true, n: turns.length }
   }
@@ -152,11 +201,13 @@ function handle(msg) {
   if (cmd === 'rewind') {
     const tok = Number(msg.token)
     if (Number.isInteger(tok) && tok >= 0 && tok < turns.length) turns = turns.slice(0, tok)
+    causalEdges = causalEdges.filter((e) => (e.turn || 0) <= tok)
     persist()
     return { ok: true, n: turns.length }
   }
   if (cmd === 'reset') {
     turns = []
+    causalEdges = []
     persist()
     return { ok: true, n: 0 }
   }
