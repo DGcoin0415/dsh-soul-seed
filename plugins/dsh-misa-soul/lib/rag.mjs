@@ -27,6 +27,17 @@ const PROVIDERS = {
 }
 const PREF = (process.env.RAG_EMBED || 'local').trim().toLowerCase()
 const EMBED_MODEL = (PROVIDERS[PREF] || PROVIDERS.zhipu).model
+// 评测网关模式（2026-12-03 加）：设了 OPENAI_BASE_URL 就所有模型调用都走它，
+// 不读、不带任何自带 key（评测规则要求参赛系统只能通过计量网关调用模型）。
+const GATEWAY = String(process.env.OPENAI_BASE_URL || '').trim().replace(/\/+$/, '')
+const GATEWAY_ON = Boolean(GATEWAY)
+const GATEWAY_EMBED_MODEL = String(process.env.RAG_EMBED_MODEL || 'qwen3.7-text-embedding').trim()
+const GATEWAY_RERANK_MODEL = String(process.env.RAG_RERANK_MODEL || 'qwen3.7-text-rerank').trim()
+// 时间基准（2026-12-03 加）：评测按历史日期喂对话，不能用真实时钟。
+function nowMs() {
+  const injected = Number(process.env.SOUL_RAG_NOW || 0)
+  return injected > 0 ? injected : Date.now()
+}
 let usedProvider = PREF
 const CHUNK_CHARS = 600
 const OVERLAP = 80
@@ -63,6 +74,19 @@ function readKey(keyName) {
 }
 
 async function embed(texts) {
+  // 评测网关模式：走 OPENAI_BASE_URL/embeddings，不带自有 key
+  if (GATEWAY_ON) {
+    const r = await fetch(`${GATEWAY}/embeddings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: GATEWAY_EMBED_MODEL, input: texts, encoding_format: 'float' }),
+    })
+    if (!r.ok) throw new Error(`gateway embeddings ${r.status}: ${(await r.text()).slice(0, 160)}`)
+    const j = await r.json()
+    if (!Array.isArray(j.data) || !j.data.length) throw new Error('gateway embeddings 返回空 data')
+    usedProvider = 'gateway'
+    return j.data.map((d) => d.embedding)
+  }
   // 一家挂了自动换下一家，全挂了才报错
   const list = [PREF, ...Object.keys(PROVIDERS).filter((k) => k !== PREF)]
   let lastErr = null
@@ -233,7 +257,7 @@ export function saveIndex(idx) {
 export async function buildIndex({ log = () => {} } = {}) {
   fs.mkdirSync(longDir(), { recursive: true })
   const keepDays = Number(process.env.SOUL_RAG_DAYS || 90)
-  const cutoff = Date.now() - keepDays * 86400000
+  const cutoff = nowMs() - keepDays * 86400000
   const fileDay = (name) => {
     const m = /(\d{4})-(\d{2})-(\d{2})/.exec(name)
     return m ? Date.parse(`${m[1]}-${m[2]}-${m[3]}T00:00:00`) : Infinity
@@ -333,8 +357,30 @@ const dot = (a, b) => {
 
 /** 低分兜底用的重排：只在检索明显没底的时候调一次智谱 rerank。 */
 async function tryRerank(query, candidates) {
+  if (!candidates.length) return null
+  // 评测网关模式：走 OPENAI_BASE_URL/rerank
+  if (GATEWAY_ON) {
+    try {
+      const r = await fetch(`${GATEWAY}/rerank`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: GATEWAY_RERANK_MODEL,
+          query,
+          documents: candidates.map((c) => String(c.text).slice(0, 300)),
+          top_n: Math.min(8, candidates.length),
+        }),
+      })
+      if (!r.ok) return null
+      const j = await r.json()
+      const rows = Array.isArray(j.results) ? j.results : []
+      if (!rows.length) return null
+      return rows.map((x) => ({ ...candidates[x.index], score: Number(Number(x.relevance_score).toFixed(3)), reranked: true }))
+    } catch {
+      return null
+    }
+  }
   const key = readKey('zhipu')
-  if (!key || !candidates.length) return null
   try {
     const r = await fetch('https://open.bigmodel.cn/api/paas/v4/rerank', {
       method: 'POST',

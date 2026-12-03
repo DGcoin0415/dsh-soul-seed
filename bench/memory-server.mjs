@@ -74,6 +74,9 @@ function buildBlocks() {
 function retrieve(question, nowIso, cutoff) {
   const qToks = tokens(question)
   const nowMs = parseTime(nowIso) ?? Date.now()
+  // 把题目的「现在」同步给进程环境：将来这段检索换成完整 soul-seed 检索时，
+  // lib/rag.mjs 的 90 天窗口会读 SOUL_RAG_NOW，而不是真实时钟。
+  if (parseTime(nowIso)) process.env.SOUL_RAG_NOW = String(parseTime(nowIso))
   const blocks = buildBlocks().filter((b) => (cutoff == null ? true : b.end <= cutoff))
   if (!blocks.length) return { prompt: '', used_turns: [] }
   // idf：在块间统计

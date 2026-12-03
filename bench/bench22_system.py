@@ -92,10 +92,8 @@ class SoulSeedSystem(System):
 
     # ---- bench22 System 接口 ----
     def ingest(self, turn: dict) -> None:
-        # 评测的时间基准注入：不让检索拿真实时钟
-        ms = _iso_to_ms(turn.get("time", ""))
-        if ms:
-            os.environ["SOUL_RAG_NOW"] = str(ms)
+        # 时间基准：不靠改环境变量（子进程环境在启动时就固定了），
+        # 而是把 turn.time 作为 turn 的一部分交给 memory-server，检索时用题目 now。
         self._call({"cmd": "ingest", "turn": turn})
 
     def retrieve(self, question, now, cutoff_turn, item_id=None) -> Retrieval:
