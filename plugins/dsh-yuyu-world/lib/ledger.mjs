@@ -7,8 +7,12 @@ import path from 'node:path'
 
 export function defaultDir() {
   const home = process.env.USERPROFILE || process.env.HOME || ''
-  return process.env.YUYU_LEDGER_DIR || path.join(home, '.dsh', 'memory-index')
+  // 2026-12-04 修（ISSUES P1-13）：收入和支出统一写 im/state/ledger.jsonl（规则里定的那本账），
+  // 不再单独写 income.jsonl / expenses.jsonl，避免同回执两条账、两套正则各记一半。
+  return process.env.YUYU_LEDGER_DIR || path.join(home, '.dsh', 'im', 'state')
 }
+const LEDGER_FILE = 'ledger.jsonl'
+const INCOME_KINDS = new Set(['work', 'delivery', 'sale', 'scrap', 'other', 'income'])
 
 function readAll(file) {
   try {
@@ -29,15 +33,25 @@ const perHour = (min, pay) => (Number(min) > 0 ? Math.round((Number(pay || 0) / 
 
 export function addIncome({ kind = 'work', place = '', minutes = 0, pay = 0, note = '' } = {}, dir = defaultDir()) {
   if (!place) throw new Error('缺 place（哪家/哪个点）')
-  if (!Number(minutes) || !Number(pay)) throw new Error('缺 minutes 或 pay')
+  if (!Number.isFinite(Number(minutes)) || Number(minutes) < 0 || !Number(pay)) throw new Error('缺 minutes 或 pay')
   const rec = { at: new Date().toISOString(), kind, place, minutes: Number(minutes), pay: Number(pay), note }
-  append(path.join(dir, 'income.jsonl'), rec)
+  append(path.join(dir, LEDGER_FILE), rec)
   return { ...rec, perHour: perHour(rec.minutes, rec.pay) }
 }
 
+// ---------------- 支出 ----------------
+
+/** 记一笔支出（吃饭/打车/买饵/买衣服/存柜…）。kind 默认 expense。 */
+export function addExpense({ kind = 'expense', place = '', pay = 0, note = '' } = {}, dir = defaultDir()) {
+  if (!Number(pay)) throw new Error('缺 pay')
+  const rec = { at: new Date().toISOString(), kind, place: String(place || ''), pay: Number(pay), note }
+  append(path.join(dir, LEDGER_FILE), rec)
+  return rec
+}
+
 export function listIncome({ kind = '', limit = 10 } = {}, dir = defaultDir()) {
-  return readAll(path.join(dir, 'income.jsonl'))
-    .filter((r) => !kind || r.kind === kind)
+  return readAll(path.join(dir, LEDGER_FILE))
+    .filter((r) => INCOME_KINDS.has(String(r.kind)) && (!kind || r.kind === kind))
     .slice(-Number(limit || 10))
     .reverse()
     .map((r) => ({ ...r, perHour: perHour(r.minutes, r.pay) }))
@@ -46,7 +60,8 @@ export function listIncome({ kind = '', limit = 10 } = {}, dir = defaultDir()) {
 /** 按地点累计，返回「贝/小时」从高到低 */
 export function rankIncome({ kind = '' } = {}, dir = defaultDir()) {
   const by = new Map()
-  for (const r of readAll(path.join(dir, 'income.jsonl'))) {
+  for (const r of readAll(path.join(dir, LEDGER_FILE))) {
+    if (!INCOME_KINDS.has(String(r.kind))) continue
     if (kind && r.kind !== kind) continue
     const key = `${r.kind}|${r.place}`
     const cur = by.get(key) || { kind: r.kind, place: r.place, minutes: 0, pay: 0, n: 0 }

@@ -7,7 +7,9 @@
  */
 import path from 'node:path'
 import { loadPeople, savePeople, defaultPeopleFile, changeScore, decayByTime, personRecord } from './lib/store.mjs'
+import { shapeLine } from './lib/shape.mjs'
 import { behaviorLine, moodLabel, affinityTier, moodTier, applyTrigger, TRIGGERS, clamp } from './lib/rules.mjs'
+import { recordHeartbeat } from '../_shared/inject-heartbeat.mjs'
 
 const TOOL = 'mood'
 const PARAMS = {
@@ -83,6 +85,7 @@ export function apply(ctx) {
           name: 'dsh-mood',
           order: 141,
           text: () => {
+            recordHeartbeat('mood')
             try {
               const data = loadPeople(peopleFile)
               const { key, rec } = pickMaster(data)
@@ -111,7 +114,7 @@ export function apply(ctx) {
     if (!tools) return
     const off = tools.register({
       name: TOOL,
-      description: '好感与心情：get 看某人、set 设绝对值、bump 加减、trigger 按触发名改（被夸/被纠正/被呛/被冷落/办成事/办砸事/被道谢）、decay 立刻回落、list 列所有人。改分同时写因果边。',
+      description: '【mood·好感心情】 好感与心情：get 看某人、set 设绝对值、bump 加减、trigger 按触发名改（被夸/被纠正/被呛/被冷落/办成事/办砸事/被道谢）、decay 立刻回落、list 列所有人。改分同时写因果边。',
       parameters: PARAMS,
       output: {
         schema: {
@@ -147,7 +150,7 @@ export function apply(ctx) {
           if (action === 'get') {
             const rec = data.people[key]
             return {
-              message: `${rec.name}：好感 ${affinityTier(rec.affinity).label}、心情 ${moodTier(rec.mood).label}\n该这么说话：${behaviorLine(rec.affinity, rec.mood, rec.base)}`,
+              message: `${rec.name}：好感 ${affinityTier(rec.affinity).label}、心情 ${moodTier(rec.mood).label}\n该这么说话：${behaviorLine(rec.affinity, rec.mood, rec.base)}\n${shapeLine(rec)}`,
             }
           }
 

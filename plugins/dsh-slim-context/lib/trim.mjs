@@ -20,6 +20,7 @@ import fs from 'node:fs'
 import { charsPerTokenFor, charsPerTokenForTool } from './tokenEstimate.mjs'
 import { countTokens } from './tokenizer.mjs'
 import { audit } from './audit.mjs'
+import { recordEstimate, settleEstimate, calibration } from './accuracy.mjs'
 import {
   DEFAULTS as PLAN_DEFAULTS,
   planTrim,
@@ -32,6 +33,7 @@ import {
   messageChars,
 } from './plan.mjs'
 import { appendDropped } from './archive.mjs'
+import { recordFingerprint } from './fingerprint.mjs'
 import { sessionCwd } from './workspace.mjs'
 import {
   makePlaceholderMessage,
@@ -40,8 +42,30 @@ import {
   expandRun,
   currentTurnStep,
 } from './surface.mjs'
+import { pathToFileURL } from 'node:url'
+import { extractCausalPairs } from './causal-tags.mjs'
+import { inPlaceIntake } from './intake-inplace.mjs'
 
 export { makePlaceholderMessage }
+
+/**
+ * 找 causal-client.mjs（联想插件的边库客户端）。跟 fold-rounds.mjs / idle.mjs 里那份同源：
+ * 源码副本与运行副本层数不同，按候选路径依次找，找不到返回 null（调用处记日志，别静默吞）。
+ */
+function causalClientUrl() {
+  let here = null
+  try { here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')) } catch {}
+  const cands = [
+    process.env.DSH_CAUSAL_CLIENT_PATH,
+    here && path.resolve(here, '../../../lib/causal-client.mjs'),
+    here && path.resolve(here, '../../../../../lib/causal-client.mjs'),
+    path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'lib', 'causal-client.mjs'),
+  ].filter(Boolean)
+  for (const c of cands) {
+    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch {}
+  }
+  return null
+}
 
 export const TRIM_DEFAULTS = { ...PLAN_DEFAULTS }
 
@@ -79,7 +103,7 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
   // 安全追加：预步骤时把占位条排队，等 step/start 再写（否则日志回放不过，2026-11-28 事故）
   const appender = deps.appender || null
   const stats = {
-    trims: 0, dropped: 0, queued: 0, archived: 0, errors: 0, prunes: 0, pruned: 0, skipped: 0,
+    trims: 0, dropped: 0, queued: 0, archived: 0, errors: 0, prunes: 0, pruned: 0, skipped: 0, retries: 0,
     handoffs: 0, skippedHysteresis: 0, lastPct: null, lastAfterPct: null,
   }
   // 迟滞状态（按会话，只在本进程内存里）：压过一次后先「卸下扳机」，
@@ -164,6 +188,41 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     stats.lastPct = pctBody
     stats.lastTotalPct = Number.isFinite(pct) ? pct : stats.lastTotalPct
 
+    // 精度账本（2026-12-04 master 定）：先把上一刀的真实值结掉，再拿最近几条算校准倍数。
+    // 只认「压缩之后」的真实读数（至少隔 4 秒），免得拿裁前的数当裁后。
+    let calib = { factor: 1, samples: 0, meanErr: null, lastErr: null }
+    try {
+      settleEstimate(cfg.archiveDir, {
+        session: session.id,
+        actualPct: pctBody,
+        actualTokens: tokens,
+        source: m.source,
+      })
+      calib = calibration(cfg.archiveDir, session.id)
+    } catch { /* 账本坏了不影响裁剪 */ }
+    out.calibFactor = calib.factor
+    out.calibSamples = calib.samples
+    out.calibLastErr = calib.lastErr
+
+    // 指纹卡（2026-12-03）：把「最近在聊什么、已经答过什么」记下来，
+    // 由 systemPrompt 的 slim-fingerprint 段每轮补回最前面；写失败不影响裁剪。
+    try {
+      const userTexts = collectRecentUserTexts(entries, 5)
+      const assistantTexts = []
+      for (let i = entries.length - 1; i >= 0 && assistantTexts.length < 3; i -= 1) {
+        const msg = entries[i]?.message
+        if (classify(msg) !== 'assistant') continue
+        const blocks = Array.isArray(msg?.content) ? msg.content : []
+        let text = ''
+        for (const b of blocks) if (b && typeof b.text === 'string') text += b.text
+        text = String(text).replace(/\s+/g, ' ').trim()
+        if (text) assistantTexts.push(text)
+      }
+      if (userTexts.length || assistantTexts.length) {
+        recordFingerprint(cfg.workspace, session.id, { userTexts, assistantTexts }, { lineChars: cfg.fingerprintLineChars })
+      }
+    } catch { /* 指纹卡写不进去不影响裁剪 */ }
+
     // Fresh（2026-12-02 学 CCI）：最新一条工具结果如果超大，不等起裁线也先压一刀。
     // 只看最新一条工具消息；阈值给大（默认 6 万字符），只处理极端大的结果。
     const freshMax = Number(cfg.freshMaxChars) > 0 ? Number(cfg.freshMaxChars) : 0
@@ -178,15 +237,47 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     }
 
     const st = stateFor(session.id)
+    if (!Number.isFinite(Number(st.retryLeft))) st.retryLeft = Number(cfg.retryLimit) || 3
     if (!st.armed) {
       if (pctBody < cfg.pressureStartPct) {
         st.armed = true
+        st.retryLeft = Number(cfg.retryLimit) || 3
+        st.retries = 0
+        st.gaveUpAt = null
         st.rearmedAt = Date.now()
         logLine(`会话 ${String(session.id ?? '').slice(-8)} 正文 ${pctBody}% / 总 ${pct}% 已落回起裁线 ${cfg.pressureStartPct}% 以下，重新武装`)
+      } else if (Number(st.retryLeft) > 0) {
+        // 2026-12-04 master 定：压完没落回起裁线，最多再重试 retryLimit 次；
+        // 每压一次都要动历史前缀、缓存全废，所以不能每轮都压。
+        st.retryLeft = Number(st.retryLeft) - 1
+        st.armed = true
+        st.retries = (Number(st.retries) || 0) + 1
+        stats.retries += 1
+        logLine(`会话 ${String(session.id ?? '').slice(-8)} 正文 ${pctBody}% 没落回起裁线 ${cfg.pressureStartPct}%，重试第 ${st.retries} 次（还剩 ${st.retryLeft} 次）`)
       } else {
-        stats.skippedHysteresis += 1
-        out.reason = `压过一次，等正文落回 ${cfg.pressureStartPct}% 以下再重新武装`
-        return out
+        const giveUpAt = Number(st.gaveUpAt)
+        const resetDelta = Math.max(1, Number(cfg.retryResetDelta) || 10)
+        if (Number.isFinite(giveUpAt) && pctBody >= giveUpAt + resetDelta) {
+          // 试完了就停手，但别真一路涨到超窗：再涨 resetDelta 个点，重新给一轮机会。
+          st.retryLeft = Number(cfg.retryLimit) || 3
+          st.gaveUpAt = pctBody
+          st.retries = 0
+          st.armed = true
+          stats.retries += 1
+          logLine(`会话 ${String(session.id ?? '').slice(-8)} 正文 ${pctBody}%（比放弃时又涨了 ${Math.round(pctBody - giveUpAt)} 点），再给 ${st.retryLeft} 次`)
+        } else {
+          const stopReason = `压过且重试 ${cfg.retryLimit} 次仍没落回 ${cfg.pressureStartPct}% 以下，停手（再涨 ${resetDelta} 点才再试）`
+          out.reason = stopReason
+          if (!Number.isFinite(giveUpAt)) {
+            st.gaveUpAt = pctBody
+            const giveUpLine = `会话 ${String(session.id ?? '').slice(-8)} 重试 ${cfg.retryLimit} 次还压不动（正文 ${pctBody}%），先停手，等再涨 ${resetDelta} 点再试`
+            ctx.logger?.info?.(`[slim-context] ${giveUpLine}`)
+            logLine(giveUpLine)
+            audit(cfg, { sessionId: session.id, stage: 'trim', action: 'give-up', reason: stopReason, before: pctBody })
+          }
+          stats.skippedHysteresis += 1
+          return out
+        }
       }
     }
 
@@ -245,13 +336,73 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
       return out
     }
 
+    // 压前算账（2026-12-04 master 定）：压一刀会把「第一个被压位置」往后的历史前缀作废，
+    // 下一次请求那一段要按全价重算。用真实 tokens 按字数占比折算：省下的够不够赔重算的钱，
+    // 不够就先不压（否则省 1 个点、赔几十万 token）。占用过了硬顶（默认 85%）就无视成本，照压。
+    if (cfg.costGate !== false) {
+      const forcePct = Math.max(0, Number(cfg.costGateForcePct) || 85)
+      const payback = Math.max(1, Number(cfg.costGatePaybackRounds) || 3)
+      let totalChars = 0
+      for (const e of entries) totalChars += messageChars(e.message)
+      const firstIdx = Math.min(...plan.prune)
+      let charsAfter = 0
+      for (let i = firstIdx; i < entries.length; i += 1) charsAfter += messageChars(entries[i].message)
+      let savedCharsPlan = 0
+      for (const i of plan.prune) {
+        const r = pruneToolMessage(entries[i].message, cfg.digestChars, { classify: cfg.classifyPrune !== false })
+        if (r) savedCharsPlan += Math.max(0, r.charsBefore - r.charsAfter)
+      }
+      const scale = totalChars > 0 ? tokens / totalChars : 0
+      const savedTokens = Math.round(savedCharsPlan * scale)
+      const recalcTokens = Math.round(charsAfter * scale)
+      if (pctBody < forcePct && savedCharsPlan * payback < charsAfter) {
+        out.reason = `缓存不划算：只省 ${savedTokens} tok，要重算 ${recalcTokens} tok（硬顶 ${forcePct}%）`
+        out.costGate = true
+        stats.skipped += 1
+        audit(cfg, { sessionId: session.id, stage: 'trim', action: 'cost-gate', reason: out.reason, before: Math.round(pct) })
+        return out
+      }
+      out.costGateSavedTokens = savedTokens
+      out.costGateRecalcTokens = recalcTokens
+    }
+
+    // 被迫压（过了硬顶）时：别一刀回到目标，也别从最老的位置压——
+    // 前缀缓存是从第一个被压位置往后全作废的，压得越靠后、腾得越少，下一发能命中的越多。
+    // 「腾多少」用精度账本校准过：按真省/估省的中位倍数折算，避免估偏了多压。
+    const forcePct = Math.max(0, Number(cfg.costGateForcePct) || 85)
+    if (pctBody >= forcePct && cfg.forcePreferLatest !== false) {
+      try {
+        const all = planToolPrune(messages, { ...cfg, needChars: 0 })
+        const candidates = Array.isArray(all.prune) ? [...all.prune].sort((a, b) => b - a) : []
+        const rawTarget = Number(cfg.forceTrimTargetPct) || 75
+        const target = Math.max(cfg.pressureStartPct + 1, Math.min(forcePct - 1, rawTarget))
+        const needPct = Math.max(0.5, pctBody - target)
+        const factor = Number(calib.factor) > 0 ? Number(calib.factor) : 1
+        const needCharsForce = Math.round((needPct / 100 * window / factor) * charsPerToken)
+        const picked = []
+        let got = 0
+        for (const i of candidates) {
+          const r = pruneToolMessage(entries[i].message, cfg.digestChars, { classify: cfg.classifyPrune !== false })
+          if (!r) continue
+          picked.push(i)
+          got += Math.max(0, r.charsBefore - r.charsAfter)
+          if (needCharsForce > 0 && got >= needCharsForce) break
+        }
+        if (picked.length > 0) {
+          if (freshIdx >= 0 && !picked.includes(freshIdx)) picked.push(freshIdx)
+          plan.prune = picked.sort((a, b) => a - b)
+          out.forcedLatest = true
+        }
+      } catch { /* 选不出来就按原来的顺序 */ }
+    }
+
     let archived = 0
     let replaced = 0
     let savedChars = 0
     const originals = []
     for (const idx of plan.prune) {
       const entry = entries[idx]
-      const pruned = pruneToolMessage(entry.message, cfg.digestChars)
+      const pruned = pruneToolMessage(entry.message, cfg.digestChars, { classify: cfg.classifyPrune !== false })
       if (!pruned) continue
       originals.push({ seq: entry.seq, reason: 'emergency-prune', message: entry.message })
       // 先把原文归档，再落 surface 替换：宁可先存一份，也别让原文丢
@@ -281,6 +432,30 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
       audit(cfg, { sessionId: session.id, stage: 'trim', action: 'skip', reason: out.reason, before: Math.round(pct) })
       return out
     }
+
+    // 因果标签：兜底压缩路径也抽（2026-12-03 补——之前只有归档路径抽「因→果」，归档 0 条时就一直没打上）
+    if (cfg.causalTags !== false) {
+      void (async () => {
+        try {
+          const clientUrl = causalClientUrl()
+          if (!clientUrl) throw new Error('找不到 causal-client.mjs（候选路径都不存在）')
+          const { recordEdge } = await import(clientUrl)
+          const pairs = extractCausalPairs(originals, { maxPairs: 8 })
+          for (const p of pairs) {
+            await recordEdge({
+              cause: p.cause,
+              effect: p.effect,
+              tags: [...p.tags, 'slim.trim'],
+              source: `slim-context:${session.id || ''}#trim#seq${p.seq}`,
+            })
+          }
+          if (pairs.length > 0) logLine(`因果标签：抽出 ${pairs.length} 条边（兜底压缩 ${originals.length} 条）`)
+        } catch (error) {
+          logLine(`因果标签抽取失败（不影响压缩）：${error?.message || error}`)
+        }
+      })()
+    }
+
     audit(cfg, {
       sessionId: session.id,
       stage: 'trim',
@@ -292,12 +467,19 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     })
 
     // 估算压完还剩多少（用同一份 surface 的字/token 比例；真实值下一轮由 meter 给）
+    // 2026-12-04：估省百分点先按原始比例算一份，再乘上账本校准倍数（拿历史「真省/估省」的中位值）。
+    const savedPctRaw = window > 0 && charsPerToken > 0
+      ? (savedChars / charsPerToken) / window * 100
+      : 0
+    const estAfterRaw = Math.max(0, Math.round((pctBody - savedPctRaw) * 10) / 10)
+    const factor = Number(calib.factor) > 0 ? Number(calib.factor) : 1
     const afterPct = window > 0 && charsPerToken > 0
-      ? Math.max(0, Math.round((pctBody - (savedChars / charsPerToken) / window * 100) * 10) / 10)
+      ? Math.max(0, Math.round((pctBody - savedPctRaw * factor) * 10) / 10)
       : pctBody
     out.trimmed = !cfg.dryRun && replaced > 0
     out.pruned = replaced
     out.savedChars = savedChars
+    out.savedPctRaw = Math.round(savedPctRaw * 10) / 10
     out.estimatedAfterPct = afterPct
     out.hitTarget = afterPct <= cfg.pressureTargetPct
     stats.lastAfterPct = afterPct
@@ -319,6 +501,7 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     const line = `[slim-context] 兜底压缩 ${replaced} 条工具输出，腾出约 ${savedChars} 字`
       + `（正文 ${pctBody}% → 估算 ${afterPct}%，总 ${pct}%，窗口 ${window}，目标 ${cfg.pressureTargetPct}%）`
       + (out.hitTarget ? '' : '（可压的老工具输出不够，压到没得压为止）')
+      + (calib.samples > 0 ? `（校准 ×${factor}，${calib.samples} 样本${calib.lastErr != null ? `，上次差 ${calib.lastErr > 0 ? '+' : ''}${calib.lastErr} 点` : ''}）` : '（还没有真实值样本，先按原始估算）')
       + (cfg.dryRun ? '（dryRun，没真改）' : '')
     if (cfg.notify) {
       ctx.logger?.info?.(line)
@@ -327,6 +510,21 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
 
     // 每次压缩真的落了 surface 替换 → 写一次交接（没压缩绝不写）
     if (out.trimmed) {
+      // 精度账本：把这一刀的估算记下，下一步 pre-step 用真实占用结账。
+      try {
+        recordEstimate(cfg.archiveDir, {
+          at: Date.now(),
+          session: session.id,
+          beforePct: pctBody,
+          estAfterPct: afterPct,
+          estAfterRaw,
+          savedPctRaw,
+          savedChars,
+          window,
+          pruned: replaced,
+          factor,
+        })
+      } catch { /* 账本写不进去不影响裁剪 */ }
       writeHandoff({
         session,
         sessionId: String(session.id ?? ''),
@@ -339,6 +537,89 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     return out
   }
 
+  /**
+   * 收起旧的系统提示副本（2026-12-04 master 定）。
+   * DSH 的 systemPromptUpdate=in-history：系统提示一变就往历史里追加一条 system/message，
+   * 一轮一份 ~2.5 万字（≈1.2 万 token），旧的不会自己掉，长会话必爆。
+   * 这里每轮只留最新 N 条，其余原位换成一行指针（原文是每轮重新拼出来的，不用归档）。
+   */
+  function pruneSystemCopies(agent, step, entries) {
+    const out = { pruned: 0, queued: 0, savedChars: 0 }
+    if (cfg.systemCopyPrune === false) return out
+    const keep = Math.max(1, Number(cfg.systemCopyKeep) || 1)
+    const sys = []
+    for (const e of entries) {
+      if (!e || !e.message || e.message.role !== 'system') continue
+      // 已经收起过的指针不再重复收（id 前缀 slim-syscopy-）
+      if (typeof e.message.id === 'string' && e.message.id.startsWith('slim-syscopy-')) continue
+      sys.push(e)
+    }
+    if (sys.length <= keep) return out
+    const maxPerRun = Math.max(1, Number(cfg.systemCopyPruneMax) || 12)
+    const drop = sys.slice(0, sys.length - keep).slice(0, maxPerRun)
+    if (drop.length === 0) return out
+    const session = agent && agent.session
+    if (!session) return out
+    // 预步骤里没有打开的步：交给 appender 排队，等 step/start 用真实 turn/step 补写。
+    if (!appender || typeof appender.append !== 'function') return out
+    const at = currentTurnStep(entries, step)
+    const nodes = Array.isArray(session.surface?.nodes) ? [...session.surface.nodes].map(Number) : []
+    // 2026-12-04 修：系统提示节点只能被 system/message 覆盖（DSH surface 校验：
+    // node 0 holds the system prompt and may be rewritten only by a system/message over exactly that node）。
+    // 以前拿 developer/message 去 replace，每轮都排队→补写失败→堵住整个队列，一次都没落盘。
+    // 2026-12-04 修（会话加载报 corrupt 的根因）：system/message 的 source.kind 必须是
+    // system-prompt，写 slim-context 会让 DSH 读会话时校验失败（seq xxx message must have
+    // system-prompt source）。占位仍靠 id 前缀 slim-syscopy- 认。
+    const basePointer = {
+      ...makePlaceholderMessage('[slim-context] 旧系统提示副本已收起；以最新一条系统提示为准。'),
+      role: 'system',
+      source: { kind: 'system-prompt' },
+    }
+    for (const e of drop) {
+      const seq = Number(e.seq)
+      if (!Number.isFinite(seq)) continue
+      // 每条的 id 要唯一：内容相同，但多处替换不能共用同一个 message id（surface 里不许重 id）。
+      const pointer = { ...basePointer, id: `slim-syscopy-${seq}` }
+      const i0 = nodes.indexOf(seq)
+      // 只替换这个系统节点本身（exactly that node），别连带上别的节点。
+      const sourceSeqs = i0 >= 0 ? [nodes[i0]] : [seq]
+      try {
+        const written = appender.append(
+          session,
+          'system/message',
+          { turn: at.turn, step: at.step, message: pointer },
+          { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: sourceSeqs },
+        )
+        if (written) out.pruned += 1
+        else out.queued += 1
+        out.savedChars += Math.max(0, messageChars(e.message) - messageChars(pointer))
+      } catch (error) {
+        ctx.logger?.warn?.(`[slim-context] 收系统提示副本失败 [${seq}]：${error?.message ?? error}`)
+        break
+      }
+    }
+    if (out.pruned + out.queued > 0) {
+      // 2026-12-04 修：只把真落盘的算「收起」，排队的单列，别再拿排队数当成功报。
+      const line = `[slim-context] 收起旧系统提示副本：已落盘 ${out.pruned} 条、排队 ${out.queued} 条（留最新 ${keep} 条，估计省约 ${out.savedChars} 字）`
+      if (cfg.notify) {
+        ctx.logger?.info?.(line)
+        logLine(`${line} · 会话 ${String(session.id ?? '').slice(-8)} · 第 ${step} 步`)
+      }
+      stats.systemCopiesPruned = (stats.systemCopiesPruned || 0) + out.pruned
+      audit(cfg, {
+        sessionId: session.id,
+        stage: 'trim',
+        action: 'system-prune',
+        reason: `留最新 ${keep} 条系统提示`,
+        count: out.pruned,
+        before: out.savedChars,
+        after: 0,
+        extra: { queued: out.queued },
+      })
+    }
+    return out
+  }
+
   function trim(agent, step) {
     const session = agent && agent.session
     if (!session || typeof session.append !== 'function') return
@@ -346,6 +627,29 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
 
     const entries = readSurface(session)
     if (entries.length === 0) return
+
+    // 入口压缩（2026-12-04 重做）：不挂事件钩子，每轮开头把「最近的大工具输出」压一次。
+    // 压过的段落带取回提示、文本变短，下一轮低于阈值就不再重复压。
+    if (cfg.enableIntake !== false) {
+      try {
+        const intake = inPlaceIntake(session, entries, cfg, ctx)
+        if (intake && intake.done > 0) {
+          stats.intake = (stats.intake || 0) + intake.done
+          stats.intakeChars = (stats.intakeChars || 0) + intake.savedChars
+          ctx.logger?.info?.(`[slim-context] 入口压缩 ${intake.done} 条，省约 ${intake.savedChars} 字`)
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`[slim-context] 入口压缩没跑成：${error?.message ?? error}`)
+      }
+    }
+
+    // 系统提示副本跟占用无关，每轮先收一次（2026-12-04 master 定，治「每轮重插」）
+    try {
+      pruneSystemCopies(agent, step, entries)
+    } catch (error) {
+      stats.errors += 1
+      ctx.logger?.warn?.(`[slim-context] 收系统提示副本出错：${error?.message ?? error}`)
+    }
 
     // 默认「无上限」：mode=off 一刀不裁；mode=emergency 只在接近窗口上限时压缩工具输出。
     if (cfg.mode === 'off') return { trimmed: false, reason: 'mode=off' }

@@ -4,6 +4,18 @@
 
 用法：`selfcheck action=list|run|last target=all|bom|tree|path|scan fix=bool`。脚本本身一个字不改。
 
+## 结论推送
+
+每轮跑完（定时 / 手动都算）拼一句话摘要推到 master 的微信，形如：
+
+```
+自检 12-03：plugins 正常 · scan 正常 · tree 正常 · bom 0 处 · path 正常
+```
+
+没过的那类写数字（`bom 2 处`），数字从检查输出里抠（`发现 N 处` / `有问题（N 项）` / `失败 N 个`）；抠不到写「有问题」。
+
+通道不另造，照 `dsh-notify` 已有的两条走：动态 import 它的 `lib/core.mjs` → `createNotify({workspace}).push({source:'selfcheck', text})`（本机配置落在微信私聊）；拿不到 / 推失败就退回收件箱 `<工作区>/.notify-outbox/`（JSON 格式同 notify 的 `writeInbox`，下一轮轮询捡走）。同一天同一条内容 notify 会按 `source|text` 去重。推送失败只写 `push.log`，不影响报告和退出码。
+
 ## 启动（翻身）自检
 
 DSH 每次起来，插件加载后延迟 `bootCheck.delaySeconds` 秒（默认 25）跑一次启动自检，只在这个刚起来的进程里跑一次；插件热重载（进程已经跑了 10 分钟以上）会跳过，不重复刷。

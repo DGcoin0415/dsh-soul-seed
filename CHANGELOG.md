@@ -1,3 +1,12 @@
+## 0.21.0（2026-12-04）
+
+- slim-context：入口压缩改到裁剪流程里（不再挂 tools/post-execute；那会把工具层弄坏），按「靠后且大」优先，压过的不重压；权限/参数闸、限速互让、成本闸、精度账本
+- yuyu-world：模块拆分（places/home-life/schedule/guards/unknown/alarms…）、轨道站点块、事件表、promise 接入唤醒、格式错预算、体感穿衣
+- mood：七档心情 + 挂事链（委屈→后悔→思念）+ 等人（30 分钟没回）
+- misa-soul：关系档案（旧版留历史）+ 卡片状态标记（active/superseded/pending）
+- selfcheck：feature（三处扫）、prefix、mojibake、loaded
+- 新增 iterate：读优化库/问题集出候选改动包
+
 # v0.20.4（2026-12-02 深夜）
 - dsh-slim-context：裁剪占位和折叠卡片都加显式抬头——`[压缩摘要·不是用户原话]` / `[折叠卡片·不是用户原话]`。起因是当晚一次真幻觉：上下文压缩后断了一截，模型把断裂自己补成一条「用户说会话重置」，实际那个用户消息从来不存在（会话原文里 assistant 侧 65 次、user 侧 0 次）。抬头是为了让模型一眼看出这些块是插件写的、不是 master 的话
 - 规则配套：im/AGENTS.md 加「引用必核」——转述「你说过/你问的是」之前，先在本轮输入里找到原句，找不到就改问，不许把断裂补成用户的话

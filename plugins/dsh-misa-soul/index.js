@@ -33,6 +33,7 @@ import { noteSelf } from './lib/selfnote.mjs'
 import { startPages } from './lib/pages.mjs'
 import { startAutoContinue } from './lib/autocontinue.mjs'
 import { readConfig as readCardConfig, loadCard, listCards, readMemory, renderMemory } from './lib/card.mjs'
+import { recordHeartbeat } from '../_shared/inject-heartbeat.mjs'
 
 // 因果边：记忆写入成功后顺手打一条线；任何失败都静默，不影响 soul 工具本身
 async function recordSoulCausal(kind, title, source) {
@@ -178,6 +179,7 @@ export function apply(ctx) {
           name: SECTION_NAME,
           order: SECTION_ORDER,
           text: () => {
+            recordHeartbeat('misa-soul')
             const root = renderRoot()
             if (!root) return ''
             const dir = soulDir()
@@ -670,7 +672,7 @@ export function apply(ctx) {
     const definition = {
       name: TOOL_NAME,
       description:
-        '人工灵魂：分层记忆树 + 按人账本。' +
+        '【misa-soul·灵魂记忆】 人工灵魂：分层记忆树 + 按人账本。' +
         'action=tree 看整棵树；read 读某个枝；note 往当月历史追加结论；' +
         'person-get / person-bump / person-mood 读写某人的账本；decay 按半衰期把心情回落。',
       parameters: TOOL_PARAMETERS,

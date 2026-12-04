@@ -1,0 +1,4 @@
+# dsh-iterate bundle patch: one additive insert row.
+- insert:
+    - id: iterate
+      name: 'dsh-iterate'

@@ -1,0 +1,196 @@
+/**
+ * 鱼世界 · 钓鱼补甩（autoRecast）2026-12-03 从 index.js 拆出
+ * 命中钓鱼类通知就直接补甩一竿，不经过模型；运行态只在进程内存里。
+ * 配置读取器和 callMcpTool 由 index.js 注入。
+ */
+import { FISHING_KEYWORDS } from './fishing.mjs'
+import { bjStamp, truncate } from './time.mjs'
+
+const AUTO_RECAST_HOUR_MS = 60 * 60_000
+
+export function makeRecast({ readConfig, normalizeAutoRecast, callMcpTool, bootLog }) {
+  const autoRecastState = {
+    lastAt: 0,
+    lastResult: '',
+    casts: [],
+    seen: [],
+  }
+  
+  function readAutoRecastConfig() {
+    try {
+      return readConfig().autoRecast
+    } catch {
+      return normalizeAutoRecast(null)
+    }
+  }
+  
+  /** 一条通知算不算钓鱼类。 */
+  function isFishingEvent(item) {
+    try {
+      const text = String(item && item.text != null ? item.text : '')
+      return FISHING_KEYWORDS.some((k) => text.includes(k))
+    } catch {
+      return false
+    }
+  }
+  
+  function fishingEventKey(item) {
+    return `${String(item?.time || '')}|${String(item?.kind || '')}|${String(item?.text || '')}`
+  }
+  
+  /** 纯提取：这批通知里有哪些钓鱼事件（去重交给调用方）。 */
+  function collectFishingHits(items) {
+    const list = Array.isArray(items) ? items : []
+    const out = []
+    for (const it of list) {
+      try {
+        if (!it || !isFishingEvent(it)) continue
+        const key = fishingEventKey(it)
+        if (out.some((x) => x.key === key)) continue
+        out.push({ key, text: String(it.text || ''), at: String(it.time || '') })
+      } catch {}
+    }
+    return out
+  }
+  
+  /**
+   * 弱校验：状态拿得到时，明确不像在钓鱼才拦（睡着 / 在干别的事）。
+   * 拿不到状态（state 为 null）一律放行，别把功能卡死。
+   */
+  function stateAllowsRecast(state, now = Date.now()) {
+    if (!state || typeof state !== 'object') return { ok: true, why: 'no-state' }
+    try {
+      if (state.figure && state.figure.asleep) return { ok: false, why: 'asleep' }
+      const doing = state.doing && typeof state.doing === 'object' ? state.doing : null
+      if (doing) {
+        const until = doing.until ? Date.parse(doing.until) : NaN
+        if (Number.isFinite(until) && until > now) {
+          const blob = `${doing.id || ''} ${doing.title || ''} ${doing.place || ''} ${doing.text || ''}`
+          if (!/钓|鱼/.test(blob)) return { ok: false, why: 'busy-other' }
+        }
+      }
+    } catch {}
+    return { ok: true, why: 'ok' }
+  }
+  
+  /** 抛上来的是不是「没饵」这类错误。 */
+  function looksNoBait(message) {
+    const m = String(message || '')
+    if (!m) return false
+    return /(没|没有|无|缺|不足|用完|用光|钓完)[^，。；,;]{0,6}(饵|虾)/.test(m) ||
+      /(饵|虾)[^，。；,;]{0,6}(用完|用光|没了|不足|不够)/.test(m)
+  }
+  
+  function autoRecastHealth() {
+    let cfg = normalizeAutoRecast(null)
+    try {
+      cfg = readAutoRecastConfig()
+    } catch {}
+    const lastAt = Number(autoRecastState.lastAt) || 0
+    const last = lastAt
+      ? `${bjStamp(lastAt)}｜${autoRecastState.lastResult || '（无结果）'}`
+      : '还没补甩过'
+    const recent = autoRecastState.casts.filter((t) => Number.isFinite(t) && Date.now() - t <= AUTO_RECAST_HOUR_MS).length
+    return {
+      name: 'autoRecast',
+      ok: true,
+      detail: `${cfg.enabled ? '开' : '关'}｜上次补甩 ${last}｜近 1 小时 ${recent}/${cfg.maxCastsPerHour} 竿｜饵 ${cfg.baitId}`,
+    }
+  }
+  
+  /**
+   * 命中钓鱼通知就直接补甩一竿，不经过模型。
+   * 任何异常都在这里吞掉，只写一行日志，绝不能让轮询挂掉。
+   * 参数都带默认值，自测可以传假事件和假 callTool。
+   */
+  /** 重置补甩运行态（自测用；插件重启本来就会重置）。 */
+  function resetAutoRecastRuntime() {
+    autoRecastState.lastAt = 0
+    autoRecastState.lastResult = ''
+    autoRecastState.casts = []
+    autoRecastState.seen = []
+  }
+  
+  async function runAutoRecast({
+    items = [],
+    state = null,
+    now = Date.now(),
+    log = bootLog,
+    cfg = null,
+    callTool = callMcpTool,
+  } = {}) {
+    try {
+      const c = normalizeAutoRecast(cfg || readAutoRecastConfig())
+      if (!c.enabled) return { ok: true, action: 'disabled' }
+  
+      // 只认没处理过的事件，不回放历史
+      let hits = collectFishingHits(items)
+      if (hits.length) {
+        const seen = new Set(autoRecastState.seen)
+        hits = hits.filter((h) => !seen.has(h.key))
+        for (const h of hits) seen.add(h.key)
+        autoRecastState.seen = Array.from(seen).slice(-80)
+      }
+      if (!hits.length) return { ok: true, action: 'no-event' }
+  
+      // 冷却：两次至少 minGapMs
+      const lastAt = Number(autoRecastState.lastAt) || 0
+      if (lastAt && now - lastAt < c.minGapMs) {
+        log(`自动补甩：上次补完才 ${Math.round((now - lastAt) / 1000)} 秒，冷却中，这次跳过`)
+        return { ok: true, action: 'cooldown' }
+      }
+  
+      // 一小时内最多 maxCastsPerHour
+      const recent = autoRecastState.casts.filter((t) => Number.isFinite(t) && now - t <= AUTO_RECAST_HOUR_MS)
+      autoRecastState.casts = recent
+      if (recent.length >= c.maxCastsPerHour) {
+        log(`自动补甩：一小时已经补了 ${recent.length} 竿，到上限 ${c.maxCastsPerHour}，这次跳过`)
+        return { ok: true, action: 'hour-limit' }
+      }
+  
+      const gate = stateAllowsRecast(state, now)
+      if (!gate.ok) {
+        log(`自动补甩：现在不像在钓鱼（${gate.why}），这次跳过`)
+        return { ok: true, action: 'state-skip', why: gate.why }
+      }
+  
+      const trigger = hits[hits.length - 1]
+      // 先记时间和次数：失败也算一次，免得挂了以后每 45 秒重试打爆接口
+      autoRecastState.lastAt = now
+      autoRecastState.casts.push(now)
+      try {
+        await callTool('world_do', { id: c.baitId })
+        autoRecastState.lastResult = `成功（${c.baitId}）`
+        log(`自动补甩：成功，甩了一竿（${c.baitId}，触发「${truncate(trigger.text, 40)}」）`)
+        return { ok: true, action: 'cast', baitId: c.baitId, trigger: trigger.text }
+      } catch (e) {
+        const msg = String(e?.message || e)
+        if (looksNoBait(msg)) {
+          autoRecastState.lastResult = '饵用完，需要买'
+          log(`自动补甩：饵用完，需要买（${truncate(msg, 80)}）`)
+        } else {
+          autoRecastState.lastResult = `失败（${truncate(msg, 60)}）`
+          log(`自动补甩：失败，已吞掉（${truncate(msg, 80)}）`)
+        }
+        return { ok: false, action: 'cast-failed', error: msg }
+      }
+    } catch (e) {
+      try {
+        log(`自动补甩：出错，已吞掉（${e?.message || e}）`)
+      } catch {}
+      return { ok: false, action: 'error', error: String(e?.message || e) }
+    }
+  }
+
+  return {
+    readAutoRecastConfig,
+    isFishingEvent,
+    fishingEventKey,
+    collectFishingHits,
+    stateAllowsRecast,
+    looksNoBait,
+    autoRecastHealth,
+    resetAutoRecastRuntime,
+    runAutoRecast,
+  }
+}

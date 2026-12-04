@@ -3,6 +3,7 @@
 //   1) 目录里每个 .js/.mjs 都能过 node --check（语法层）
 //   2) 每个文件从本地模块 import 的具名导出真的存在（链接层，修 writeAtomic 那次就是这层坏的）
 //   3) atomic.mjs 的 atomicWrite / writeAtomic / atomicWriteJson / getUserId / appendLine 真能干活
+//   4) push.mjs 的摘要一行 / 计数抠取 / 收件箱 JSON 格式（不联网、不碰正式数据）
 // 任何一项失败退出码 1，全过退出码 0。只写系统临时目录，不碰 selfcheck 正式数据。
 import fs from 'node:fs'
 import os from 'node:os'
@@ -162,6 +163,57 @@ try {
   })
 } finally {
   try { fs.rmSync(tmpRoot, { recursive: true, force: true }) } catch {}
+}
+
+// ---------- 4. push.mjs：摘要一行 + 收件箱格式 ----------
+console.log('[4] push.mjs summary + inbox')
+const push = await import(pathToFileURL(path.join(ROOT, 'lib', 'push.mjs')).href)
+const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-selfcheck-push-'))
+
+try {
+  check('buildSummaryLine：全过拼「正常」+「bom 0 处」', () => {
+    const line = push.buildSummaryLine(
+      [
+        { target: 'plugins', ok: true, tail: [] },
+        { target: 'scan', ok: true, tail: [] },
+        { target: 'tree', ok: true, tail: [] },
+        { target: 'bom', ok: true, tail: ['✓ 没发现问题'] },
+        { target: 'path', ok: true, tail: [] },
+      ],
+      '2026-12-03 04:30:04',
+    )
+    assert(
+      line === '自检 12-03：plugins 正常 · scan 正常 · tree 正常 · bom 0 处 · path 正常',
+      'unexpected: ' + line,
+    )
+  })
+
+  check('buildSummaryLine：bom 有问题写处数', () => {
+    const line = push.buildSummaryLine(
+      [{ target: 'bom', ok: false, tail: ['发现 2 处：', '- [多余 BOM] a.json'] }],
+      '2026-12-03 15:43:54',
+    )
+    assert(line === '自检 12-03：bom 2 处', 'unexpected: ' + line)
+  })
+
+  check('extractCount：抠「发现 N 处 / 有问题（N 项）」', () => {
+    assert(push.extractCount(['发现 3 处：']) === 3, '发现 N 处')
+    assert(push.extractCount(['结论：有问题（2 项）']) === 2, '有问题（N 项）')
+    assert(push.extractCount(['没发现问题']) === null, '没有数字时应为 null')
+  })
+
+  check('writeInboxFile：JSON 格式和 notify 收件箱一致', () => {
+    const file = push.writeInboxFile(tmpWs, '自检 12-03 测试')
+    assert(file && fs.existsSync(file), '收件箱文件没写出来')
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert(raw.text === '自检 12-03 测试', 'text 不对：' + raw.text)
+    assert(raw.source === 'selfcheck', 'source 不对：' + raw.source)
+    assert(raw.session === '', 'session 应为空串')
+    assert(/^\d+-[0-9a-f]{8}\.json$/.test(path.basename(file)), '文件名不对：' + path.basename(file))
+    assert(path.basename(path.dirname(file)) === '.notify-outbox', '目录应为 .notify-outbox')
+  })
+} finally {
+  try { fs.rmSync(tmpWs, { recursive: true, force: true }) } catch {}
 }
 
 // ---------- 结论 ----------

@@ -100,14 +100,19 @@ export function installSafeAppend(ctx = {}, opts = {}) {
         // seq 找不到的占位记录曾把裁剪彻底卡死，上下文一路涨到爆）
         stats.failed += 1
         item.__tries = (item.__tries || 0) + 1
-        // 按错误类型定上限（2026-12-02）：序号找不到这种永久错误重试没用，3 次就丢；
-        // 文件锁、磁盘忙这类临时错误给足 30 次，别把能救的记录扔了。
-        const permanent = /not found|not in surface|sourceEventSeqs|shadowed surface|must include|ENOENT|找不到|不存在/.test(String(error?.message ?? error))
-        const limit = permanent ? 3 : 30
-        if (item.__tries >= limit) {
+        // 按错误类型定上限（2026-12-04 改）：序号找不到、system 节点不许改这类永久错误当场丢，
+        // 接着写后面的；只有文件锁、磁盘忙这类临时错误才留在队首重试。
+        const permanent = /not found|not in surface|sourceEventSeqs|shadowed surface|must include|system prompt|node 0|ENOENT|找不到|不存在/.test(String(error?.message ?? error))
+        if (permanent) {
           q.shift()
           stats.dropped = (stats.dropped || 0) + 1
-          log(`补写占位连续失败 ${item.__tries} 次（${permanent ? '永久错误' : '临时错误'}），丢弃这条以免堵住队列：${error?.message ?? error}`)
+          log(`补写占位丢弃（永久错误，不再重试）：${error?.message ?? error}`)
+          continue
+        }
+        if (item.__tries >= 30) {
+          q.shift()
+          stats.dropped = (stats.dropped || 0) + 1
+          log(`补写占位连续失败 ${item.__tries} 次（临时错误），丢弃这条以免堵住队列：${error?.message ?? error}`)
           continue
         }
         // 还没到上限：留在队首，下一次 step/start 再试

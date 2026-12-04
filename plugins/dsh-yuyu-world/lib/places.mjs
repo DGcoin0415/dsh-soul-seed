@@ -1,0 +1,332 @@
+/**
+ * 鱼世界 · 地点与出门杂项（2026-12-04 从 wake-tick.mjs 拆出来）
+ *
+ * 为什么拆：wake-tick 名义上是「叫醒 + 调度」，实际塞了 40 多个分支，成了大杂烩。
+ * 这里收「人到了某个地方顺手办的事」：扔坏东西、翻桶、发动态、按门铃、酒店开房、
+ * 鱼缸喂/换水、买报纸、图书馆看书、菜园打理。行为、顺序、冷却都和原来逐字一致，
+ * 只是挪出了 wake-tick。
+ *
+ * 写法：一个 handlePlaces(ctx)，ctx 里传 wake-tick 里现成的那些变量；
+ * 全部 try/catch 单个兜底，失败只写日志，不影响后面的调度。
+ */
+import { silent } from './silent.mjs'
+import { bjDateKey } from './time.mjs'
+// 事件表（2026-12-04 master 定）：事件只有在场碰得到，统一记一张表，供插件和联想查
+import { noteEventTable } from './event-table.mjs'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+export function makePlaces() {
+  /**
+   * @param {object} ctx { busy, decideText, wake, now, callMcpTool, log, saveWake, markDoing }
+   */
+  return async function handlePlaces(ctx = {}) {
+    const { busy, dec = {}, decideText = '', wake = {}, now = Date.now(), callMcpTool, log = () => {}, saveWake = () => {}, markDoing = () => {} } = ctx
+    let did = 0
+    const news = () => {
+      if (!Array.isArray(wake.news)) wake.news = []
+      return wake.news
+    }
+
+    // 到了没记过说明的地方：先问/先看，学会记进 记忆/鱼世界.md（2026-12-04 master 定）
+    // 不知道规则就硬试，正是今天把账号试到暂停的原因；这里只推提示，不替人下命令。
+    try {
+      const spot = String((String(decideText).match(/你在：([^\n（·]+)/) || [])[1] || '').trim()
+      if (spot) {
+        const memFile = path.join(os.homedir(), '.dsh', 'im', 'shared', '记忆', '鱼世界.md')
+        let mem = ''
+        try {
+          mem = fs.readFileSync(memFile, 'utf8')
+        } catch (e) { silent('places', e) }
+        const learned = mem.includes(spot)
+        const today = String(bjDateKey(now) || '')
+        if (!wake.placeLearn || typeof wake.placeLearn !== 'object') wake.placeLearn = {}
+        if (!learned && wake.placeLearn[spot] !== today) {
+          wake.placeLearn[spot] = today
+          news().push(
+            `到了 ${spot}：这儿还没记过说明。先看一眼牌子，或者问老板/身边的人怎么玩、怎么用；学会了记进 shared/记忆/鱼世界.md，再动手，别硬试`,
+          )
+          saveWake(wake)
+        }
+      }
+    } catch (e) { silent('places', e) }
+
+    // 事件表（2026-12-04 master 定）：把 world_now 的「正在发生」记下来，供插件和联想查
+    try {
+      const spotForEvent = (String(decideText).match(/你在：([^\n（·]+)/) || [])[1] || ''
+      noteEventTable(String(spotForEvent).trim(), decideText)
+    } catch (eEv) {
+      silent('places', eEv)
+    }
+
+    // 坏了就扔（2026-12-04 补，守则「坏了就扔」；2026-12-04 扩：不新鲜了/变质/过期/发霉 也算，别只认“馊了/坏了”）
+    const BAD_FOOD = /馊了|坏了|不新鲜|变质|过期|发霉/
+    // 2026-12-04 master 定：不新鲜这类不用等回家、也不用非在某个地点，30 分钟查一次，就近找垃圾桶扔掉
+    if (!busy && BAD_FOOD.test(decideText) && now - Number(wake.lastBadCheckAt || 0) > 30 * 60_000) {
+      try {
+        const bads = [...String(decideText).matchAll(/·\s*([^\n]*(?:馊了|坏了|不新鲜|变质|过期|发霉)[^\n]*?)\s+([a-z0-9-]+-[a-z0-9-]+)/g)]
+        wake.lastBadCheckAt = now
+        let needBin = false
+        for (const b of bads.slice(0, 3)) {
+          try {
+            await callMcpTool('world_do', { id: `throw-${b[2]}` })
+            log(`扔掉：${b[1]}`)
+            news().push(`扔掉：${b[1]}`)
+            did += 1
+          } catch (eT) {
+            // 多半是这儿没桶：就近找一个
+            if (/桶|垃圾桶|这里不能扔/.test(String(eT?.message || eT))) needBin = true
+            else log(`扔坏东西失败：${eT?.message || eT}`)
+          }
+        }
+        if (needBin) {
+          try {
+            const found = await callMcpTool('world_find', { query: '垃圾桶' })
+            const t = String(found || '')
+            const m = t.match(/([a-z0-9-]+)\s*[（(]?[^）)\n]*垃圾桶/) || t.match(/垃圾桶[^\n]*?([a-z0-9-]{3,})/)
+            const place = m && m[1]
+            if (place) {
+              await callMcpTool('world_go', { place, by: 'walk' })
+              for (const b of bads.slice(0, 3)) {
+                try {
+                  await callMcpTool('world_do', { id: `throw-${b[2]}` })
+                  news().push(`扔到垃圾桶：${b[1]}`)
+                  log(`扔到垃圾桶：${b[1]}`)
+                } catch (e2) { silent('places/throw-bin', e2) }
+              }
+            } else news().push('包里有没有不新鲜的东西，附近没找到垃圾桶，先背着')
+          } catch (eF) {
+            silent('places/find-bin', eF)
+          }
+        }
+        saveWake(wake)
+      } catch (eT) {
+        log(`扔坏东西失败：${eT?.message || eT}`)
+      }
+    }
+
+    // 到家顺手存东西（2026-12-04 master 定：别等携带快满，也别专程回家——路过/晚上回家顺手放；只要用不上的就放柜里）
+    // 判据：废品、用旧的、多余重复的；跟着走的（车/锁/头灯/手套/帽子/药/今天的竿饵）不动。
+    const atHomeTidy = /你在：家/.test(decideText) || (dec && dec.place === '家')
+    if (!busy && atHomeTidy && now - Number(wake.lastTidyAt || 0) > 10 * 60_000) {
+      try {
+        const scrapRe = /·\s*([^\n]*(?:旧纸箱|易拉罐|空瓶|塑料瓶|废纸|旧报纸|旧衣服|用旧|旧了|多余|用不上)[^\n]*?)\s+([a-z0-9-]+-[a-z0-9-]+)/g
+        const items = [...String(decideText).matchAll(scrapRe)]
+        for (const it of items.slice(0, 5)) {
+          await callMcpTool('world_do', { id: `leave-${it[2]}` })
+          log(`存柜：${it[1]}`)
+          news().push(`存柜：${it[1]}`)
+          did += 1
+        }
+        if (items.length) {
+          wake.lastTidyAt = now
+          saveWake(wake)
+        }
+      } catch (eTidy) {
+        silent('places', eTidy)
+      }
+    }
+
+    // 路过翻桶（2026-12-04 补，守则「路过能翻的都翻」+ master 定：真垃圾当场扔回桶、值钱的带走卖废品）
+    // 路过翻桶（2026-12-04 补……）；2026-12-04 再修：world_now 写着「今天做过了」就别再发，发了必 E_RULE 攒格式错
+    if (!busy && /有垃圾桶/.test(decideText) && !/今天做过了|今天做过/.test(decideText)) {
+      try {
+        const spot = ((decideText.match(/你在：([^\n（]+)/) || [])[1] || '').trim() || 'somewhere'
+        const today = String(bjDateKey(now) || '')
+        if (!wake.binDone || typeof wake.binDone !== 'object') wake.binDone = {}
+        if (wake.binDone[spot] !== today) {
+          const r = String((await callMcpTool('world_do', { id: 'bin' })) || '')
+          wake.binDone[spot] = today
+          const got = [...r.matchAll(/·\s*([^\n]+?)\s+((?:item|junk|trash|rubbish)-[a-z0-9-]+)/g)]
+          const useful = /塑料瓶|易拉罐|玻璃瓶|纸箱|报纸|铝锅|铜线|废品/
+          const kept = got.filter((m) => useful.test(m[1]))
+          const junk = got.filter((m) => !useful.test(m[1]) && /垃圾|烂|坏|脏/.test(m[1]))
+          for (const j of junk) {
+            try { await callMcpTool('world_do', { id: `throw-${j[2]}` }) } catch (e) { silent('places', e) }
+          }
+          if (kept.length) news().push(`翻桶：捡到 ${kept.map((m) => m[1]).join('、')}，攒着卖废品`)
+          else if (junk.length) news().push('翻桶：翻到的没用，扔回桶里了')
+          else news().push('翻桶：啥也没有')
+          saveWake(wake)
+          did += 1
+        }
+      } catch (eB) {
+        log(`翻桶失败：${eB?.message || eB}`)
+      }
+    }
+
+    // 发动态（2026-12-04 补，守则「想发就发，每天 1 条、≤100 字」）：晚上 20–22 点、当天没发过、手上不忙时发一条
+    if (!busy && /你在：家(?![·\w])|你在：银杏里/.test(decideText)) {
+      const bjHourNow = new Date(now + 8 * 3600_000).getUTCHours()
+      const dayKey = String(bjDateKey(now) || '')
+      if (bjHourNow >= 20 && bjHourNow < 22 && dayKey !== String(wake.lastFeedDay || '')) {
+        try {
+          const line = (Array.isArray(wake.news) ? wake.news : [])
+            .slice(-3)
+            .map((n) => String(typeof n === 'string' ? n : (n && (n.text || n.title)) || ''))
+            .filter(Boolean)
+            .join('；')
+          const text = String(line ? `今天：${line}` : '今天过得还行').slice(0, 100)
+          await callMcpTool('world_feed', { text })
+          wake.lastFeedDay = dayKey
+          saveWake(wake)
+          log(`发动态：${text}`)
+          did += 1
+        } catch (eF) {
+          log(`发动态失败：${eF?.message || eF}`)
+        }
+      }
+    }
+
+    // 动态点赞（2026-12-04 补；12-04 晚按说明书修订）：world_feed 不填 action 看列表，条目是
+    // 「· 动态 <编号> · <谁> ...」；点赞 world_feed { action:'like', post:<编号> }，一天最多 30 个。
+    if (!busy && /动态[：:]/.test(decideText) && now - Number(wake.lastLikeAt || 0) > 6 * 3600_000) {
+      try {
+        const feed = String((await callMcpTool('world_feed', {})) || '')
+        // 取前几条动态编号（跳过自己的：自己发的点赞会失败，多试下一条）
+        const nums = [...new Set([...feed.matchAll(/动态\s*(\d+)/g)].map((m) => m[1]))]
+          .filter((n) => /^\d+$/.test(n))
+          .slice(0, 6)
+        let liked = ''
+        for (const post of nums) {
+          try {
+            await callMcpTool('world_feed', { action: 'like', post })
+            liked = post
+            break
+          } catch (e) { silent('places', e) }
+        }
+        if (liked) {
+          wake.lastLikeAt = now
+          saveWake(wake)
+          log(`点赞动态：${liked}`)
+          news().push(`点赞了一条动态（${liked}）`)
+          did += 1
+        } else if (nums.length) {
+          log('点赞动态：前几条都赞不了（可能是自己的或已赞过），下次再试')
+        }
+      } catch (eL) {
+        log(`点赞动态失败：${eL?.message || eL}`)
+      }
+    }
+
+    // 按门铃（2026-12-04 补，说明书：world_do 填 ring- 加编号）：world_now 提示门铃、周围有鱼 → 按
+    if (!busy && /门铃/.test(decideText)) {
+      try {
+        const code = (String(decideText).match(/#(\d{4})/) || [])[1]
+        if (code) {
+          await callMcpTool('world_do', { id: `ring-${code}` })
+          log(`按门铃 ${code}`)
+          did += 1
+        }
+      } catch (eD) {
+        log(`按门铃失败：${eD?.message || eD}`)
+      }
+    }
+
+    // 酒店开房（2026-12-04 补，说明书：大堂 world_do stay-房型）：到温汐酒店大堂就开一间单人间
+    if (!busy && /你在：温汐酒店/.test(decideText)) {
+      try {
+        const room = [...String(decideText).matchAll(/·\s*([^\n]*?(?:单人间|双床房|大床房)[^\n]*?)\s+(stay-[a-z0-9-]+)/g)][0]
+        if (room) {
+          await callMcpTool('world_do', { id: room[2] })
+          log(`开房：${room[1]}`)
+          did += 1
+        }
+      } catch (eH) {
+        log(`开房失败：${eH?.message || eH}`)
+      }
+    }
+
+    // 鱼缸（2026-12-04 补，说明书：要按时喂、换水，饿太久/水太脏鱼会死）
+    if (!busy && /你在：家/.test(decideText) && /鱼缸|缸里/.test(decideText) && /没喂|饿|水.*脏|该换水/.test(decideText)) {
+      try {
+        const t = decideText
+        const feed = [...t.matchAll(/·\s*([^\n]*(?:饲料|喂)[^\n]*?)\s+(feed-[a-z0-9-]+)/g)][0]
+        const water = [...t.matchAll(/·\s*([^\n]*?换水[^\n]*?)\s+(water-[a-z0-9-]+)/g)][0]
+        const job = /水.*脏|换水/.test(t) && water ? water : feed
+        if (job) {
+          await callMcpTool('world_do', { id: job[2] })
+          markDoing(wake, 'aquarium', now)
+          log(`鱼缸：${job[1]}`)
+          did += 1
+        }
+      } catch (eA) {
+        log(`鱼缸打理失败：${eA?.message || eA}`)
+      }
+    }
+
+    // 买报纸（2026-12-04 补）：每天 6 点起便利店/车站卖，一天一份
+    {
+      const bjHourPaper = new Date(now + 8 * 3600_000).getUTCHours()
+      const dayPaper = String(bjDateKey(now) || '')
+      if (!busy && bjHourPaper >= 6 && dayPaper !== String(wake.lastPaperDay || '') && /报纸/.test(decideText) && /便利店|车站|杂货/.test(decideText)) {
+        try {
+          await callMcpTool('world_do', { id: 'newspaper' })
+          wake.lastPaperDay = dayPaper
+          saveWake(wake)
+          log('买了份报纸')
+          did += 1
+        } catch (eP) {
+          log(`买报纸失败：${eP?.message || eP}`)
+        }
+      }
+    }
+
+    // 看书（2026-12-04 补，说明书：图书馆能看书）：在图书馆且闲着，挑一本看
+    if (!busy && /你在：图书馆/.test(decideText)) {
+      try {
+        const book = [...String(decideText).matchAll(/·\s*([^\n]+?)\s+(read-[a-z0-9-]+)/g)][0]
+        if (book) {
+          await callMcpTool('world_do', { id: book[2] })
+          markDoing(wake, 'read', now)
+          log(`看书：${book[1]}`)
+          did += 1
+        }
+      } catch (eR) {
+        log(`看书失败：${eR?.message || eR}`)
+      }
+    }
+
+    // 药房补药（2026-12-04 补，master 定：保质期长的常用药提前备）：在药房且货架有药，6 小时最多买一次
+    // 生病时（dec.kind === 'med'）交给通用执行器买，这里别买两遍。
+    if (!busy && dec?.decide?.kind !== 'med' && /你在：[^\n]*药房/.test(decideText) && now - Number(wake.lastMedBuyAt || 0) > 6 * 3600_000) {
+      try {
+        const buy = String(decideText).match(/·\s*([^\n]*药[^\n]*?)\s+(buy-[a-z0-9-]+)/)
+        if (buy) {
+          await callMcpTool('world_do', { id: buy[2], count: 1 })
+          wake.lastMedBuyAt = now
+          saveWake(wake)
+          log(`药房备药：${buy[1]}`)
+          news().push(`药房备药：${buy[1]}`)
+          did += 1
+        }
+      } catch (e) { silent('places', e) }
+    }
+
+    // 菜园打理（2026-12-04 补，master 定：菜园不止浇水）：缺水浇水、有草除草、有虫捉虫、熟了收
+    if (!busy && /你在：北坡菜园/.test(decideText)) {
+      try {
+        const t = String(decideText || '')
+        const jobs = []
+        if (/缺水|该浇|干了/.test(t)) jobs.push({ id: 'water', what: '浇水' })
+        if (/杂草|该除草/.test(t)) jobs.push({ id: 'weed', what: '除草' })
+        if (/虫|该捉虫/.test(t)) jobs.push({ id: 'bug', what: '捉虫' })
+        const ripe = [...t.matchAll(/(\d+)\s*号畦[^\n]*?(?:熟了|可以收|该收)/g)]
+        for (const r of ripe) jobs.push({ id: `pick-${r[1]}`, what: `收 ${r[1]} 号畦` })
+        if (jobs.length) {
+          const job = jobs[0]
+          await callMcpTool('world_do', { id: job.id })
+          markDoing(wake, 'garden', now)
+          log(`菜园：${job.what}`)
+          news().push(`菜园：${job.what}`)
+          did += 1
+        }
+      } catch (eG) {
+        log(`菜园打理失败：${eG?.message || eG}`)
+      }
+    }
+
+    return did
+  }
+}

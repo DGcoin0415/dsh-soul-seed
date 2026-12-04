@@ -4,6 +4,7 @@ import { appendLine } from './atomic.mjs'
 import { CHECKS, runTargets } from './checks.mjs'
 import { paths, fmtTime, writeState } from './config.mjs'
 import { headline, summarize, writeReport } from './report.mjs'
+import { pushSelfCheck } from './push.mjs'
 
 let busy = false
 
@@ -18,8 +19,9 @@ export function isBusy() {
  * @param {boolean} o.fix         只有 bom 认这个
  * @param {'手动'|'定时'} o.trigger
  * @param {string|null} o.boundaryDay  定时轮次的日期 key（写 state 用；手动传 null 不占名额）
+ * @param {boolean} [o.notify=true]  跑完是否推一条摘要（false = 只写文件，不推）
  */
-export async function runSelfCheck({ dir, targets, fix = false, trigger = '手动', boundaryDay = null }) {
+export async function runSelfCheck({ dir, targets, fix = false, trigger = '手动', boundaryDay = null, notify = true }) {
   if (busy) {
     return { busy: true, ok: false, results: [], text: '已经有一轮自检在跑，等它跑完再看。' }
   }
@@ -61,6 +63,16 @@ export async function runSelfCheck({ dir, targets, fix = false, trigger = '手�
 
     if (boundaryDay) writeState(dir, { lastDay: boundaryDay, ok, report: p.report })
 
+    // 跑完推一条一句话摘要到 master 微信（走 dsh-notify 已有通道；失败只记 push.log，不影响结论）
+    let push = { ok: false, channel: '', reason: '没推', text: '', file: '' }
+    if (notify !== false) {
+      try {
+        push = await pushSelfCheck({ dir, results, at })
+      } catch (err) {
+        push = { ok: false, channel: '', reason: err && err.message ? err.message : String(err), text: '', file: '' }
+      }
+    }
+
     return {
       busy: false,
       ok,
@@ -71,6 +83,7 @@ export async function runSelfCheck({ dir, targets, fix = false, trigger = '手�
       history: p.history,
       text: summarize(results, { trigger, scope, elapsedMs }),
       headline: headline(results),
+      push,
     }
   } finally {
     busy = false

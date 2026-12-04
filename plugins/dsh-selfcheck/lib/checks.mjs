@@ -15,6 +15,12 @@ export const RUN_TIMEOUT = 10 * 60 * 1000
 
 export const CHECKS = [
   {
+    target: 'plugins',
+    script: 'scan-plugins.mjs',
+    desc: '插件巡检',
+    note: '注册清单/入口语法/日志报错/今日裁剪',
+  },
+  {
     target: 'scan',
     script: 'scan-self.mjs',
     desc: '家底实况',

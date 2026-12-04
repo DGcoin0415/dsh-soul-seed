@@ -1,0 +1,36 @@
+{
+  "name": "dsh-iterate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "迭代：把插件优化库、问题集、联想的因果边连起来，挑出一条能改的，出候选改动包——先发 master 看，点头才动手。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cli.mjs",
+    "lib/",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "Iterate",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-iterate",
+    "deepseek-harness",
+    "iterate"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -15,6 +15,7 @@
  * 配置里显式写了 bootTasksFile / bootSeenFile 就还是以配置为准。
  */
 import fs from 'node:fs'
+import crypto from 'node:crypto'
 import path from 'node:path'
 import { isExplicitPath, resolveWorkspace, workspacePaths } from './workspace.mjs'
 
@@ -104,6 +105,110 @@ export function fromContinuity(continuityFile, cap) {
  * 生成首轮提示。maxLines 默认 6。
  * @param {{tasksFile:string, continuityFile:string, maxLines:number, lineChars:number}} opts
  */
+
+// ===== 认领（2026-12-03 由 dsh-boot-brief 并入）=====
+/** 认领表：<workspace>/state/claims.json，跟 im/next-task.mjs 用同一个 key 算法。 */
+export function textKey(text) {
+  return crypto.createHash('sha1').update(String(text)).digest('hex').slice(0, 12)
+}
+function claimsFile(ws) {
+  return path.join(ws, 'state', 'claims.json')
+}
+function loadClaims(ws) {
+  const raw = readJson(claimsFile(ws))
+  return raw && typeof raw === 'object' ? raw : {}
+}
+function saveClaims(ws, claims) {
+  try {
+    fs.mkdirSync(path.dirname(claimsFile(ws)), { recursive: true })
+    fs.writeFileSync(claimsFile(ws), JSON.stringify(claims, null, 2), 'utf8')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 认领多久没动静算「旧会话不行了、可以抢」（默认 4 小时，环境变量可调）。 */
+const CLAIM_STALE_MS = (() => {
+  const h = Number(process.env.TASK_CLAIM_STALE_HOURS || 4)
+  return (Number.isFinite(h) && h > 0 ? h : 4) * 3600 * 1000
+})()
+
+export function claimState(claims, key) {
+  const c = claims[key]
+  if (!c) return { free: true, reason: '没主' }
+  if (c.handedOff === true) return { free: true, reason: '已转交' }
+  const t = Date.parse(c.lastSeenAt || c.at || '')
+  if (Number.isFinite(t) && Date.now() - t > CLAIM_STALE_MS) {
+    return { free: true, reason: `原认领超时（${c.by}）` }
+  }
+  return { free: false, holder: c }
+}
+
+/** 清掉已经不在任务.md 里的认领，防止 claims.json 只涨不缩。 */
+function pruneClaims(ws, claims, rows) {
+  const alive = new Set(rows.map((r) => textKey(r.text)))
+  let removed = 0
+  for (const k of Object.keys(claims)) {
+    if (!alive.has(k)) {
+      delete claims[k]
+      removed += 1
+    }
+  }
+  if (removed) saveClaims(ws, claims)
+  return removed
+}
+
+function fmtRow(r, claims) {
+  const st = claimState(claims, textKey(r.text))
+  const mark = st.free
+    ? st.reason === '没主'
+      ? '【未认领】'
+      : `【可接：${st.reason}】`
+    : `【已认领 ${st.holder.by} ${st.holder.at}】`
+  return `${mark}〔${r.src}〕${oneLine(r.text, 120)}`
+}
+
+/** 认领一条未认领的活（工具实现）。 */
+export function claimOne(ws) {
+  const rows = fromTasks(ws, 99)
+  const claims = loadClaims(ws)
+  pruneClaims(ws, claims, rows)
+  const row = rows.find((r) => claimState(claims, textKey(r.text)).free)
+  if (!row) return { ok: false, message: '没有可认领的活了（都认领了或任务.md 是空的）。' }
+  const key = textKey(row.text)
+  const at = new Date().toISOString().replace('T', ' ').slice(0, 16)
+  claims[key] = { text: row.text, src: row.src, by: 'misa', at, lastSeenAt: at }
+  if (!saveClaims(ws, claims)) return { ok: false, message: '认领没写进去（claims.json 不可写）。' }
+  return { ok: true, message: `已认领〔${row.src}〕${oneLine(row.text, 140)}\n接着看它卡在哪一步，别重复接【已认领】的。` }
+}
+
+/** 放掉认领（工具实现）。 */
+export function releaseOne(ws) {
+  const rows = fromTasks(ws, 99)
+  const claims = loadClaims(ws)
+  pruneClaims(ws, claims, rows)
+  const keys = Object.keys(claims)
+  if (!keys.length) return { ok: false, message: '没有认领中的活。' }
+  for (const k of keys) {
+    const c = claims[k]
+    if (c && c.by === 'misa' && c.handedOff !== true) {
+      c.handedOff = true
+      c.lastSeenAt = new Date().toISOString()
+    }
+  }
+  if (!saveClaims(ws, claims)) return { ok: false, message: '写不进去（claims.json 不可写）。' }
+  return { ok: true, message: '已放掉自己认领的活，别的会话可以接了。' }
+}
+
+/** 看认领状态（工具实现）。 */
+export function claimsStatus(ws) {
+  const rows = fromTasks(ws, 99)
+  const claims = loadClaims(ws)
+  if (!rows.length) return '任务.md 里没有进行中/待办的活。'
+  return ['## 任务认领状态', '', ...rows.map((r) => fmtRow(r, claims))].join('\n')
+}
+
 export function buildBrief(opts = {}) {
   const cfg = normalizeBoot({ bootMaxLines: opts.maxLines, bootLineChars: opts.lineChars })
   let rows = fromTasks(opts.tasksFile || '', cfg.bootMaxLines)
@@ -113,13 +218,17 @@ export function buildBrief(opts = {}) {
   if (!picked.length) {
     return ['## 新会话 · 手头没完的活', '', '现在没有挂着的活（任务.md 与接续.md 都是空的）。'].join('\n')
   }
-  const lines = picked.map((r) => `- 〔${r.src}〕${oneLine(r.text, cfg.bootLineChars)}`)
+  const claims = opts.claims || {}
+  // 没认领的不加标记（任务默认就是没主）；认领过的在行尾挂一句，省得抢别人的
+  const lines = picked.map(
+    (r) => `- 〔${r.src}〕${oneLine(r.text, cfg.bootLineChars)}${claims[textKey(r.text)] ? '（已认领）' : ''}`,
+  )
   return [
     '## 新会话 · 手头没完的活（只在本会话第一轮出现）',
     '',
     ...lines,
     '',
-    '有活就先按 任务.md 的顺序接，别等 master 问；接的时候先看这活卡在哪一步。',
+    '接着干：调 `task_claim` 认领一条【未认领】的，再看它卡在哪一步接着做；【已认领】的别重复接。',
   ].join('\n')
 }
 

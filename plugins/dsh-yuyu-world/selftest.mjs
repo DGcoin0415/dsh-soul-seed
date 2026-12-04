@@ -14,6 +14,7 @@ import {
   plannerHealth,
   normalizeConfig,
 } from './planner.js'
+import { fnv1a, fingerprintOf, filterFresh, backlogHint } from './lib/wake-policy.mjs'
 
 const results = []
 function test(name, fn) {
@@ -304,6 +305,39 @@ await testAsync('autoRecast 弱校验：睡着/在干别的跳过，拿不到状
   })
   assert.equal(r.action, 'state-skip')
   assert.equal(called, 0)
+})
+
+// 唤醒策略（2026-12-03 并入 fishworld-reminder 的三条设计）
+// 2026-12-04 改：指纹加入正文（数字归一化），同一句重复推只算一条；不同正文/不同人才算新事件。
+test('wake-policy 指纹：同天同人同正文相等（不同分钟不重复），正文或人变化才不等', () => {
+  const a = { kind: 'talk', time: '15:52', t: Date.UTC(2026, 11, 3, 7, 52), from: '小汐#7116', text: '穿衣巡检：外面热，脱一层' }
+  const b = { ...a }
+  const c = { ...a, time: '15:53', t: Date.UTC(2026, 11, 3, 7, 53) }
+  const d = { ...a, from: '另一个人#1' }
+  const e = { ...a, text: '穿衣巡检：外面冷，加一件' }
+  assert.equal(fingerprintOf(a), fingerprintOf(b))
+  assert.equal(fingerprintOf(a), fingerprintOf(c))
+  assert.notEqual(fingerprintOf(a), fingerprintOf(d))
+  assert.notEqual(fingerprintOf(a), fingerprintOf(e))
+})
+
+test('wake-policy 指纹不随正文变长而变（累计快照不重复叫）', () => {
+  const base = { kind: 'talk', time: '16:00', t: Date.UTC(2026, 11, 3, 8, 0), from: '小鲸#7794' }
+  assert.equal(fingerprintOf({ ...base, text: '说了 17 句话' }), fingerprintOf({ ...base, text: '说了 18 句话' }))
+})
+
+test('wake-policy filterFresh：seen 挡住重推，同批重复只留一条', () => {
+  const item = { kind: 'work', time: '16:27', t: Date.UTC(2026, 11, 3, 8, 27), text: '班上来活了' }
+  const first = filterFresh([item, item], new Set())
+  assert.equal(first.fresh.length, 1)
+  const second = filterFresh([item], first.seen)
+  assert.equal(second.fresh.length, 0)
+  assert.equal(fnv1a('abc'), fnv1a('abc'))
+})
+
+test('wake-policy backlogHint：额度到顶有提示，0 条不提示', () => {
+  assert.match(backlogHint(3), /3 条攒着/)
+  assert.equal(backlogHint(0), '')
 })
 
 const failed = results.filter((r) => !r.ok)

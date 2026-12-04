@@ -1,4 +1,4 @@
-﻿# dsh-slim-context bundle patch（四合一）
+# dsh-slim-context bundle patch（四合一）
 # 上下文管家唯一配置处：裁剪 / 测量 / 交接 / 首轮注入 / 告警的开关和阈值都在这。
 # 每个 enableXxx 都能单独改 false 关掉，关掉一个不影响别的模块。
 #
@@ -39,6 +39,30 @@
         pressureTargetPct: 40     # 一次压到 35% 左右就停（折算实际可用输入约 53%）；低于 35% 不反复压
         digestChars: 200          # 被压的工具输出留前多少字（带一行说明）
         keepSystem: true          # system 提示词 + 每轮注入块（根页/规矩/记忆）全留
+        # 旧系统提示副本（2026-12-04 master 定）：DSH 的 systemPromptUpdate=in-history，
+        # 系统提示一有变化就往历史里追加一条 system/message，一轮一份 ~2.5 万字（≈1.2 万 token），
+        # 旧的不掉。2026-12-04 查实：一条会话攒了 177 份 / 130 万 token。这里每轮只留最新 1 条，
+        # 其余原位换成一行指针（内容每轮重新拼，不用归档）。
+        systemCopyPrune: true
+        systemCopyKeep: 1
+        systemCopyPruneMax: 12    # 一次最多收 12 条；老会话攒了几百份时每轮收一批，几轮追平
+        # 压不动时的重试（2026-12-04 master 定）：压完没落回起裁线，最多再重试 3 次；
+        # 还压不动就停手（每压一次都动前缀、缓存全废，不能每轮都压），
+        # 等占用再涨 10 个点再给一轮，免得一路涨到超窗。
+        retryLimit: 3
+        retryResetDelta: 10
+        # 压前算账（2026-12-04 master 定；08:05 放宽）：压一刀会把被压位置往后的历史前缀作废、下一发全价重算。
+        # 省下的字数不够赔重算的 paybackRounds 倍就先不压；占用过 75% 是硬顶，照压。
+        # 2026-12-04 08:05 master 定「放宽点，省得压不了」：回本期 3→10（原来省 9 万赔 75 万永远不压），
+        # 硬顶 85→75（跟 forceTrimTargetPct 对齐，到 75% 不再算账、直接压）。
+        costGate: true
+        costGatePaybackRounds: 10
+        costGateForcePct: 75
+        # 被迫压时（过 75%）别一刀回到 40：只压到 forceTrimTargetPct=75，且从靠后的
+        # 工具输出开始挑——缓存从第一个被压位置往后全作废，越靠后、腾得越少，命中率掉得越少。
+        # 「腾多少」按精度账本的真省/估省中位倍数折算，免得估偏多压。
+        forceTrimTargetPct: 75
+        forcePreferLatest: true
         keepRecentTurns: true     # mode=turns 时的硬保底：最近 K 轮不许被字数规则砍
         recentTurns: 40
         maxChars: 0               # 默认 0 = 关。只在 mode=turns 下当旧式的固定字数预算

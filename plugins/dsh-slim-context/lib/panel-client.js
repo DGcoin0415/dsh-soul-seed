@@ -26,6 +26,27 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__ && typeof window.__
       const STATS_PATHS = ['api/slim-panel/stats', '/api/slim-panel/stats']
       const POLL_MS = 5000
 
+      /** 尽量拿「当前会话 id」：拿不到就返回空，退回服务端自己猜。 */
+      function currentSessionId() {
+        try {
+          const boot = window.__DSH_BOOT__
+          if (boot && typeof boot === 'object') {
+            const cand =
+              boot.sessionId ||
+              (boot.session && (boot.session.id || boot.session.sessionId)) ||
+              (boot.state && boot.state.sessionId) ||
+              boot.initialSessionId
+            if (cand) return String(cand)
+          }
+          const hash = String(window.location && window.location.hash || '')
+          const mh = hash.match(/session[-/]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
+          if (mh) return mh[1]
+          const q = new URLSearchParams(String(window.location && window.location.search || '')).get('session')
+          if (q) return q
+        } catch (err) {}
+        return ''
+      }
+
       function fmtTokens(v) {
         const n = Number(v)
         if (!Number.isFinite(n) || n < 0) return '--'
@@ -46,15 +67,27 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__ && typeof window.__
         return String(Math.floor(n))
       }
 
+      function fmtSigned(v) {
+        const n = Number(v)
+        if (!Number.isFinite(n)) return '--'
+        const r = Math.round(n * 10) / 10
+        return (r > 0 ? '+' : '') + r
+      }
+
       function useStats() {
         const [stats, setStats] = React.useState(null)
         React.useEffect(function () {
           let alive = true
           let timer = null
           const load = async function () {
+            const sid = currentSessionId()
             for (let i = 0; i < STATS_PATHS.length; i += 1) {
               try {
-                const res = await fetch(STATS_PATHS[i], { cache: 'no-store' })
+                const base = STATS_PATHS[i]
+                const url = sid
+                  ? base + (base.indexOf('?') >= 0 ? '&' : '?') + 'session=' + encodeURIComponent(sid)
+                  : base
+                const res = await fetch(url, { cache: 'no-store' })
                 if (!res || !res.ok) continue
                 const data = await res.json()
                 if (alive && data && typeof data === 'object') setStats(data)
@@ -101,14 +134,27 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__ && typeof window.__
         const dim = { opacity: 0.75 }
         return React.createElement(
           'div',
-          { style: wrap, title: 'slim-context 面板：已省 token / 缓存命中率 / 原文恢复次数' },
+          { style: wrap, title: 'slim-context 面板（只看当前会话）：已省 token / 估算误差 / 缓存命中率 / 原文恢复次数' },
           React.createElement('span', { style: Object.assign({}, item, dim) }, 'slim'),
           React.createElement(
             'span',
-            { style: item },
+            {
+              style: item,
+              title: stats && stats.sessionSuffix
+                ? '会话 ' + stats.sessionSuffix + '：本会话累计省下的 token'
+                : '本会话累计省下的 token',
+            },
             '已省 ',
             React.createElement('b', { style: num }, fmtTokens(stats && stats.savedTokens)),
             ' tok'
+          ),
+          React.createElement(
+            'span',
+            { style: item, title: '估算的裁后百分比和真实值差多少点：正数=实际比估算高' },
+            '误差 ',
+            React.createElement('b', { style: num }, fmtSigned(stats && stats.accuracy && stats.accuracy.lastErr != null ? stats.accuracy.lastErr : (stats && stats.accuracy && stats.accuracy.meanErr))),
+            ' 点',
+            React.createElement('span', { style: dim }, stats && stats.accuracy && stats.accuracy.samples ? '（' + stats.accuracy.samples + '）' : '')
           ),
           React.createElement(
             'span',

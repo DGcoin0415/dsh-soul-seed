@@ -326,9 +326,29 @@ eq('兜底 · 只要腾一点就只压一条', one.prune.length, 1)
 const small = pruneToolMessage(toolResult(1, '短输出'), 200)
 eq('兜底 · 小工具输出不动', small, null)
 const prunedOne = pruneToolMessage(toolResult(1, BIG_TOOL), 200)
-check('兜底 · 压完留前 200 字', prunedOne.content[0].text.startsWith('工'.repeat(200)))
+check('兜底 · 压完留头 + 留尾（2026-12-03 改）', prunedOne.content[0].text.startsWith('工'.repeat(130)) && prunedOne.content[0].text.endsWith('工'.repeat(70)))
 check('兜底 · 压完带说明（含原字数）', prunedOne.content[0].text.includes('兜底压缩') && prunedOne.content[0].text.includes('40000'))
 check('兜底 · 压完确实变小', prunedOne.charsAfter < prunedOne.charsBefore / 10, `${prunedOne.charsAfter} vs ${prunedOne.charsBefore}`)
+
+// 分类无损压缩（2026-12-03）：回执 / 报错 / 日志 各有专用压法，比一刀切留 200 字压得多
+const receiptText = '文件已保存到 D:\\tmp\\a.txt\n完成。\n' + 'x'.repeat(1200)
+const rReceipt = pruneToolMessage(toolResult(1, receiptText), 200, { classify: true })
+check('分类 · 回执被认出来', rReceipt?.kind === 'receipt', String(rReceipt?.kind))
+check('分类 · 回执压掉一半以上', rReceipt && rReceipt.charsAfter < rReceipt.charsBefore * 0.5, `${rReceipt?.charsAfter} vs ${rReceipt?.charsBefore}`)
+const errLines = []
+for (let i = 0; i < 80; i += 1) errLines.push(i === 55 ? 'Error: ENOENT: no such file' : `普通行 ${i}`)
+const rErr = pruneToolMessage(toolResult(2, errLines.join('\n')), 200, { classify: true })
+check('分类 · 报错被认出来', rErr?.kind === 'error', String(rErr?.kind))
+check('分类 · 报错留住了错误行', rErr?.content[0].text.includes('ENOENT'), '错误行丢了')
+check('分类 · 报错压掉六成以上', rErr && rErr.charsAfter < rErr.charsBefore * 0.4, `${rErr?.charsAfter} vs ${rErr?.charsBefore}`)
+const logLines = []
+for (let i = 0; i < 150; i += 1) logLines.push(`[08:40:${String(i % 60).padStart(2, '0')}] 处理第 ${i} 项`)
+const rLog = pruneToolMessage(toolResult(3, logLines.join('\n')), 200, { classify: true })
+check('分类 · 日志被认出来', rLog?.kind === 'log', String(rLog?.kind))
+check('分类 · 日志留下头尾', rLog?.content[0].text.startsWith('[08:40:00] 处理第 0 项') && rLog?.content[0].text.includes('处理第 149 项'), '头尾没留住')
+check('分类 · 日志压掉八成以上', rLog && rLog.charsAfter < rLog.charsBefore * 0.2, `${rLog?.charsAfter} vs ${rLog?.charsBefore}`)
+const rOff = pruneToolMessage(toolResult(4, logLines.join('\n')), 200, { classify: false })
+check('分类 · 关掉开关就走老路', rOff && rOff.kind === undefined && rOff.content[0].text.startsWith('[08:40:00]'), String(rOff?.kind))
 
 
 console.log('\n=== 5d. 测量 · tokenMeter / projections / usage / 会话文件 ===')
@@ -601,7 +621,7 @@ const asm = apply(asmCtx.ctx, {
   alarmBootScan: false,
   archiveDir: path.join(tmpAsm, 'archive'),
 })
-eq('装配 · 默认挂十一项（六块模块 + 记忆页守卫生 + 安全写入口 + 会话面板 + 老会话归档 + 溢出抢救，告警关）', Object.keys(asm.modules).sort(), ['appender', 'boot', 'foldRounds', 'handoff', 'idle', 'memGuard', 'meter', 'overflow', 'panel', 'sessionPrune', 'trim'])
+eq('装配 · 默认挂十一项（六块模块 + 记忆页守卫生 + 安全写入口 + 会话面板 + 老会话归档 + 溢出抢救，告警关；入口压缩暂摘）', Object.keys(asm.modules).sort(), ['appender', 'boot', 'foldRounds', 'handoff', 'idle', 'memGuard', 'meter', 'overflow', 'panel', 'sessionPrune', 'trim'])
 eq('装配 · 默认不挂告警', Boolean(asm.modules.alarm), false)
 
 const asmSession = makeSurfaceSession(bigConversation(24, 40000), 'session-asm-1')

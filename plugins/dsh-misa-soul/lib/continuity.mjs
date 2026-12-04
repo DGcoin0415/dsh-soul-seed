@@ -99,6 +99,17 @@ export function startContinuityLoop({ home = soulDir(), hours, log = () => {}, o
         runScript(nodeRef.exe, nodeRef.env, auditScript, '轨道审计', log, () => {
           writeLast(Date.now())
           log(`接续整理完成（${why}）`)
+          // 落盘边（2026-12-03 补）：接续整理写进 shared/接续.md，记一条因果边供联想
+          void import('../../../lib/causal-client.mjs')
+            .then(({ recordEdge }) =>
+              recordEdge({
+                cause: `接续整理（${why}）`,
+                effect: '写进 shared/接续.md（落盘）',
+                tags: ['接续', '落盘', '记忆'],
+                source: 'misa-soul:continuity',
+              }),
+            )
+            .catch(() => {})
           running = false
         })
       })

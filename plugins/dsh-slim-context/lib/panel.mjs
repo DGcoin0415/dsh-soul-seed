@@ -17,6 +17,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { decodeZstdFrames } from './meter.mjs'
+import { calibration } from './accuracy.mjs'
 
 export const PANEL_DEFAULTS = {
   charsPerToken: 1.6,
@@ -45,6 +46,26 @@ export function savedTokensFromChars(chars, cfg = {}) {
   const n = Number(chars || 0)
   if (!Number.isFinite(n) || n <= 0) return 0
   return Math.round(n / ratio)
+}
+
+/**
+ * 只算「当前会话」那几刀的字数（2026-12-04 master 定：面板别拿全历史累计冒充）。
+ * 日志行尾巴带「· 会话 <8 位短 id>」；按短 id 过滤，对不上就不算。
+ */
+export function parseSavedCharsBySession(logText, sessionSuffix) {
+  const suffix = String(sessionSuffix || '').toLowerCase()
+  if (!suffix) return 0
+  let sum = 0
+  for (const line of String(logText || '').split(/\r?\n/)) {
+    if (!line || !line.includes('腾出')) continue
+    const m = line.match(/腾出\s*约?\s*(\d+)\s*字/)
+    if (!m) continue
+    const sm = line.match(/会话\s+([0-9a-f]{6,40})\b/i)
+    if (!sm) continue
+    if (!sm[1].toLowerCase().endsWith(suffix)) continue
+    sum += Number(m[1]) || 0
+  }
+  return sum
 }
 
 /**
@@ -102,6 +123,38 @@ export function bumpRetrieves(file) {
   } catch {
     return prev
   }
+}
+
+/** 在 sessions 根下按 8 位短 id 找会话文件（目录名含该短号即可）。 */
+export function findSessionFileBySuffix(sessionsRoot, suffix) {
+  const root = String(sessionsRoot || '')
+  const want = String(suffix || '').toLowerCase()
+  if (!root || !want) return ''
+  let groups = []
+  try {
+    groups = fs.readdirSync(root, { withFileTypes: true })
+  } catch {
+    return ''
+  }
+  for (const g of groups) {
+    if (!g.isDirectory()) continue
+    const gdir = path.join(root, g.name)
+    let subs = []
+    try {
+      subs = fs.readdirSync(gdir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const s of subs) {
+      if (!s.isDirectory()) continue
+      if (!s.name.toLowerCase().includes(want)) continue
+      const file = path.join(gdir, s.name, 'session.v4.jsonl.zstd')
+      try {
+        if (fs.statSync(file).isFile()) return file
+      } catch {}
+    }
+  }
+  return ''
 }
 
 /** 从解压后的 jsonl 文本里取 assistant/message 的 usage 列表（按出现顺序）。 */
@@ -242,22 +295,48 @@ export function retrieveFromDropped(archiveDir, sessionId, seq) {
   return { error: `没找到 session=${want} seq=${wantedSeq} 的原文` }
 }
 
-/** 汇总三个数，每一项单独兜底。 */
-export function collectStats(cfg = {}) {
+/** 汇总三个数，每一项单独兜底。wantSession 优先（前端带 ?session= 时按它算）。 */
+export function collectStats(cfg = {}, wantSession = '') {
   const archiveDir = cfg.archiveDir || ''
+  // 面板只报「当前会话」：前端传了会话 id 就用它；没传才退回「最近改过的会话文件」。
+  const root = cfg.sessionsRoot || path.join(os.homedir(), '.dsh', 'sessions')
+  const want = String(wantSession || '').trim().toLowerCase().replace(/^session-/, '').slice(0, 8)
+  const latestFile = (() => {
+    try {
+      if (want) {
+        const hit = findSessionFileBySuffix(root, want)
+        if (hit) return hit
+      }
+      return latestSessionFile(root)
+    } catch {
+      return ''
+    }
+  })()
+  const sessionSuffix = (() => {
+    if (want) return want
+    if (!latestFile) return ''
+    const name = path.basename(path.dirname(latestFile)).replace(/^session-/, '')
+    return name.slice(0, 8).toLowerCase()
+  })()
   const savedTokens = (() => {
     try {
       const log = fs.readFileSync(path.join(archiveDir, 'slim-context.log'), 'utf8')
-      return savedTokensFromChars(parseSavedChars(log), cfg)
+      const chars = parseSavedCharsBySession(log, sessionSuffix)
+      return savedTokensFromChars(chars, cfg)
+    } catch {
+      return null
+    }
+  })()
+  const accuracy = (() => {
+    try {
+      return calibration(archiveDir, sessionSuffix)
     } catch {
       return null
     }
   })()
   const hitRate = (() => {
     try {
-      const root = cfg.sessionsRoot || path.join(os.homedir(), '.dsh', 'sessions')
-      const file = latestSessionFile(root)
-      const usages = readUsagesFromSession(file)
+      const usages = readUsagesFromSession(latestFile)
       return parseHitRate(usages, cfg)
     } catch {
       return null
@@ -270,7 +349,25 @@ export function collectStats(cfg = {}) {
       return null
     }
   })()
-  return { savedTokens, hitRate, retrieves }
+  // 轮数/步数：从宿主会话投影缓存里读（DSH 自己记的 sessionStats），只读一份，不改它。
+  const counts = (() => {
+    try {
+      if (!sessionSuffix) return null
+      const dir = cfg.projcacheDir || path.join(os.homedir(), '.dsh', 'storages', 'session_projcache', 'sessions')
+      const name = fs.readdirSync(dir).find((n) => n.toLowerCase().includes(sessionSuffix))
+      if (!name) return null
+      const o = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))
+      const v = o && o.record && o.record.rows && o.record.rows.sessionStats && o.record.rows.sessionStats.val
+      if (!v) return null
+      const turns = Number(v.turns)
+      const steps = Number(v.steps)
+      if (!Number.isFinite(turns) || !Number.isFinite(steps)) return null
+      return { turns, steps }
+    } catch {
+      return null
+    }
+  })()
+  return { savedTokens, sessionSuffix, accuracy, hitRate, retrieves, counts }
 }
 
 function sendJson(res, status, payload) {
@@ -296,7 +393,12 @@ export function installPanel(ctx, cfg = {}) {
         sendJson(res, 405, { ok: false, error: 'GET only' })
         return
       }
-      sendJson(res, 200, collectStats(cfg))
+      let want = ''
+      try {
+        const u = new URL(String((req && req.url) || '/'), 'http://127.0.0.1')
+        want = u.searchParams.get('session') || ''
+      } catch {}
+      sendJson(res, 200, collectStats(cfg, want))
     } catch (error) {
       sendJson(res, 500, { ok: false, error: String(error && error.message ? error.message : error) })
     }
@@ -362,4 +464,4 @@ export function installPanel(ctx, cfg = {}) {
   return panel
 }
 
-export default { parseSavedChars, savedTokensFromChars, parseHitRate, parseRetrieves, collectStats, installPanel }
+export default { parseSavedChars, parseSavedCharsBySession, savedTokensFromChars, parseHitRate, parseRetrieves, collectStats, installPanel, findSessionFileBySuffix, latestSessionFile }

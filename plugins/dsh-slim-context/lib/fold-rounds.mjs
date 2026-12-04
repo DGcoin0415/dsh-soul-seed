@@ -53,14 +53,18 @@ import { extractCausalPairs } from './causal-tags.mjs'
 /** 全部配置缺省值（装配层不传也能跑）。 */
 export const FOLD_ROUNDS_DEFAULTS = {
   enabled: true,
-  foldTriggerPct: 70,       // 正文占用 ≥ 这个百分比才折叠
-  foldTargetPct: 40,        // 兼容旧配置：一次折到这个百分比以下就停
-  foldKeepOldestPct: 40,    // 折完只留最新 40% 正文，旧边折掉 60%
+  // 2026-12-04 master 定：触发线 70→78、收手线 40→55。
+  // 依据：精确裁剪审计（473 条）里 70% 线折得狠（96 万→36 万字节），75% 线折不动（只省 4 万）——
+  // 到 75% 老轮次基本折光，再往上只剩平台 compact/换会话。所以触发定 78，不再往 88 拉。
+  // 收手 55 比原来 40 轻，缓存不用每次都从头攒。
+  foldTriggerPct: 78,       // 正文占用 ≥ 这个百分比才折叠
+  foldTargetPct: 55,        // 兼容旧配置：一次折到这个百分比以下就停
+  foldKeepOldestPct: 55,    // 折完只留最新 55% 正文，旧边折掉 45%
   keepRecentRounds: 8,      // 永远保留最近 N 轮完整对话
   foldMaxRounds: 8,         // 一次最多折几轮（防止一口气砍光）
   foldMaxSentences: 8,      // 每轮最多保留几句关键句
   foldCardMaxChars: 600,    // 折叠卡片正文上限
-  foldAbsolutePct: 72,      // 平台压不动的绝对线：到这儿即使没见过平台压缩也折叠
+  foldAbsolutePct: 85,      // 平台压不动的绝对线：到这儿即使没见过平台压缩也折叠
   allowModelSummary: false, // 默认不调模型（不花钱）
   archiveDir: '',           // 空 = 走 cfg.archiveDir / ~/.dsh/slim-context
   foldArchiveSubdir: 'folds', // 归档子目录（沿用 archive.mjs 的日期分法）

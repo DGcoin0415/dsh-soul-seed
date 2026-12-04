@@ -26,15 +26,18 @@ import { TRIM_DEFAULTS, installTrim, makePlaceholderMessage } from './lib/trim.m
 import { installSafeAppend } from './lib/safe-append.mjs'
 import { METER_DEFAULTS, createMeter } from './lib/meter.mjs'
 import { HANDOFF_DEFAULTS, installHandoff, buildHandoffText } from './lib/handoff.mjs'
+import { recordHeartbeat } from '../_shared/inject-heartbeat.mjs'
 import { FOLD_DEFAULTS, appendFoldNode, searchFolds, healthFold } from './lib/folds.mjs'
 import {
   FOLD_ROUNDS_DEFAULTS, normalizeFoldRounds, planFoldRounds, installFoldRounds,
   renderArchiveDoc, renderCard, writeFoldArchive, healthFoldRounds,
 } from './lib/fold-rounds.mjs'
-import { BOOT_DEFAULTS, installBoot, buildBrief } from './lib/boot.mjs'
+import { BOOT_DEFAULTS, installBoot, buildBrief, claimOne, releaseOne, claimsStatus } from './lib/boot.mjs'
+import { FINGERPRINT_DEFAULTS, fingerprintFile, buildFingerprintCard } from './lib/fingerprint.mjs'
 import { ALARM_DEFAULTS, installAlarm, alarmPaths } from './lib/alarm.mjs'
 import { installSessionPrune } from './lib/session-prune.mjs'
 import { installOverflowRescue } from './lib/overflow.mjs'
+// 入口压缩的 import 已摘（2026-12-04）：钩子接法破坏工具层，实现保留在 lib/ 里不调用
 import { MEMGUARD_DEFAULTS, installMemGuard } from './lib/memguard.mjs'
 import { installPanel } from './lib/panel.mjs'
 import {
@@ -45,6 +48,7 @@ import {
   PREFIX_DEFAULTS, normalizePrefix, splitStablePrefix, segmentMessages,
   hashSegment, compressionCost, canonicalMessage,
 } from './lib/prefix.mjs'
+import { registerCtxAlert, ctxAlertHealth } from './lib/ctx-alert/index.mjs'
 
 export const name = 'dsh-slim-context'
 
@@ -110,6 +114,7 @@ export function resolveConfig(config = {}) {
     ...FOLD_DEFAULTS,
     ...FOLD_ROUNDS_DEFAULTS,
     ...BOOT_DEFAULTS,
+    ...FINGERPRINT_DEFAULTS,
     ...ALARM_DEFAULTS,
     ...src,
   }
@@ -199,6 +204,8 @@ export function health(config = {}) {
  * @returns {{cfg:object, modules:object, enabled:string[]}}
  */
 export function apply(ctx = {}, config = {}) {
+  // 上下文占用告警（2026-12-03 由 dsh-ctx-alert 并入）
+  try { registerCtxAlert(ctx) } catch {}
   const cfg = resolveConfig(config)
   const modules = {}
 
@@ -295,6 +302,91 @@ export function apply(ctx = {}, config = {}) {
     }
   }
   if (cfg.enableBoot) modules.boot = installBoot(ctx, cfg)
+  // 任务认领工具（2026-12-03 由 dsh-boot-brief 并入）：认领 / 放掉 / 看状态，
+  // 认领表在 <workspace>/state/claims.json，跨会话共享。跟首轮注入共用 enableBoot 闸门。
+  if (cfg.enableBoot) {
+    try {
+      ctx.inject(['tools'], (toolCtx) => {
+        const tools = toolCtx.get('tools')
+        if (!tools || typeof tools.register !== 'function') return
+        const ws = cfg.workspace
+        toolCtx.effect(
+          () =>
+            tools.register({
+              name: 'task_claim',
+              description:
+                '【slim-context·首轮简报】 接着干：从 任务.md 的进行中/待办里认领一条还没人认领的活，返回接了哪条。' +
+                '新会话接管旧任务先跑这个，别抢【已认领】的；action=release 放掉自己认的、status 看谁认了哪条。',
+              parameters: {
+                type: 'object',
+                properties: {
+                  action: {
+                    type: 'string',
+                    enum: ['claim', 'release', 'status'],
+                    description: 'claim 认领一条（默认）；release 放掉自己认领的；status 看谁认了哪条',
+                  },
+                },
+                required: [],
+                additionalProperties: false,
+              },
+              output: {
+                schema: {
+                  type: 'object',
+                  properties: { message: { type: 'string' } },
+                  required: ['message'],
+                  additionalProperties: true,
+                },
+                render: (_a, v) => [{ type: 'text', text: String(v?.message ?? '') }],
+              },
+              execute: async (args) => {
+                const action = String(args?.action || 'claim')
+                try {
+                  if (action === 'release') return releaseOne(ws)
+                  if (action === 'status') return { ok: true, message: claimsStatus(ws) }
+                  return claimOne(ws)
+                } catch (e) {
+                  return { ok: false, message: `认领出错：${e?.message ?? e}` }
+                }
+              },
+            }),
+          'dsh-slim-context: task claim',
+        )
+      })
+    } catch (error) {
+      ctx.logger?.warn?.(`[slim-context] 任务认领工具没挂上：${error?.message ?? error}`)
+    }
+  }
+  // 裁剪指纹卡（2026-12-03 master 定）：把裁剪时的要点补回 systemPrompt 最前面。
+  // 只读 <workspace>/state/fingerprint/<sid>.json，不碰会话 surface，不影响裁剪判定。
+  // 跟首轮注入共用 enableBoot 闸门：关首轮时 systemPrompt 一个 section 都不注册。
+  if (cfg.enableBoot && cfg.enableFingerprint !== false) {
+    try {
+      ctx.inject(['systemPrompt'], (guardCtx) => {
+        const prompt = guardCtx.get('systemPrompt')
+        if (!prompt || typeof prompt.section !== 'function') return
+        guardCtx.effect(
+          () =>
+            prompt.section({
+              name: 'slim-fingerprint',
+              order: 165,
+              text: (context) => {
+                try {
+                  const sid = String(context?.agent?.session?.id ?? '')
+                  recordHeartbeat('slim-context', sid)
+                  if (!sid) return ''
+                  return buildFingerprintCard(cfg.workspace, sid, { maxChars: cfg.fingerprintMaxChars })
+                } catch {
+                  return ''
+                }
+              },
+            }),
+          'dsh-slim-context: fingerprint card (trim recap)',
+        )
+      })
+    } catch (error) {
+      ctx.logger?.warn?.(`[slim-context] 指纹卡没挂上：${error?.message ?? error}`)
+    }
+  }
   if (cfg.enableAlarm) modules.alarm = installAlarm(ctx, cfg, { meter })
   // 老会话归档（2026-12-02 master 定）：超过 pruneDays 天的会话目录每天挪一次，侧栏只留最近几天
   if (cfg.enableSessionPrune !== false) {
@@ -355,6 +447,13 @@ export function apply(ctx = {}, config = {}) {
   if (!cfg.enableTrim && cfg.enableHandoff) {
     ctx.logger?.warn?.('[slim-context] enableTrim=false：百分比压缩不跑，闲置/事件归档照常')
   }
+
+  // 入口压缩（2026-12-04，学 CCI）：先把实现摘掉——挂 tools/post-execute 之后工具层整体报
+  // Cannot read properties of undefined (reading 'kind')（工具不可用），确认是钩子接法不对。
+  // 裁剪、归档、交接、面板、首轮简报等原有功能不受影响，照常工作。
+  // 重新做的时候：不要是事件钩子，改在 trim 判定里顺带压「新进的大工具输出」，不碰事件层。
+  // 旧实现留在 lib/intake-trim.mjs / lib/intake-hook.mjs，仅作参考，不再调用。
+
 
   return { cfg, modules, enabled }
 }

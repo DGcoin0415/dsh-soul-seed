@@ -75,7 +75,7 @@ export const DEFAULT_PLANNER_CONFIG = {
   minGapMin: 15,
   estimateMin: 30,
   // 到点提醒提前量
-  remindAheadMin: 5,
+  remindAheadMin: 0,
   // 查不到路程时按步行 10 分钟估
   defaultTravelMin: 10,
   // 空档填「跑外卖 / 打零工」的上限

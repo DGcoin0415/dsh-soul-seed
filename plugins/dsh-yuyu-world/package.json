@@ -1,6 +1,6 @@
 {
   "name": "dsh-yuyu-world",
-  "version": "0.1.0",
+  "version": "0.2.8",
   "description": "把「鱼的世界」（yuyuworld.app）的 MCP 接口做成原生工具，并自带一套不会丢的插件内定时例行。",
   "type": "module",
   "main": "index.js",
@@ -11,7 +11,8 @@
   "files": [
     "index.js",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "VERSIONS.md"
   ],
   "dsh": {
     "category": "extension",

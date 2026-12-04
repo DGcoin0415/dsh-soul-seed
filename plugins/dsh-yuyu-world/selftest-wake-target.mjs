@@ -90,11 +90,16 @@ try {
   delete process.env.DSH_YUYU_FW_ENV
 
   console.log('3) 真实场景：target 清空 + 多会话，重启后能挑回对象')
-  // 用真实 wake.json 做底（只读它，不动它），确认 target 是空的
+  // 用真实 wake.json 做底（只读它，不动它），复制一份到临时目录并把 target 清空，
+  // 这样「target 为空」的前提不依赖本机现在的配置（本机 target 可能已经设了唤醒对象）。
   const realWake = path.join(os.homedir(), '.dsh', 'yuyu', 'wake.json')
+  let realTargetBefore = null
   if (fs.existsSync(realWake)) {
-    fs.copyFileSync(realWake, path.join(YUYU, 'wake.json'))
-    console.log(`  （底稿取自真实 wake.json：${realWake}）`)
+    const raw = JSON.parse(fs.readFileSync(realWake, 'utf8'))
+    realTargetBefore = raw?.config?.target ?? null
+    const cleaned = { ...raw, config: { ...(raw.config || {}), target: '' } }
+    fs.writeFileSync(path.join(YUYU, 'wake.json'), JSON.stringify(cleaned, null, 2), 'utf8')
+    console.log(`  （底稿取自真实 wake.json：${realWake}，临时把 target 清空）`)
   }
   const agents = fakeAgents([
     { id: 'aaaaaaaa-1111-4111-8111-111111111111' },
@@ -199,8 +204,7 @@ try {
   console.log('10) 真实 wake.json 没被改过')
   if (fs.existsSync(realWake)) {
     const realNow = JSON.parse(fs.readFileSync(realWake, 'utf8'))
-    ok('真实 wake.json 的 target 仍是空', realNow.config?.target === '')
-    ok('真实 wake.json 没有被写入新的 learned 字段', realNow.learnedAgentId === undefined, JSON.stringify(realNow.learnedAgentId))
+    ok('真实 wake.json 的 target 没被自测改动', (realNow.config?.target ?? null) === realTargetBefore, JSON.stringify(realNow.config?.target))
   } else {
     console.log('  （本机没有真实 wake.json，跳过）')
   }

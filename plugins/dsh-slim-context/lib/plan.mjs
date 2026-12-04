@@ -25,6 +25,13 @@ export const DEFAULTS = {
   hugeToolChars: 20000,     // 单条工具输出超过这个字数：即使不在最老位置，也优先摘要化
   dedupeTools: true,        // 同一文件反复 read/grep 的重复输出：只留最新一份，老的先压
   digestChars: 200,         // 兜底压缩后每条工具输出留多少字
+  /**
+   * 分类无损压缩（2026-12-03 master 定）：工具输出先认类型再压——
+   *   回执（短 + 成功词）只留前两行；报错只留头 3 行 + 错误行 + 尾 2 行；
+   *   日志留头尾各若干行。三类合计能多压一倍，且信息不丢（原文都在归档里）。
+   * 关掉就退回一刀切「留前 digestChars 字」。
+   */
+  classifyPrune: true,
   // —— 保留规则（每条可单独关）——
   keepSystem: true,        // system 提示词全留
   keepRecentTurns: true,   // 保留最近 K 轮完整对话（mode=turns 的硬保底）
@@ -44,6 +51,31 @@ export const DEFAULTS = {
   // —— 稳定前缀模板（2026-11-28 21:13 master 定）——
   stablePrefixTemplate: true,  // 压缩只动模板之后的对话区；占位文案确定性（不带时间戳/随机 id）
   prefixTemplateMaxChars: 12000, // 模板最多算多少字符，超了只取前段
+  // —— 旧系统提示副本（2026-12-04 master 定）——
+  // DSH 的 systemPromptUpdate=in-history：系统提示一有变化就追加一条 system/message 进历史，
+  // 一轮一份（本机 ~2.5 万字 ≈ 1.2 万 token），不收拾会一路涨到超窗。
+  // 这里每轮把旧的副本换成一行指针，只留最新 systemCopyKeep 条。
+  systemCopyPrune: true,
+  systemCopyKeep: 1,
+  // 一次最多收几条：老会话攒了几百份时别一口气全换（一次 pre-step 写上百个 surface 太重），
+  // 每轮收一批，几轮就追平；新会话每轮只多 1~2 份，一两次就收干净。
+  systemCopyPruneMax: 12,
+  // —— 压不动时的重试（2026-12-04 master 定）——
+  // 压完没落回起裁线，别一直每轮都压（每压一次动前缀、缓存全废、费钱），
+  // 允许连续重试 retryLimit 次；还压不动就停手，等占用再涨 retryResetDelta 个点再给一轮。
+  retryLimit: 3,
+  retryResetDelta: 10,
+  // —— 压前算账（2026-12-04 master 定；08:05 放宽）——
+  // 压一刀会把「第一个被压位置」往后的历史前缀作废，下一发要按全价重算。
+  // 省下的字数不够赔重算的 paybackRounds 倍就先不压；占用过了硬顶就无视成本照压。
+  // 2026-12-04 08:05 master 定「放宽点，省得压不了」：回本期 3→10，硬顶 85→75。
+  costGate: true,
+  costGatePaybackRounds: 10,
+  costGateForcePct: 75,
+  // 被迫压时（过了 costGateForcePct）别一刀回到目标：只压到 forceTrimTargetPct，
+  // 且从靠后的工具输出开始挑（前缀缓存从第一个被压位置往后全作废，越靠后损失越小）。
+  forceTrimTargetPct: 75,
+  forcePreferLatest: true,
 }
 
 /** 占位节点来源标记：用来认得「这是咱自己插的」，别把它再裁一次 */
@@ -368,7 +400,7 @@ export function planTrim(messages, options = {}) {
  * ======================================================================== */
 
 export const PRUNE_MARKER = (droppedChars, keepChars) =>
-  `\n…[已兜底压缩：这条工具输出原有 ${droppedChars + keepChars} 字，只保留前 ${keepChars} 字；`
+  `\n…[已兜底压缩：这条工具输出原有 ${droppedChars + keepChars} 字，保留头 ${Math.floor(keepChars * 0.65)} 字 + 尾 ${keepChars - Math.floor(keepChars * 0.65)} 字；`
   + `原文在归档，需要可让 master 取回]`
 
 /**
@@ -383,11 +415,89 @@ export function saveTokenNotices(text) {
 }
 
 /** 把一条工具结果原地改小；不够大就不动（返回 null） */
-export function pruneToolMessage(message, keepChars = 200) {
+/* ==== 分类无损压缩（2026-12-03 master 定）=================================
+ * 背景：实测一轮上下文里工具结果占七成，其中回执/日志/报错三类合计六成，
+ * 这三类有「留头留尾 / 只留错误行」的语义无损压法，比一刀切留 200 字多压一倍。
+ * 分类顺序：回执 → 报错 → 源码 → 日志 → 通用（前四类走专用压法，压不动再退回老路）。
+ * ========================================================================= */
+
+const RECEIPT_RE = /(已保存|已写入|保存成功|组装完成|完成|跑完|成功|saved|written|exit code 0|exit 0|\bok\b|\bdone\b|success)/i
+const ERROR_RE = /(error|exception|failed|failure|traceback|错误|异常|失败|报错|panic|fatal|ENOENT|EPERM)/i
+
+/** 给工具输出分个类；认得出来才有专用压法，认不出走通用截断。 */
+export function classifyToolOutput(text) {
+  const s = typeof text === 'string' ? text : ''
+  if (!s.trim()) return 'empty'
+  const lines = s.split('\n')
+  const hasErr = ERROR_RE.test(s)
+  if (!hasErr && lines.length <= 10 && RECEIPT_RE.test(s)) return 'receipt'
+  if (hasErr) return 'error'
+  if (s.length >= 3000 && looksLikeSource(s)) return 'source'
+  if (lines.length >= 10) return 'log'
+  return 'plain'
+}
+
+/** 按类压：回执只留头、报错只留错行、日志留头尾。压不小就返回 null，交回老路。 */
+export function pruneByKind(text, kind, keepChars = 200) {
+  const s = typeof text === 'string' ? text : ''
+  if (!s) return null
+  const lines = s.split('\n')
+  const total = s.length
+  let kept = ''
+  let note = ''
+  if (kind === 'receipt') {
+    kept = lines.slice(0, 2).join('\n').slice(0, Math.max(120, keepChars))
+    note = `…[回执已无损压缩：原文 ${total} 字，只留前 2 行；原文在归档，需要可取回]`
+  } else if (kind === 'error') {
+    const head = lines.slice(0, 3)
+    const tail = lines.slice(-2)
+    const errLines = lines.filter((l) => ERROR_RE.test(l)).slice(0, 12)
+    const picked = []
+    const seen = new Set()
+    for (const l of [...head, ...errLines, ...tail]) {
+      const k = l.trim()
+      if (!k || seen.has(k)) continue
+      seen.add(k)
+      picked.push(l)
+    }
+    kept = picked.join('\n').slice(0, Math.max(400, keepChars * 2))
+    note = `…[报错已无损压缩：原文 ${lines.length} 行 / ${total} 字，只留头部 3 行 + 错误行 ${errLines.length} 条 + 尾部 2 行；原文在归档]`
+  } else if (kind === 'log') {
+    const headN = Math.max(4, Math.min(10, Math.floor(keepChars / 50)))
+    const tailN = headN
+    const head = lines.slice(0, headN)
+    const tail = lines.slice(-tailN)
+    kept = `${head.join('\n')}\n…[日志已无损压缩：原文 ${lines.length} 行 / ${total} 字，中间 ${Math.max(0, lines.length - headN - tailN)} 行省略；原文在归档]\n${tail.join('\n')}`
+    note = ''
+  } else {
+    return null
+  }
+  const out = (kept + (note ? '\n' + note : '')).trim()
+  if (!out || out.length >= total * 0.92) return null
+  return out
+}
+
+export function pruneToolMessage(message, keepChars = 200, opts = {}) {
   const blocks = Array.isArray(message?.content) ? message.content : []
   let total = 0
   for (const b of blocks) if (b && typeof b.text === 'string') total += b.text.length
   if (total <= keepChars * 2) return null
+
+  // 分类无损压缩（2026-12-03）：回执 / 报错 / 日志优先走专用压法，压不小就退回老路
+  const joinedAll = blocks.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('')
+  // 入口压缩标记过的条目不再二次压：再压一次会把「原文取回路径」冲掉，原文就找不回来了（2026-12-04）
+  if (joinedAll.includes('原文已取回')) return null
+  const kind = opts.classify === false ? 'plain' : classifyToolOutput(joinedAll)
+  if (kind === 'receipt' || kind === 'error' || kind === 'log') {
+    const byKind = pruneByKind(joinedAll, kind, keepChars)
+    if (byKind) {
+      const before = messageChars({ content: blocks })
+      const after = messageChars({ content: [{ type: 'text', text: byKind }] })
+      if (after > 0 && after < before) {
+        return { content: [{ type: 'text', text: byKind }], charsBefore: before, charsAfter: after, kind }
+      }
+    }
+  }
 
   // 学 CCI 的 codeSkeleton（2026-12-02）：源码类结果先压成骨架再截头，
   // 同样留 200 字，留下的是 import/签名/报错行，而不是代码中段。
@@ -405,35 +515,24 @@ export function pruneToolMessage(message, keepChars = 200) {
   return prunePlainBlocks(blocks, keepChars)
 }
 
-/** 老的截头逻辑（原文照旧，抽出来复用） */
+/** 老的截头逻辑（原文照旧，抽出来复用；2026-12-03 改成「留头 + 留尾」） */
 function prunePlainBlocks(blocks, keepChars = 200) {
   let total = 0
   for (const b of blocks) if (b && typeof b.text === 'string') total += b.text.length
   if (total <= keepChars * 2) return null
 
-  const out = []
-  let consumed = 0
-  let markerPut = false
-  // save-token 的展开标记在正文末尾，兜底只留前 N 字会把它切掉，先捞出来
-  const notices = saveTokenNotices(blocks.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join(''))
+  const joined = blocks.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('')
+  const notices = saveTokenNotices(joined)
   const noticeTail = notices.length > 0 ? '\n' + notices[notices.length - 1] : ''
-  for (const block of blocks) {
-    if (!block || typeof block.text !== 'string') {
-      out.push(block)
-      continue
-    }
-    const len = block.text.length
-    const headEnd = Math.max(0, Math.min(len, keepChars - consumed))
-    const text = block.text.slice(0, headEnd)
-    if (!markerPut && (headEnd < len || consumed + headEnd >= keepChars)) {
-      out.push({ ...block, text: text + PRUNE_MARKER(total - keepChars, keepChars) + noticeTail })
-      markerPut = true
-    } else if (text.length > 0) {
-      out.push({ ...block, text })
-    }
-    consumed += len
-  }
-  if (!markerPut) return null
+  // 头 65% + 尾 35%：游戏 world_now / 命令输出这类，「今天做过」「最终结果」常在末尾，
+  // 只留头会把关键一段切掉（2026-12-03 定）。
+  const headBudget = Math.max(80, Math.floor(keepChars * 0.65))
+  const tailBudget = Math.max(60, keepChars - headBudget)
+  const head = joined.slice(0, headBudget)
+  const tail = joined.slice(-tailBudget)
+  const text = head + PRUNE_MARKER(total - keepChars, keepChars) + noticeTail + '\n…[尾部]\n' + tail
+  const out = [{ type: 'text', text }]
+  for (const b of blocks) if (b && typeof b.text !== 'string') out.push(b)
   const before = messageChars({ content: blocks })
   const after = messageChars({ content: out })
   if (after >= before) return null
@@ -532,7 +631,7 @@ export function planToolPrune(messages, options = {}) {
   let saved = 0
   for (const i of priority) {
     if (needChars > 0 && saved >= needChars) break
-    const r = pruneToolMessage(list[i], keepChars)
+    const r = pruneToolMessage(list[i], keepChars, { classify: cfg.classifyPrune !== false })
     if (!r) continue
     prune.push(i)
     saved += r.charsBefore - r.charsAfter

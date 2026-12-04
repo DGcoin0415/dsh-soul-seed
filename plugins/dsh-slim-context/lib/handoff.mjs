@@ -19,6 +19,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { pathToFileURL } from 'node:url'
 import { bulletBlock } from './boot.mjs'
 import { appendFold } from './folds.mjs'
 import {
@@ -40,6 +41,22 @@ export const HANDOFF_DEFAULTS = {
   handoffMaxLines: 8,             // 每个小节最多几行
   handoffLineChars: 120,          // 每行最多多少字
   handoffMaxSourceChars: 20000,   // 每份来源最多拼多少字，防源头文件疯长
+}
+
+/** 找 causal-client.mjs（联想插件的边库客户端）。跟 fold-rounds / idle / trim 里那份同源，找不到返回 null。 */
+function causalClientUrl() {
+  let here = null
+  try { here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')) } catch {}
+  const cands = [
+    process.env.DSH_CAUSAL_CLIENT_PATH,
+    here && path.resolve(here, '../../../lib/causal-client.mjs'),
+    here && path.resolve(here, '../../../../../lib/causal-client.mjs'),
+    path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'lib', 'causal-client.mjs'),
+  ].filter(Boolean)
+  for (const c of cands) {
+    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch {}
+  }
+  return null
 }
 
 export function normalizeHandoff(config = {}) {
@@ -371,6 +388,22 @@ export function createHandoff({ cfg: raw, readFile = readSource, sessionCwd: ses
             ? `${cur.trimEnd()}\n${line}\n`
             : `${cur.trimEnd()}\n\n${marker}\n\n> 每次压缩自动追加一行；全份在 \`shared/交接/<会话id>.md\`。\n\n${line}\n`
           out.memoryMode = atomicWrite(memFile, next)
+          // 落盘边（2026-12-03 补）：交接写进 记忆.md/交接文件，记一条因果边，供联想和「内容已落盘」判断
+          void (async () => {
+            try {
+              const url = causalClientUrl()
+              if (!url) return
+              const { recordEdge } = await import(url)
+              await recordEdge({
+                cause: `会话 ${sid.slice(-8)} 写了交接（${triggerLogLabel(input)}）`,
+                effect: `写进 shared/记忆.md 和 shared/交接/${path.basename(file)}（落盘）`,
+                tags: ['交接', '落盘', '记忆'],
+                source: `slim-context:handoff#${sid}#${path.basename(file)}`,
+              })
+            } catch (e) {
+              appendHandoffLog(cfg.handoffLogFile, `落盘因果边失败：${String(e?.message || e)}`)
+            }
+          })()
         }
       } catch (e) {
         appendHandoffLog(cfg.handoffLogFile, `写记忆页摘要失败：${String(e?.message || e)}`)

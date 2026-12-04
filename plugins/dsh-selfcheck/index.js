@@ -11,6 +11,10 @@ import path from 'node:path'
 import { appendLine } from './lib/atomic.mjs'
 import { scheduleBootCheck } from './lib/boot.mjs'
 import { ensureConfig, fmtTime, readConfig, selfcheckDir } from './lib/config.mjs'
+import { searchFeature } from './lib/feature.mjs'
+import { checkMojibake } from './lib/mojibake.mjs'
+import { checkPrefix } from './lib/prefix.mjs'
+import { checkLoaded, formatLoaded } from './lib/reload.mjs'
 import { CHECKS } from './lib/checks.mjs'
 import { readLast } from './lib/report.mjs'
 import { isBusy, runSelfCheck } from './lib/run.mjs'
@@ -41,7 +45,7 @@ function listText(dir) {
     (c) => `- ${c.target}（${c.desc}）：${c.note}；脚本 im\\${c.script}`,
   )
   return [
-    '自检四类：',
+    `自检 ${CHECKS.length} 类：`,
     ...rows,
     '',
     `定时：${when}`,
@@ -68,7 +72,7 @@ export function apply(ctx) {
     log('dsh-selfcheck 加载：定时关着（config.json enabled=false），只留手动 selfcheck run')
   } else {
     log(
-      `dsh-selfcheck 加载：每天 ${String(cfg.hour).padStart(2, '0')}:${String(cfg.minute).padStart(2, '0')} 跑全部四类`,
+      `dsh-selfcheck 加载：每天 ${String(cfg.hour).padStart(2, '0')}:${String(cfg.minute).padStart(2, '0')} 跑全部 ${CHECKS.length} 类`,
     )
   }
 
@@ -112,17 +116,19 @@ export function apply(ctx) {
       tools.register({
         name: 'selfcheck',
         description:
-          '跑本机自检：bom（BOM 体检）/ tree（记忆树体检）/ path（路径体检）/ scan（家底实况），结果写 last-report.md 与 history.jsonl。action=list 看四类；run 跑（target 默认 all，fix 只对 bom）；last 看上次结果。',
+          '跑本机自检：plugins/bom/tree/path/scan，结果写 last-report.md 与 history.jsonl。action=list|run|last|loaded|feature|prefix|mojibake。loaded 判加载状态（说重载前先跑）；feature 查有没有这功能（扫本地插件/安装包/DSH 安装目录）；prefix 看注入改没改；mojibake 扫乱码。',
         parameters: {
           type: 'object',
           properties: {
-            action: { type: 'string', enum: ['list', 'run', 'last'], description: '默认 run' },
+            action: { type: 'string', enum: ['list', 'run', 'last', 'loaded', 'feature', 'prefix', 'mojibake'], description: '默认 run' },
             target: {
               type: 'string',
-              enum: ['all', 'bom', 'tree', 'path', 'scan'],
+              enum: ['all', 'plugins', 'bom', 'tree', 'path', 'scan'],
               description: 'run 用：跑哪类，默认 all',
             },
             fix: { type: 'boolean', description: '只对 bom 有意义：传 --fix 自动修' },
+            plugin: { type: 'string', description: 'loaded 用：插件名（dsh- 可省），不填查全部' },
+            q: { type: 'string', description: 'feature 用：要找的关键词，比如「轨迹」' },
           },
           additionalProperties: false,
         },
@@ -137,6 +143,27 @@ export function apply(ctx) {
           }
           if (action === 'last') {
             return { action, text: readLast(dir) }
+          }
+          if (action === 'loaded') {
+            try {
+              return { action, text: formatLoaded(checkLoaded(args?.plugin)) }
+            } catch (err) {
+              return { action, ok: false, text: '查加载状态失败：' + (err && err.message ? err.message : err) }
+            }
+          }
+          if (action === 'feature') {
+            return { action, ...searchFeature(args?.q) }
+          }
+          if (action === 'prefix') {
+            return { action, ...checkPrefix(dir) }
+          }
+          if (action === 'mojibake') {
+            const home = process.env.USERPROFILE || process.env.HOME || ''
+            const pluginRoots = [
+              path.join(home, '.dsh', 'plugins'),
+              path.join(home, '.dsh', 'im'),
+            ]
+            return { action, ...checkMojibake(pluginRoots) }
           }
           if (action !== 'run') {
             return { action, text: `不认识的 action：${action}（list / run / last）` }

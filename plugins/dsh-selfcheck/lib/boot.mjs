@@ -3,6 +3,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { appendLine, writeAtomic } from './atomic.mjs'
 import { readConfig } from './config.mjs'
@@ -287,10 +288,15 @@ async function pushViaNotify(text, log) {
       log('notify 不在（' + corePath + '），只写文件')
       return false
     }
-    const core = await import(corePath)
-    const push = core.push || (core.default && core.default.push)
+    const core = await import(pathToFileURL(corePath).href)
+    // core.mjs 导出的是 createNotify()/writeInbox()，没有顶层 push；有 createNotify 就建实例再推
+    let push = core.push || (core.default && core.default.push)
+    if (typeof push !== 'function' && typeof core.createNotify === 'function') {
+      const inst = core.createNotify({ workspace: '' })
+      push = inst && typeof inst.push === 'function' ? inst.push.bind(inst) : null
+    }
     if (typeof push !== 'function') {
-      log('notify core.mjs 没导出 push，只写文件')
+      log('notify core.mjs 没导出 push（也没有 createNotify），只写文件')
       return false
     }
     const dry = String(process.env.DSH_SELFCHECK_BOOT_DRY || '') === '1'

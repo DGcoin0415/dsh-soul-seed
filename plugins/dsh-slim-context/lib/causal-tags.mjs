@@ -38,6 +38,9 @@ const RULES = [
 export function messageText(msg) {
   if (msg == null) return ''
   if (typeof msg === 'string') return msg
+  // 兼容包装对象 { seq, message }：trim 和交接联想传的都是这种，以前没拆，
+  // 结果裁完抽因果边一直是 0 条（2026-12-04 修）。
+  if (msg.message && typeof msg.message === 'object') return messageText(msg.message)
   const out = []
   const push = (v) => {
     if (typeof v === 'string') out.push(v)
