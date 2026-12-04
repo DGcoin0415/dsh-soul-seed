@@ -79,7 +79,7 @@ export function inPlaceIntake(session, entries, cfg, ctx) {
       try { spill = spillOriginal(cfg.archiveDir || '.', 'tool', got.text) } catch { spill = null }
       if (!spill) { out.skipped += 1; continue }
 
-      const replacement = `${noticeText(res, spill)}\n\n${res.text}`
+      const replacement = `${noticeText(res, spill, got.text)}\n\n${res.text}`
       try {
         session.append('tool/result', { ...entry.event.data, message: cloneWithText(entry.message, got.index, replacement) }, {
           surfaceOp: { op: 'replace', startSeq: entry.seq, endSeq: entry.seq },

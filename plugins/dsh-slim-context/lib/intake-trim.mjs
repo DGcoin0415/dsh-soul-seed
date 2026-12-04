@@ -104,7 +104,30 @@ export function spillOriginal(dir, toolName, text) {
   }
 }
 
-export function noticeText(res, spill) {
+// 压之前先抽 2~3 行要点（错误行 / 结论行 / 数字行），连同路径写进占位：
+// 以后不翻原文也能知道「当时看到了什么」，别只剩一句「已取回」。
+export function keyLines(text, max = 3) {
+  const lines = String(text || '').split('\n').map((s) => s.trim()).filter(Boolean)
+  if (lines.length === 0) return []
+  const pick = (re) => lines.filter((l) => re.test(l))
+  const scored = []
+  const seen = new Set()
+  const push = (l) => {
+    const cut = l.length > 90 ? `${l.slice(0, 90)}…` : l
+    if (seen.has(cut)) return
+    seen.add(cut)
+    scored.push(cut)
+  }
+  for (const l of pick(/\bERROR\b|错误|失败|异常|报错|E_RATE|E_RULE|E_SUSPENDED/i)) { push(l); if (scored.length >= max) break }
+  if (scored.length < max) for (const l of pick(/结论|结果|总计|共 \d|合计|通过|失败|完成|→|=>/)) { push(l); if (scored.length >= max) break }
+  if (scored.length < max) for (const l of pick(/\d/)) { push(l); if (scored.length >= max) break }
+  if (scored.length === 0) for (const l of lines.slice(0, max)) push(l)
+  return scored.slice(0, max)
+}
+
+export function noticeText(res, spill, original) {
   const pct = Math.round((1 - res.after / res.before) * 100)
-  return `[slim 入口压缩 · ${res.route} · ${res.before}B → ${res.after}B（省 ${pct}%）]\n原文完整保留：${spill ? spill.file : '（落盘失败，未压缩）'}\n需要原文时用 read 直接读该文件。`
+  const keys = original ? keyLines(original) : []
+  const keyPart = keys.length ? `\n要点：\n${keys.map((k, i) => `${i + 1}. ${k}`).join('\n')}` : ''
+  return `[slim 入口压缩 · ${res.route} · ${res.before}B → ${res.after}B（省 ${pct}%）]\n原文完整保留：${spill ? spill.file : '（落盘失败，未压缩）'}${keyPart}\n需要原文时用 read 直接读该文件。`
 }
