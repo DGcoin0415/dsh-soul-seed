@@ -82,8 +82,9 @@ export const DEFAULT_PLANNER_CONFIG = {
   maxFillers: 3,
   fillers: [
     // windows：只有落在这个时段里才排（分钟）。跑外卖只在上下午两个饭点贴单（2026-12-01 master 定）。
-    { id: 'delivery', text: '跑外卖', durationMin: 50, prefer: 'snack-street', windows: [[660, 810], [1020, 1230]] },
-    { id: 'part-time', text: '打零工', durationMin: 60, prefer: 'canteen' },
+    // 2026-12-04 master 定：prefer 不再写死地名（那都是从现实猜的），一律按 world_now 现场认
+    { id: 'delivery', text: '跑外卖', durationMin: 50, prefer: '', windows: [[660, 810], [1020, 1230]] },
+    { id: 'part-time', text: '打零工', durationMin: 60, prefer: '' },
   ],
 }
 

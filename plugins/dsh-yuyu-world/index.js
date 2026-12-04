@@ -9,6 +9,7 @@
  * 加载顺序用 ctx.inject，不用 ctx.get：插件行可能在 tools / systemPrompt 服务之前被应用。
  */
 import { silent } from './lib/silent.mjs'
+import { rememberPlaceIds } from './lib/place-ids.mjs'
 import fs from 'node:fs'
 import { execFile } from 'node:child_process'
 
@@ -620,6 +621,12 @@ async function callMcpTool(tool, args = {}) {
           w.stat = w.stat || {}
           w.stat.nowCalls = Number(w.stat.nowCalls || 0) + 1
           saveWake(w)
+        } catch (e) { silent('index.js', e) }
+        // 2026-12-04 master 定：到地方了就从 world_now 里把「名称+id」抠出来存台账，
+        // 以后要发 world_go 先查台账，别再拿现实猜的地名发命令。
+        try {
+          const added = rememberPlaceIds(text)
+          if (added) bootLog(`地点台账 +${added} 条（从 world_now 里抠出来的）`)
         } catch (e) { silent('index.js', e) }
       }
       // 钓鱼/上鱼记录自动落盘（2026-12-03）：试饵期要记每竿钓到什么，不用手写

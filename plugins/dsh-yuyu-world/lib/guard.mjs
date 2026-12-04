@@ -41,6 +41,15 @@ export function guardCall(toolName, args, ctx = {}) {
       return { blocked: true, message: '22 点后在家，不接单不干活，今晚收工' }
     }
   }
+  // 3) 地点 id 必须在最近一次 world_now 原文里出现过（2026-12-04 master 定）
+  //    现实里猜出来的地名（canteen / hongtang-mlt …）不能直接拿去发命令，发错就是一条格式错。
+  if (toolName === 'world_go') {
+    const place = String((args && args.place) || '').trim()
+    const homeish = /^(home|jia|家|银杏里)$/.test(place)
+    if (place && !homeish && text && !text.includes(place)) {
+      return { blocked: true, message: `地点「${place}」不在最近一次 world_now 里：先 world_now 看一眼地名再发，别拿猜的 id 发命令` }
+    }
+  }
   // 2) 累了/病了：不跑远
   if ((tired || sick) && toolName === 'world_go' && FAR_PLACES.test(argsStr)) {
     const spot = (argsStr.match(FAR_PLACES) || [])[0] || '远点'

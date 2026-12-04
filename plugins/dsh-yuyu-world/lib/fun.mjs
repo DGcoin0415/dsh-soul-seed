@@ -10,14 +10,37 @@
  * 依赖注入：callMcpTool / log / now 由 index.js 传进来，模块本身不碰 DSH 上下文。
  */
 import { silent } from './silent.mjs'
+import { lookupPlace, rememberPlaceIds } from './place-ids.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { bjDateKey } from './time.mjs'
 import { bjHour, isBusyText } from './scrap.mjs'
 import { parseActionList, actionCosts } from './school.mjs'
 
-/** world_find 实查的地点 id（2026-12-03） */
-export const FUN_PLACES = { cinema: 'cinema', flea: 'flea', lottery: 'lottery' }
+/**
+ * 地点 id 一律从最近一次 world_now 原文里取（2026-12-04 master 定：从现实猜的 id 全删）。
+ * 找不到就返回 ''，调用方不发命令——宁可不玩，也不发一条猜的 id 去撞格式错。
+ */
+export function resolvePlace(text, kind) {
+  // 先查地点台账（都是 world_now 里真抠出来的 id），再看当前原文
+  try {
+    const hit = lookupPlace(kind)
+    if (hit && hit.id) return hit.id
+  } catch (e) { silent('fun', e) }
+  const t = String(text || '')
+  const pats = {
+    flea: /旧货市集|旧货市场|老街市集|市集/,
+    cinema: /电影院|影院/,
+    lottery: /彩票/,
+  }
+  const pat = pats[kind] || /.*/
+  const line = (t.match(/能去哪儿[：:]([^\n]+)/) || [])[1] || ''
+  const pool = line ? line.split(/[、,，\s]+/).filter(Boolean) : []
+  const hit = pool.find((x) => pat.test(x))
+  if (hit) return hit
+  const m = t.match(pat)
+  return m ? m[0] : ''
+}
 
 /** 游戏厅/夜市一天最多玩几局（2026-12-04 定：花钱的娱乐别连着刷） */
 export const ARCADE_MAX_GAMES = 3
@@ -260,8 +283,13 @@ async function tryStall({ t, here, wallet, h, date, st, callMcpTool, log }) {
     log('娱乐：今天已经去市集摆过一次，等收摊再说')
     return null
   }
-  log('娱乐：身上有旧货/手作能卖，去老街旧货市集摆摊')
-  const out = await callMcpTool('world_go', { place: FUN_PLACES.flea, by: 'ebike' })
+  const flea = resolvePlace(t, 'flea')
+  if (!flea) {
+    log('娱乐：world_now 里没看到旧货市集，先不去（不拿猜的地名发命令）')
+    return null
+  }
+  log(`娱乐：身上有旧货/手作能卖，去 ${flea} 摆摊`)
+  const out = await callMcpTool('world_go', { place: flea, by: 'ebike' })
   if (out) writeFunState({ ...st, stallTripDate: date })
   return out
 }
@@ -331,8 +359,13 @@ async function tryMovie({ t, here, wallet, h, date, st, ms, callMcpTool, log }) 
     log('娱乐：今天已经去看过一次电影了')
     return null
   }
-  log('娱乐：没单没活，去老城电影院看场电影')
-  const out = await callMcpTool('world_go', { place: FUN_PLACES.cinema, by: 'ebike' })
+  const cinema = resolvePlace(t, 'cinema')
+  if (!cinema) {
+    log('娱乐：world_now 里没看到电影院，先不跑（不拿猜的地名发命令）')
+    return null
+  }
+  log(`娱乐：没单没活，去 ${cinema} 看场电影`)
+  const out = await callMcpTool('world_go', { place: cinema, by: 'ebike' })
   if (out) writeFunState({ ...st, movieDate: date })
   return out
 }

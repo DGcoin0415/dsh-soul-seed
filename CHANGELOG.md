@@ -1,3 +1,9 @@
+## 0.21.1（2026-12-04）
+
+- 地点 id 不再靠现实猜：删掉 fun.mjs 的 FUN_PLACES、planner 的 prefer 硬编地名、track-blocks 的位置 id
+- 新增 lib/place-ids.mjs：world_now 回来时把「名称+id」抠出来存台账（只增不改），要发 world_go 先查台账
+- guard.mjs：world_go 的地点必须在最近一次 world_now 原文里出现过，否则拦下，不发猜的 id
+
 ## 0.21.0（2026-12-04）
 
 - slim-context：入口压缩改到裁剪流程里（不再挂 tools/post-execute；那会把工具层弄坏），按「靠后且大」优先，压过的不重压；权限/参数闸、限速互让、成本闸、精度账本
