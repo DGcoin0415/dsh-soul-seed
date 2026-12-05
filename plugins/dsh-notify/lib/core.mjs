@@ -23,6 +23,19 @@ import { collectStale, renderStale } from './stale.mjs'
 
 const STATE_VERSION = 1
 
+/**
+ * 鱼世界「过程类」事件：按回执时间自己推进，不值得逐条推给 master（2026-12-05 master 定）。
+ * 保留作说明与备用；现在推不推由下面的白名单 YUYU_PUSH_ALLOW 决定。
+ */
+const YUYU_PROCESS_NOISE = /钓鱼：|浮漂|收竿时钩上空空的|发呆|状态：|班上来活|来活了|限时活|到点/
+
+/**
+ * 2026-12-05 master 定：鱼世界自动事件只推两样——①生病受伤；②报错（卡住/失败/异常/限速/掉线/扣钱）。
+ * 拿钱（外卖、打工、卖货）一律不逐条推，每天 22:30 由鱼世界插件推一条总结；钓鱼 20 竿推一条总数。
+ * 社交（有人找/私聊/留言/门铃/好友申请/约好）和过程（到达/到点）不推。
+ */
+const YUYU_PUSH_ALLOW = /卡住|失败|报错|异常|限速|掉线|扣了|扣钱|生病|伤口|受伤/
+
 function emptyState() {
   return {
     version: STATE_VERSION,
@@ -248,9 +261,27 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
     return slotMs(cfg.newsAt, now)
   }
 
+  /** 早报附录③：昨日花销一行（读 ~/.dsh/memory-index/costs.jsonl，2026-12-03 加） */
+  function costLine() {
+    try {
+      const home = process.env.USERPROFILE || process.env.HOME || ''
+      const file = path.join(home, '.dsh', 'memory-index', 'costs.jsonl')
+      const rows = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+      if (!rows.length) return ''
+      const y = new Date(Date.now() - 86_400_000)
+      const day = `${y.getFullYear()}-${String(y.getMonth() + 1).padStart(2, '0')}-${String(y.getDate()).padStart(2, '0')}`
+      const sel = rows.filter((r) => String(r.at || '').slice(0, 10) === day)
+      if (!sel.length) return '• 昨日花销：没有记录'
+      const cny = sel.reduce((s, r) => s + (Number(r.cny) || 0), 0)
+      return `• 昨日花销：¥${cny.toFixed(2)}（${sel.length} 轮）`
+    } catch {
+      return ''
+    }
+  }
+
   /**
-   * 早报末尾加两节：① 今天接着干的（任务/接续里没完的，最多占原文 1/3）
-   * ② 插件体检一行。哪块失败都只记日志，正文照推。
+   * 早报末尾加三节：① 今天接着干的（任务/接续里没完的，最多占原文 1/3）
+   * ② 插件体检一行 ③ 昨日花销一行（2026-12-03 加）。哪块失败都只记日志，正文照推。
    */
   async function appendDigest(text, cfg, log_) {
     const say = log_ || (() => {})
@@ -273,6 +304,14 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
         if (line) out += `\n\n${line}`
       } catch (e) {
         say(`早报附录（插件体检）失败：${redact(e?.message || e)}`)
+      }
+    }
+    if (cfg.digestCost) {
+      try {
+        const line = costLine()
+        if (line) out += `\n\n${line}`
+      } catch (e) {
+        say(`早报附录（昨日花销）失败：${redact(e?.message || e)}`)
       }
     }
     return out
@@ -385,6 +424,9 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
             : []
           const seenSet = new Set(seen.map((x) => x.t))
           for (const it of res.items) {
+            // 2026-12-05 master 定：能不给他的都不给——鱼世界的自动事件只推突发/报错，
+            // 过程（钓鱼逐竿、到达、到点、完成单条）一律不推；结果在每日新闻/复盘里给他。
+            if (!YUYU_PUSH_ALLOW.test(it.text)) continue
             const body = `【鱼的世界】${it.time} ${it.text}`
             events.push({
               source: `yuyu:${it.kind}`,

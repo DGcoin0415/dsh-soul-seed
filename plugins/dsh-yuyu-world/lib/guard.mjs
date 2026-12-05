@@ -8,6 +8,7 @@
  */
 const HOME_RE = /你在：(家(?![·\w])|银杏里)/
 const FAR_PLACES = /海边|码头|菜园|山上|水库|江边|河边|北堤|湾仔/
+import { loadPlaceIds } from './place-ids.mjs'
 
 export function guardCall(toolName, args, ctx = {}) {
   const { now = Date.now(), lastNowText = '' } = ctx
@@ -43,10 +44,26 @@ export function guardCall(toolName, args, ctx = {}) {
   }
   // 3) 地点 id 必须在最近一次 world_now 原文里出现过（2026-12-04 master 定）
   //    现实里猜出来的地名（canteen / hongtang-mlt …）不能直接拿去发命令，发错就是一条格式错。
+  //    例外（2026-12-05 修）：手上外卖的送达地放行——别区地点默认不列，不放行就永远送不到。
   if (toolName === 'world_go') {
     const place = String((args && args.place) || '').trim()
     const homeish = /^(home|jia|家|银杏里)$/.test(place)
-    if (place && !homeish && text && !text.includes(place)) {
+    const delivering = /手上的外卖/.test(text)
+    // 2026-12-05 master 定：送单也要核对——从回执抽送达地名，查地点台账，查到 id 才放行
+    let deliverOk = false
+    if (delivering) {
+      const to = (text.match(/送到([^\s，。·（(]+)/) || [])[1] || ''
+      if (!to) {
+        deliverOk = true // 回执没写送达地，按老格式放行
+      } else {
+        const ids = loadPlaceIds()
+        deliverOk = Object.entries(ids || {}).some(([zh, v]) => {
+          const id = String((v && v.id) || '')
+          return zh === to || zh.includes(to) || to.includes(zh) || Boolean(place && id && (id === place || id.includes(place) || place.includes(id)))
+        })
+      }
+    }
+    if (place && !homeish && !deliverOk && text && !text.includes(place)) {
       return { blocked: true, message: `地点「${place}」不在最近一次 world_now 里：先 world_now 看一眼地名再发，别拿猜的 id 发命令` }
     }
   }
@@ -54,6 +71,23 @@ export function guardCall(toolName, args, ctx = {}) {
   if ((tired || sick) && toolName === 'world_go' && FAR_PLACES.test(argsStr)) {
     const spot = (argsStr.match(FAR_PLACES) || [])[0] || '远点'
     return { blocked: true, message: `身体${sick ? '不舒服' : '累'}，别往${spot}跑` }
+  }
+  // 4) 走着路读不了书（2026-12-05 master 定：15:22 那次边走边发 read-，被游戏打断）
+  //    只看「你在：去…的路上」那一行——写了坐车/等车/骑车的放行；步行的一律拦。
+  if (toolName === 'world_do' && /"id"\s*:\s*"read-/.test(argsStr)) {
+    const goLine = (text.match(/你在：[^\n]*/) || [''])[0]
+    const onFoot = /路上/.test(goLine) && !/坐|乘|等车|在车上|骑着|停在/.test(goLine)
+    if (onFoot) {
+      return { blocked: true, message: '正在走路，没法看书；到了地方或坐上车再读' }
+    }
+  }
+  // 2026-12-05 master 定（跑外卖要有车）：接外卖单前先看电动车在不在身边，
+  // 车写着「停在家楼下」就是没带——不许接了单再走回去，先回家骑。
+  if (toolName === 'world_do' && /"id"\s*:\s*"order-/.test(argsStr)) {
+    const carLine = (text.match(/电动车：[^\n]*/) || [''])[0]
+    if (carLine && /停在家|停在别|停在学校|停在公司|停在家楼下/.test(carLine) && !/停在你身边|正骑着/.test(carLine)) {
+      return { blocked: true, message: '电动车不在身边（' + carLine.replace('电动车：', '').slice(0, 16) + '），先回家骑上车再接外卖' }
+    }
   }
   return { blocked: false }
 }

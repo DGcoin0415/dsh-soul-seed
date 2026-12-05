@@ -52,16 +52,16 @@
         retryLimit: 3
         retryResetDelta: 10
         # 压前算账（2026-12-04 master 定；08:05 放宽）：压一刀会把被压位置往后的历史前缀作废、下一发全价重算。
-        # 省下的字数不够赔重算的 paybackRounds 倍就先不压；占用过 75% 是硬顶，照压。
-        # 2026-12-04 08:05 master 定「放宽点，省得压不了」：回本期 3→10（原来省 9 万赔 75 万永远不压），
-        # 硬顶 85→75（跟 forceTrimTargetPct 对齐，到 75% 不再算账、直接压）。
+        # 省下的字数不够赔重算的 paybackRounds 倍就先不压；占用过 70% 是硬顶，照压。
+        # 2026-12-04 08:05 master 定「放宽点，省得压不了」：回本期 3→10（原来省 9 万赔 75 万永远不压）。
+        # 2026-12-05 master 定：硬顶 75→70（75% 窗口 + 25.6 万回复预留正好顶到 1 兆，涨一点就超窗）。
         costGate: true
         costGatePaybackRounds: 10
-        costGateForcePct: 75
-        # 被迫压时（过 75%）别一刀回到 40：只压到 forceTrimTargetPct=75，且从靠后的
-        # 工具输出开始挑——缓存从第一个被压位置往后全作废，越靠后、腾得越少，命中率掉得越少。
+        costGateForcePct: 70
+        # 被迫压时（过 70%）压到位：目标跟 pressureTargetPct 一致（45%），
+        # 但依旧从靠后的工具输出开始挑——缓存从第一个被压位置往后全作废，越靠后、腾得越少，命中率掉得越少。
         # 「腾多少」按精度账本的真省/估省中位倍数折算，免得估偏多压。
-        forceTrimTargetPct: 75
+        forceTrimTargetPct: 45
         forcePreferLatest: true
         keepRecentTurns: true     # mode=turns 时的硬保底：最近 K 轮不许被字数规则砍
         recentTurns: 40

@@ -30,7 +30,7 @@ export async function runSelfCheck({ dir, targets, fix = false, trigger = '手�
   try {
     const wanted = targets && targets.length ? targets : CHECKS.map((c) => c.target)
     const full = wanted.length === CHECKS.length
-    const scope = full ? '四类全部' : wanted.join('、')
+    const scope = full ? '全部' : wanted.join('、')
     const results = await runTargets(wanted, { dir, fix })
     const elapsedMs = Date.now() - started
     const at = fmtTime()

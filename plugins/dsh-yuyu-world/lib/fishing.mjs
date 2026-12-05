@@ -7,9 +7,9 @@
  *
  * 依赖注入：callMcpTool / log 由 index.js 传进来，模块本身不碰 DSH 上下文。
  */
+import { lookupPlace } from './place-ids.mjs'
 
 export const FISHING_KEYWORDS = ['钓鱼', '咬钩', '钓上来', '空竿', '收竿']
-
 /** 这段回执/通知是不是钓鱼类 */
 export function isFishingText(text) {
   const t = String(text || '')
@@ -59,8 +59,14 @@ export function makeAutoSell({ callMcpTool, log = () => {} } = {}) {
         log(`自动卖东西：电 ${bat}%，先不跑卖鱼点`)
         return null
       }
-      log('自动卖东西：profile 里有鲜鱼，先去海鲜排档（营业到 23:00）')
-      return await callMcpTool('world_go', { place: 'seafood', by: 'ebike' })
+      // 2026-12-04 master 定：地点 id 不再写死，只从地点台账里取（world_now 抠出来的）
+      const spot = lookupPlace('seafood')
+      if (!spot || !spot.id) {
+        log('自动卖东西：台账里还没有海鲜排档的地名，先不跑（不拿猜的 id 发命令）')
+        return null
+      }
+      log(`自动卖东西：profile 里有鲜鱼，先去 ${spot.name || spot.id}`)
+      return await callMcpTool('world_go', { place: spot.id, by: 'ebike' })
     } catch (e) {
       log('自动卖东西失败：' + (e && e.message ? e.message : e))
       return null

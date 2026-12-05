@@ -108,7 +108,7 @@ export function parsePlaces(findText) {
 }
 
 /** 按 时间 → 地点 → 距离 → 紧急 → 身体 给下一步；返回第一条建议。 */
-export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places = [], sleepAt = 23 * 60, deliveryLeft = null, gear = {}, forecast = null } = {}) {
+export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places = [], sleepAt = 23 * 60, deliveryLeft = null, orderCheckedToday = null, gear = {}, forecast = null, memoryNotes = [] } = {}) {
   const p = parseWorldNow(nowText)
   const bjH = Number(new Date(now + 8 * 3600e3).getUTCHours())
   const hungry = p.hunger >= 1
@@ -121,6 +121,8 @@ export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places =
   const mealTime = (bjH >= 11 && bjH < 13) || (bjH >= 17 && bjH < 19) // 饭点兜底
   const late = bjH >= 22 || bjH < 6 // 22 点后硬回家
   const evening = bjH >= 21 && bjH < 22 // 21–22 点建议往回走，别硬出门
+  // 派单时间窗（2026-12-04 master 定）：晚上 11 点到早上 8 点不派单（外卖/零工都不派）
+  const noDispatch = bjH >= 23 || bjH < 8
 
   const list = []
   // 时间预算（2026-12-03 补）：算离睡觉点还剩几分钟，不到一小时就别接远事
@@ -145,6 +147,11 @@ export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places =
   const tight = remainMin > 0 && (remainMin < 60 || (tripMinutes != null && tripMinutes + 20 > remainMin))
   if (sick) list.push({ kind: 'med', why: severeSick ? '病得中/重了，先吃药或回家睡，别接单' : '有点不舒服，先歇着/吃药', auto: false, urgent: severeSick ? 4 : 2 })
   if (p.someoneTalk) list.push({ kind: 'social', why: '有人找你，先应人', auto: false, urgent: 3 })
+  // 2026-12-05 master 定：刚做好的饭先吃——灶上/手边有做好的菜（能吃的里有 dish-/白米饭/一碗），
+  // 不饿也先吃掉，别放凉，也别让一条通知把咱拽出门、把一锅饭白瞎了。
+  if (/能吃的：[^\n]*(dish-|白米饭|一碗|一碟)/.test(String(nowText || '')) || /做好了/.test(String(nowText || ''))) {
+    list.push({ kind: 'eat', why: '刚做好的饭先吃，别放凉', auto: false, urgent: 3 })
+  }
   if (hungry) list.push({ kind: 'eat', why: '饿了，先找地方吃', auto: false, urgent: 2 })
   // 卖鱼（2026-12-04 按守则统一）：守则「有鱼就卖」由鱼获自动卖（fishing.autoSell）和 tripQueue
   // 到站 sell-all 执行；这里不再产出 sell 决策，避免三条路径重复卖。
@@ -210,17 +217,22 @@ export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places =
   if (Number.isFinite(p.battery) && p.battery < 20) list.push({ kind: 'charge', why: `电量 ${p.battery}%，先充或改近的`, auto: true, urgent: 1 })
   if (taskIds.length) list.push({ kind: 'task', why: `有 ${taskIds.length} 条活（${taskIds[0]} 起）`, auto: true, urgent: 3 })
   if (taskCount > 0) list.push({ kind: 'plan', why: `今天还有 ${taskCount} 件没做完，挑一件接着做`, auto: false, urgent: 1 })
-  // 外卖额度（2026-12-03 规则书 delivery：每天最多 6 单）
-  // 钱包低于 300 先赚（2026-12-04 守则）：钱少时把接单/零工提到 urgent 2，别闲着
-  const poor = Number.isFinite(p.wallet) && p.wallet < 300
-  if (Number.isFinite(deliveryLeft) && deliveryLeft > 0 && !severeSick) {
-    list.push({ kind: 'delivery', why: `今天还能接 ${deliveryLeft} 单外卖，去店里看看单`, auto: false, urgent: poor ? 2 : 1 })
+  // 外卖 vs 零工：按「贝/小时」排，不看钱包厚薄（2026-12-04 master 定）
+  // 默认值：外卖 18–26 贝/单、一单 20–25 分钟 → 约 53 贝/时；零工 35 贝/班、60 分钟 → 35 贝/时
+  const deliveryRate = Number.isFinite(p.deliveryRate) ? p.deliveryRate : 22 / (25 / 60)
+  const workRate = Number.isFinite(p.workRate) ? p.workRate : 35 / 1
+  if (!noDispatch && Number.isFinite(deliveryLeft) && deliveryLeft > 0 && !severeSick) {
+    list.push({ kind: 'delivery', why: `今天还能接 ${deliveryLeft} 单外卖（约 ${Math.round(deliveryRate)} 贝/时），去店里看看单`, auto: false, urgent: deliveryRate >= workRate ? 2 : 1, rate: deliveryRate })
+  }
+  // 开班前先查单的闸（2026-12-04 master 定）：今天还没查过外卖单、额度还在 → 先去看单再进班
+  if (!noDispatch && orderCheckedToday === false && Number.isFinite(deliveryLeft) && deliveryLeft > 0 && !severeSick) {
+    list.push({ kind: 'delivery', why: '今天还没查过外卖单，先去看一眼再决定进不进班', auto: false, urgent: 3, rate: deliveryRate })
   }
   // 当天额度（2026-12-03 规则书 work/fishing：零工 4 班、钓鱼 20 竿）
   const workLeft = Math.max(0, 4 - p.workCount)
   const fishLeft = Math.max(0, 20 - p.fishCount)
-  if (workLeft > 0 && !severeSick) list.push({ kind: 'work', why: `今天还能上 ${workLeft} 班零工`, auto: false, urgent: poor ? 2 : 1 })
-  if (fishLeft > 0 && !veryTired) list.push({ kind: 'fish', why: `今天还能钓 ${fishLeft} 竿`, auto: false, urgent: 0 })
+  if (!noDispatch && workLeft > 0 && !severeSick) list.push({ kind: 'work', why: `今天还能上 ${workLeft} 班零工（约 ${Math.round(workRate)} 贝/时）`, auto: false, urgent: deliveryRate > workRate ? 1 : 2, rate: workRate })
+  if (fishLeft > 0 && !veryTired) list.push({ kind: 'fish', why: bjH >= 13 && bjH < 17 ? `下午了，钓鱼就这会儿——想钓去钓几竿（今天还剩 ${fishLeft} 竿），零工留到晚上` : `今天还能钓 ${fishLeft} 竿`, auto: false, urgent: bjH >= 13 && bjH < 17 ? 1 : 0 })
   // 跨区看电（守则：电不到四成不跨区）
   if (Number.isFinite(p.ebikePct) && p.ebikePct < 40) {
     list.push({ kind: 'charge', why: `电只有 ${p.ebikePct}%，别跨区跑远活`, auto: false, urgent: 1 })
@@ -229,7 +241,13 @@ export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places =
   // 叫醒额度不在这里判：插件层 wake-tick 有 dayMax/urgentGapMin，decide 只看「该干什么」。
   if (!list.length) {
     const near = nearPlace || placeList[0]
-    list.push({
+    // 2026-12-04 master 定：夜里（23:00–08:00）不派单，闲着就歇着/睡
+    list.push(noDispatch ? {
+      kind: 'rest',
+      why: '夜里不派单，在家歇着/睡',
+      auto: false,
+      urgent: 0,
+    } : {
       kind: 'idle',
       why: near
         ? `没急事：最近 ${near.name} 骑电动车 ${near.minutes} 分钟，先去看单/找活`
@@ -238,6 +256,13 @@ export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places =
       urgent: 0,
     })
   }
-  list.sort((a, b) => b.urgent - a.urgent)
+  list.sort((a, b) => (b.urgent - a.urgent) || ((b.rate || 0) - (a.rate || 0)))
+  // 2026-12-05 master 定：挑活时也要读记忆组的因果（之前只塞在唤醒提示里，挑活没看）。
+  // 不抢首选、只挂在候选表末尾，让执行/回话能带出来；不影响排序。
+  if (Array.isArray(memoryNotes) && memoryNotes.length) {
+    for (const note of memoryNotes.slice(0, 2)) {
+      if (note) list.push({ kind: 'note', why: `记忆：${String(note).slice(0, 80)}`, auto: false, urgent: 0 })
+    }
+  }
   return { ...p, bjH, decide: list[0], all: list }
 }

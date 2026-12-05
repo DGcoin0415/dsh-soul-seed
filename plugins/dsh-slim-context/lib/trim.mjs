@@ -17,7 +17,41 @@
 import path from 'node:path'
 import os from 'node:os'
 import fs from 'node:fs'
+import crypto from 'node:crypto'
 import { charsPerTokenFor, charsPerTokenForTool } from './tokenEstimate.mjs'
+
+// 2026-12-05 master 定：精确裁剪也要挪开「被搜到过的」条目（跟 fold-rounds 一个规则）。
+// recall-hits 由 memory-index 的 memory_sessions 写，哈希取消息前 80 字，两边算法一致。
+let _recallHitCache = { at: 0, set: new Set() }
+function loadRecallHits() {
+  const now = Date.now()
+  if (now - _recallHitCache.at < 60 * 1000) return _recallHitCache.set
+  const set = new Set()
+  try {
+    const file = path.join(os.homedir(), '.dsh', 'memory-index', 'recall-hits.jsonl')
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      if (!line) continue
+      try {
+        const e = JSON.parse(line)
+        if (e.hash) set.add(e.hash)
+      } catch {}
+    }
+  } catch {}
+  _recallHitCache = { at: now, set }
+  return set
+}
+function hitHashOfMessage(message) {
+  const msg = message
+  if (!msg) return ''
+  const text =
+    typeof msg === 'string'
+      ? msg
+      : Array.isArray(msg.content)
+        ? msg.content.map((c) => (typeof c === 'string' ? c : c?.text || '')).join('')
+        : String(msg.text || '')
+  if (!text) return ''
+  return crypto.createHash('sha1').update(text.slice(0, 80)).digest('hex').slice(0, 16)
+}
 import { countTokens } from './tokenizer.mjs'
 import { audit } from './audit.mjs'
 import { recordEstimate, settleEstimate, calibration } from './accuracy.mjs'
@@ -330,6 +364,17 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     if (freshIdx >= 0 && Array.isArray(plan.prune) && !plan.prune.includes(freshIdx)) {
       plan.prune.push(freshIdx)
     }
+    // 2026-12-05：被搜到过的（recall-hits 里有）不裁；fresh 保留（最新工具结果不算历史）
+    if (Array.isArray(plan.prune) && plan.prune.length) {
+      const hitSet = loadRecallHits()
+      if (hitSet.size) {
+        plan.prune = plan.prune.filter((i) => {
+          if (i === freshIdx) return true
+          const h = hitHashOfMessage(entries[i]?.message)
+          return !h || !hitSet.has(h)
+        })
+      }
+    }
     if (plan.prune.length === 0) {
       out.reason = '没有可压的老工具输出'
       audit(cfg, { sessionId: session.id, stage: 'trim', action: 'skip', reason: out.reason, before: Math.round(pct) })
@@ -342,6 +387,21 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     if (cfg.costGate !== false) {
       const forcePct = Math.max(0, Number(cfg.costGateForcePct) || 85)
       const payback = Math.max(1, Number(cfg.costGatePaybackRounds) || 3)
+      // 2026-12-05 master 定：拿 cost-meter 的真实缓存命中率校准——
+      // 命中率高（缓存值钱）就多等一轮再压，命中率低（缓存不值钱）就放宽。
+      let hitAdj = 1
+      let hitRateForLog = null
+      try {
+        const lg = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.dsh', 'storages', 'cost-meter', 'ledger.json'), 'utf8'))
+        const d = lg && lg.days ? lg.days[new Date().toISOString().slice(0, 10)] : null
+        const denom = (Number(d?.input) || 0) + (Number(d?.cacheRead) || 0)
+        if (denom > 0) {
+          hitRateForLog = Number(d.cacheRead) / denom
+          hitAdj = hitRateForLog >= 0.9 ? 1.2 : hitRateForLog < 0.7 ? 0.8 : 1
+        }
+      } catch {
+        // 读不到账本就按 1 倍
+      }
       let totalChars = 0
       for (const e of entries) totalChars += messageChars(e.message)
       const firstIdx = Math.min(...plan.prune)
@@ -355,8 +415,14 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
       const scale = totalChars > 0 ? tokens / totalChars : 0
       const savedTokens = Math.round(savedCharsPlan * scale)
       const recalcTokens = Math.round(charsAfter * scale)
-      if (pctBody < forcePct && savedCharsPlan * payback < charsAfter) {
-        out.reason = `缓存不划算：只省 ${savedTokens} tok，要重算 ${recalcTokens} tok（硬顶 ${forcePct}%）`
+      // 2026-12-05 master 定：撞顶兜底——总占用到硬顶就压，不看省多少。
+      // 撞 1M 上限的代价（整段全价重算 + 可能彻底卡死）比缓存损失大得多。
+      const hardCeil = Math.max(0, Number(cfg.costGateHardCeilPct) || 90)
+      // 2026-12-05 master 定：按钱算——省下的（全价×轮数）要盖过赔掉的（被压段原本命中、现在按全价重算的那部分）
+      const cacheRatio = Math.max(0, Math.min(1, Number(cfg.cachePriceRatio ?? 0.25)))
+      const loseRatio = 1 - cacheRatio
+      if (pctBody < forcePct && Number(pct) < hardCeil && savedCharsPlan * payback < charsAfter * loseRatio) {
+        out.reason = `缓存不划算：省 ${savedTokens} tok × ${payback} 轮 < 赔 ${recalcTokens} tok × ${(loseRatio * 100).toFixed(0)}%（硬顶 ${forcePct}%，命中率${hitRateForLog === null ? '未知' : Math.round(hitRateForLog * 100) + '%'}）`
         out.costGate = true
         stats.skipped += 1
         audit(cfg, { sessionId: session.id, stage: 'trim', action: 'cost-gate', reason: out.reason, before: Math.round(pct) })
@@ -373,10 +439,21 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     if (pctBody >= forcePct && cfg.forcePreferLatest !== false) {
       try {
         const all = planToolPrune(messages, { ...cfg, needChars: 0 })
-        const candidates = Array.isArray(all.prune) ? [...all.prune].sort((a, b) => b - a) : []
-        const rawTarget = Number(cfg.forceTrimTargetPct) || 75
-        const target = Math.max(cfg.pressureStartPct + 1, Math.min(forcePct - 1, rawTarget))
-        const needPct = Math.max(0.5, pctBody - target)
+        const rawCandidates = Array.isArray(all.prune) ? [...all.prune].sort((a, b) => b - a) : []
+        // 2026-12-05：被搜到过的（recall-hits 里有）不裁，先跳过去找没被搜过的
+        const hitSet = loadRecallHits()
+        const candidates = hitSet.size
+          ? rawCandidates.filter((i) => {
+              const h = hitHashOfMessage(entries[i]?.message)
+              return !h || !hitSet.has(h)
+            })
+          : rawCandidates
+        const rawTarget = Number(cfg.forceTrimTargetPct) || 45
+        // 12-05 修：原来 Math.max(pressureStartPct + 1, …) 在 forcePct=70 时会算出 71 > 当前占用，
+        // needPct 塌成 0.5——等于只压 1 个点，到线压了还是超窗。以正常目标为下限，且保证比当前低至少 3 个点。
+        let target = Math.max(cfg.pressureTargetPct, Math.min(forcePct - 1, rawTarget))
+        if (target > pctBody - 3) target = Math.max(cfg.pressureTargetPct, pctBody - 3)
+        const needPct = Math.max(3, pctBody - target)
         const factor = Number(calib.factor) > 0 ? Number(calib.factor) : 1
         const needCharsForce = Math.round((needPct / 100 * window / factor) * charsPerToken)
         const picked = []
@@ -543,9 +620,12 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
    * 一轮一份 ~2.5 万字（≈1.2 万 token），旧的不会自己掉，长会话必爆。
    * 这里每轮只留最新 N 条，其余原位换成一行指针（原文是每轮重新拼出来的，不用归档）。
    */
-  function pruneSystemCopies(agent, step, entries) {
+  function pruneSystemCopies(agent, step, entries, pct) {
     const out = { pruned: 0, queued: 0, savedChars: 0 }
     if (cfg.systemCopyPrune === false) return out
+    // 2026-12-05 master 定：快满了才收——占用没到线就别动，让副本先攒着
+    const triggerPct = Number(cfg.systemCopyTriggerPct) || 70
+    if (!(Number(pct) >= triggerPct)) return out
     const keep = Math.max(1, Number(cfg.systemCopyKeep) || 1)
     const sys = []
     for (const e of entries) {
@@ -558,6 +638,13 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     const maxPerRun = Math.max(1, Number(cfg.systemCopyPruneMax) || 12)
     const drop = sys.slice(0, sys.length - keep).slice(0, maxPerRun)
     if (drop.length === 0) return out
+    // 2026-12-05 master 定：攒批——但快爆了就不攒（占用 ≥ systemCopyUrgentPct 直接收，有多少收多少）
+    const minBatch = Math.max(1, Number(cfg.systemCopyMinBatch) || 3)
+    const minChars = Math.max(0, Number(cfg.systemCopyMinChars) || 30000)
+    const urgentPct = Number(cfg.systemCopyUrgentPct) || 85
+    const nearFull = Number(pct) >= urgentPct
+    const estChars = drop.reduce((a, e) => a + Math.max(0, messageChars(e.message) - 300), 0)
+    if (!nearFull && drop.length < minBatch && estChars < minChars) return out
     const session = agent && agent.session
     if (!session) return out
     // 预步骤里没有打开的步：交给 appender 排队，等 step/start 用真实 turn/step 补写。
@@ -643,9 +730,10 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
       }
     }
 
-    // 系统提示副本跟占用无关，每轮先收一次（2026-12-04 master 定，治「每轮重插」）
+    // 系统提示副本（2026-12-05 master 改）：以前跟占用无关、每轮先收一次，前缀每轮断；
+    // 现在攒批 + 快满了才收（占用 ≥ systemCopyTriggerPct 才动手）。
     try {
-      pruneSystemCopies(agent, step, entries)
+      pruneSystemCopies(agent, step, entries, pct)
     } catch (error) {
       stats.errors += 1
       ctx.logger?.warn?.(`[slim-context] 收系统提示副本出错：${error?.message ?? error}`)

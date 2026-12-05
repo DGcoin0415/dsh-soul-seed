@@ -262,7 +262,7 @@ const tmp6 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-notify-off-'))
 fs.cpSync(path.join(tmp5, 'shared'), path.join(tmp6, 'shared'), { recursive: true })
 fs.writeFileSync(
   path.join(tmp6, '.notify-config.json'),
-  JSON.stringify({ digestBacklog: false, digestHealth: false, staleCheck: false, staleAt: '00:00' }),
+  JSON.stringify({ digestBacklog: false, digestHealth: false, digestCost: false, staleCheck: false, staleAt: '00:00' }),
   'utf8',
 )
 const n6 = createNotify({ workspace: tmp6 })

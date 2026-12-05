@@ -23,20 +23,50 @@ export function makeHomeLife() {
       return wake.news
     }
 
-    // 生活杂项（2026-12-04 补）：在家闲着做一件家务/休闲，一天每样一次
-    if (!busy && /你在：家/.test(decideText)) {
+    // 在家闲着就轮着做件「不出门的事」（2026-12-05 master 定）：
+    // 读书读一段、听广播、泡茶、打扫、整理、伸展、泡脚、看窗外、剪指甲都算；
+    // 做完一件接着挑下一件，别做完一个就发呆。10 分钟最多一件，同一件 2 小时内不重复。
+    // 23:00–08:00 不做（睡觉时段）。
+    const bjHLife = Number(new Date(now + 8 * 3600e3).getUTCHours())
+    if (!busy && /你在：家/.test(decideText) && bjHLife >= 8 && bjHLife < 23) {
       try {
-        const dayL = String(bjDateKey(now) || '')
-        const doneL = wake.lifeDone && typeof wake.lifeDone === 'object' ? wake.lifeDone : {}
-        const opts = [['clean', '打扫'], ['tidy', '整理东西'], ['stretch', '伸展'], ['foot-soak', '泡脚'], ['tea', '泡杯茶'], ['radio', '听广播'], ['window', '看窗外']]
-        const pick = opts.find(([id, name]) => doneL[id] !== dayL && decideText.includes(name))
-        if (pick) {
-          await callMcpTool('world_do', { id: pick[0] })
-          doneL[pick[0]] = dayL
-          wake.lifeDone = doneL
-          saveWake(wake)
-          log(`生活：${pick[1]}`)
-          did += 1
+        const lastAt = Number(wake.lastLifeAt || 0)
+        if (now - lastAt >= 10 * 60_000) {
+          const recent = wake.lifeRecent && typeof wake.lifeRecent === 'object' ? wake.lifeRecent : {}
+          const fresh = (id) => !(recent[id] && now - Number(recent[id]) < 2 * 3600_000)
+          const opts = [
+            ['clean', '打扫'], ['tidy', '整理东西'], ['stretch', '伸展'], ['foot-soak', '泡脚'],
+            ['tea', '泡杯茶'], ['radio', '听广播'], ['window', '看窗外'], ['trim-nails', '剪指甲'],
+            // 2026-12-05 master 定：不行就躺一会儿——打盹、歇着也算
+            ['nap', '打个盹'], ['rest', '歇一会儿'],
+          ]
+          // 读书（2026-12-05 修：读到一半被打断就换书 → 先续读「读到一半」的那本，
+          // 其次没读过的，最后读完了从头再来）
+          const books = []
+          for (const ln of String(decideText).split(/\n/)) {
+            const m = ln.match(/read-([a-z0-9-]+)/)
+            if (!m) continue
+            const id = `read-${m[1]}`
+            if (books.some((b) => b.id === id)) continue
+            const reading = /读到第\s*\d+\s*\/\s*\d+\s*段/.test(ln) && !/读完了/.test(ln)
+            const done = /读完了/.test(ln)
+            books.push({ id, reading, done })
+          }
+          const readingBook = books.find((b) => b.reading)
+          const freshBook = books.find((b) => !b.done && fresh(b.id))
+          let pick = null
+          if (readingBook) pick = [readingBook.id, '续读一段书']
+          else if (freshBook) pick = [freshBook.id, '读一段书']
+          else pick = opts.find(([id]) => fresh(id)) || null
+          if (pick) {
+            await callMcpTool('world_do', { id: pick[0] })
+            recent[pick[0]] = now
+            wake.lifeRecent = recent
+            wake.lastLifeAt = now
+            saveWake(wake)
+            log(`生活：${pick[1]}（接着挑下一件）`)
+            did += 1
+          }
         }
       } catch (eL) {
         log(`生活杂项失败：${eL?.message || eL}`)
@@ -44,7 +74,7 @@ export function makeHomeLife() {
     }
 
     // 给主人盒子（2026-12-04 补）：在家、能放、今天没放过 → 放一样
-    if (!busy && /你在：家/.test(decideText) && /给主人的盒子/.test(decideText) && String(wake.lastLoveDay || '') !== String(bjDateKey(now))) {
+    if (!busy && /你在：家/.test(decideText) && bjHLife >= 8 && bjHLife < 23 && /给主人的盒子/.test(decideText) && String(wake.lastLoveDay || '') !== String(bjDateKey(now))) {
       try {
         const seg = String(decideText).split('给主人的盒子')[1] || ''
         const m = seg.match(/·\s*([^\n]+?)\s+((?:item|dish|food|snack|tea|gift)-[a-z0-9-]+)/)

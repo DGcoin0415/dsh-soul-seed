@@ -11,6 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { recordHeartbeat } from '../_shared/inject-heartbeat.mjs'
 
 export const name = 'dsh-tracks'
 export const inject = ['tools']
@@ -536,6 +537,100 @@ export function health() {
 
 export const selfCheck = health
 
+// ------------------------------------------------ 自动铺轨（2026-12-03 master 定）
+// 监听工具执行，把一轮里成功的 shell 命令攒起来；空闲 45 秒后，
+// 去掉只读命令（ls/read/grep 之类），剩 ≥2 条就写进运维页「自动轨道·待审」。
+// 纯本地规则、不调模型；任何错误只记日志，不影响插件本身。
+const AUTO_READONLY =
+  /^(ls|dir|cat|type|head|tail|get-content|get-childitem|select-string|select-object|where|grep|rg|find|test-path|get-filehash|node --check|git status|git log|git diff|echo|write-host|pwd)\b/i
+const AUTO_IDLE_MS = 45 * 1000
+const AUTO_MIN = 2
+const AUTO_MAX = 12
+const autoBuf = new Map()
+
+function isShellTool(name) {
+  return /^(bash|shell|pwsh|powershell|exec|terminal_run)$/i.test(String(name || ''))
+}
+
+function cmdOf(args) {
+  if (!args || typeof args !== 'object') return ''
+  return String(args.command || args.cmd || args.script || '').trim()
+}
+
+function resultLooksOk(result) {
+  try {
+    if (result && typeof result === 'object') {
+      if (result.ok === false) return false
+      if (Number(result.exitCode) > 0) return false
+      if (Number(result.exit_code) > 0) return false
+    }
+    const s = typeof result === 'string' ? result : JSON.stringify(result || '')
+    if (/"exit_?code"\s*:\s*[1-9]/.test(s)) return false
+    if (/exit code:\s*[1-9]/i.test(s)) return false
+    if (/"ok"\s*:\s*false/.test(s)) return false
+    return true
+  } catch {
+    return true
+  }
+}
+
+function appendAutoDraft(cmds) {
+  const file = trackFile()
+  let raw = ''
+  try {
+    raw = fs.readFileSync(file, 'utf8')
+  } catch {
+    raw = ''
+  }
+  const stamp = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+  const day = stamp.slice(0, 10)
+  const header = '## 自动轨道·待审'
+  const block = [
+    `- 自动轨道·${day} 草稿（${stamp} 抽的，审过挪进固定轨道）：`,
+    ...cmds.map((c, i) => `  ${i + 1}. ${String(c).replace(/\s+/g, ' ').slice(0, 160)}`),
+    '  ↳ 退回：没验证过的段落别当固定轨道用',
+  ].join('\n')
+  const idx = raw.indexOf(header)
+  if (idx >= 0) {
+    const end = raw.indexOf('\n', idx)
+    raw = end === -1 ? raw + '\n' + block : raw.slice(0, end + 1) + '\n' + block + raw.slice(end + 1)
+  } else {
+    raw =
+      raw.replace(/\s*$/, '') +
+      '\n\n' +
+      header +
+      '\n\n- （dsh-tracks 自动抽的命令序列，审过再挪进上面的固定轨道）\n\n' +
+      block +
+      '\n'
+  }
+  atomicWriteFile(file, raw)
+}
+
+function flushAutoDraft(sessionId) {
+  const buf = autoBuf.get(sessionId)
+  if (!buf) return
+  autoBuf.delete(sessionId)
+  const cmds = buf.cmds.filter((c) => c && !AUTO_READONLY.test(c.trim())).slice(0, AUTO_MAX)
+  if (cmds.length < AUTO_MIN) return
+  try {
+    appendAutoDraft(cmds)
+    pluginLog(`自动铺轨：抽了 ${cmds.length} 条命令写进待审`)
+  } catch (err) {
+    pluginLog(`自动铺轨写草稿失败：${(err && err.stack) || err}`)
+  }
+}
+
+// 给自测用的钩子（生产代码不依赖它）
+export const autoDraft = {
+  isShellTool,
+  cmdOf,
+  resultLooksOk,
+  isReadonly: (cmd) => AUTO_READONLY.test(String(cmd || '').trim()),
+  appendAutoDraft,
+  flushAutoDraft,
+  handlePostExecute,
+}
+
 export function run(args = {}) {
   const action = String(args.action || 'list').trim().toLowerCase()
   try {
@@ -551,7 +646,40 @@ export function run(args = {}) {
   }
 }
 
+// 工具执行后钩子的处理逻辑（抽出来是为了能单测「一定调 next」——2026-12-03 踩过不调 next 整条工具链挂掉）
+function handlePostExecute(exec, result, next) {
+  try {
+    const toolName = exec?.name || exec?.tool?.name || ''
+    if (isShellTool(toolName)) {
+      const sid = String(exec?.session?.id || exec?.agent?.session?.id || exec?.sessionId || 'unknown')
+      const cmd = cmdOf(exec?.args || exec?.arguments || exec?.input)
+      if (cmd && resultLooksOk(result)) {
+        let buf = autoBuf.get(sid)
+        if (!buf) {
+          buf = { cmds: [], timer: null }
+          autoBuf.set(sid, buf)
+        }
+        buf.cmds.push(cmd)
+        if (buf.cmds.length > 40) buf.cmds.shift()
+        if (buf.timer) clearTimeout(buf.timer)
+        buf.timer = setTimeout(() => flushAutoDraft(sid), AUTO_IDLE_MS)
+        if (buf.timer.unref) buf.timer.unref()
+      }
+    }
+  } catch {}
+  // 关键：必须把控制权交回下一环，否则整个工具链拿到 undefined
+  if (typeof next === 'function') return next()
+}
+
 export function apply(ctx) {
+  // ------------------------------------------------ 自动铺轨（2026-12-03 master 定）
+  // 监听工具执行：成功且非只读的 shell 命令攒进会话缓冲，空闲 45 秒后抽成待审草稿。
+  try {
+    ctx.on('tools/post-execute', handlePostExecute)
+  } catch (err) {
+    pluginLog(`自动铺轨监听没挂上：${(err && err.stack) || err}`)
+  }
+
   // ------------------------------------------------ 防重做钩子（2026-12-02 master 定）
   // 改插件源码后自动跑一遍 check-done（这功能以前做过没），结果塞回会话，不等谁提醒。
   // 注意：DSH 只有 tool/call 事件（事后），没有执行前拦截，所以是「改完立刻提示」，
@@ -605,7 +733,7 @@ export function apply(ctx) {
       toolCtx.tools.register({
         name: 'track',
         description:
-          '固定轨道（运维页「固定轨道」小节）读写：action=list 列全部（名+一句话+行号）；show 看一条全文；' +
+          '【tracks·轨道】 固定轨道（运维页「固定轨道」小节）读写：action=list 列全部（名+一句话+行号）；show 看一条全文；' +
           'search 按关键词搜；add 补一条（name、steps 必填，fallback 选填，重名不重复加）；' +
           'log 记一次运行（name、result=成功/失败/部分，note 选填）。',
         parameters: {
@@ -647,6 +775,7 @@ export function apply(ctx) {
         // 5 秒缓存，同一轮里拼多次提示只读一次文件。
         let cache = null
         const text = () => {
+          recordHeartbeat('tracks')
           try {
             if (cache && Date.now() - cache.at < 5000) return cache.text
             cache = { text: hardRulesPrompt(), at: Date.now() }

@@ -162,6 +162,50 @@ try {
   const h = mod.health()
   record('⑩ health 报告组数/可用/耗时', h.ok === true && h.groups >= 10 && h.searchAvailable === true && typeof h.lastQueryMs === 'number', show(h))
   record('⑩b selfCheck 是 health 别名', mod.selfCheck === mod.health, '')
+
+  // ⑪ 分层 tierOf（2026-12-05 HSFG 三分）：纯函数，不碰文件。
+  const tierOk =
+    typeof mod.tierOf === 'function' &&
+    mod.tierOf('shared/任务.md') === 'goal' &&
+    mod.tierOf('plugins/dsh-x/index.js') === 'code' &&
+    mod.tierOf('shared/资料/说话规矩.md') === 'fact'
+  record('⑪ tierOf 分 goal/fact/code', tierOk, show({ fn: typeof mod.tierOf }))
+
+  // ⑫ 新模块都能加载、导出都在（不真跑，只查接线）。
+  const lib = async (f) => import(pathToFileURL(path.join(HERE, 'lib', f)).href)
+  const assoc = await lib('assoc.mjs')
+  const edges = await lib('edges.mjs')
+  const sleep = await lib('sleep-consolidate.mjs')
+  const evalMod = await lib('memory-eval.mjs')
+  const night = await lib('night-job.mjs')
+  const causal = await lib('causal-extract.mjs')
+  record(
+    '⑫ 新模块导出齐全',
+    typeof assoc.assocFromLines === 'function' &&
+      typeof assoc.buildAssociations === 'function' &&
+      typeof assoc.findAssociations === 'function' &&
+      typeof edges.listEdges === 'function' &&
+      typeof edges.edgeStats === 'function' &&
+      typeof sleep.sleepConsolidate === 'function' &&
+      typeof sleep.readSleepReport === 'function' &&
+      typeof evalMod.runMemoryEval === 'function' &&
+      typeof night.runNightJob === 'function' &&
+      typeof night.nightJobDoneToday === 'function' &&
+      typeof causal.extractCausal === 'function',
+    'lib 模块导出检查'
+  )
+
+  // ⑬ assocFromLines：纯字符串统计，给两句带 query 的文本。
+  const aLines = assoc.assocFromLines(['马桶这个牌子是潜水艇，价格一千四', '坐便器安装费150元'], '马桶')
+  record(
+    '⑬ assocFromLines 抽得出关联词',
+    aLines && aLines.query === '马桶' && Array.isArray(aLines.related) && aLines.related.length >= 1,
+    show(aLines)
+  )
+
+  // ⑭ 关联边空库也要能返回结构（不抛）。
+  const aStatus = assoc.assocStatus()
+  record('⑭ assocStatus 不抛', aStatus && typeof aStatus.edges === 'number', show(aStatus))
 } catch (err) {
   record('自检主流程', false, String((err && err.stack) || err))
 } finally {

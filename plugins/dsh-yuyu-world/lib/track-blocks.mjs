@@ -11,21 +11,21 @@ import fs from 'node:fs'
 
 const EAT_NEXT = ['work', 'delivery', 'fish', 'home']
 export const DEFAULT_BLOCKS = [
-  { id: 'eat-canteen', kind: 'eat', label: '食堂吃饭', place: 'canteen', action: '', window: '06:30-09:30,11:00-13:30,17:00-20:30', optional: false, priority: 4, note: '便宜、近，饭点首选', next: EAT_NEXT },
-  { id: 'eat-snack', kind: 'eat', label: '小吃街吃', place: 'snack-street', action: '', window: '10:30-22:00', optional: true, priority: 3, note: '选择多，顺路看单', next: EAT_NEXT },
-  { id: 'eat-hongtang', kind: 'eat', label: '红汤记', place: 'hongtang-mlt', action: '', window: '10:00-21:00', optional: true, priority: 3, note: '米粉，饭点窗口', next: EAT_NEXT },
-  { id: 'eat-fengling', kind: 'eat', label: '榕下米粉', place: 'fengling-rice', action: '', window: '06:30-21:00', optional: true, priority: 3, note: '早饭/午饭都行', next: EAT_NEXT },
-  { id: 'eat-bbq', kind: 'eat', label: '渔火烧烤', place: 'bbq', action: '', window: '17:00-02:00', optional: true, priority: 2, note: '晚上开得晚', next: EAT_NEXT },
-  { id: 'garden', kind: 'garden', label: '菜地打理', place: 'beipo-garden', action: '', window: '08:00-10:00', optional: true, priority: 3, note: '缺水浇水 / 有草除草 / 有虫捉虫 / 熟了收' },
-  { id: 'recycle', kind: 'sell', label: '卖废品', place: 'recycle', action: '', window: '08:00-18:00', optional: true, priority: 2, note: '攒够废品顺路卖' },
-  { id: 'seafood', kind: 'sell', label: '卖鱼', place: 'seafood', action: '', window: '10:00-22:00', optional: true, priority: 2, note: 'profile 里有鲜鱼才去' },
+  { id: 'eat-canteen', kind: 'eat', label: '食堂吃饭', place: '', action: '', window: '06:30-09:30,11:00-13:30,17:00-20:30', optional: false, priority: 4, note: '便宜、近，饭点首选', next: EAT_NEXT },
+  { id: 'eat-snack', kind: 'eat', label: '小吃街吃', place: '', action: '', window: '10:30-22:00', optional: true, priority: 3, note: '选择多，顺路看单', next: EAT_NEXT },
+  { id: 'eat-hongtang', kind: 'eat', label: '红汤记', place: '', action: '', window: '10:00-21:00', optional: true, priority: 3, note: '米粉，饭点窗口', next: EAT_NEXT },
+  { id: 'eat-fengling', kind: 'eat', label: '榕下米粉', place: '', action: '', window: '06:30-21:00', optional: true, priority: 3, note: '早饭/午饭都行', next: EAT_NEXT },
+  { id: 'eat-bbq', kind: 'eat', label: '渔火烧烤', place: '', action: '', window: '17:00-02:00', optional: true, priority: 2, note: '晚上开得晚', next: EAT_NEXT },
+  { id: 'garden', kind: 'garden', label: '菜地打理', place: '', action: '', window: '08:00-10:00', optional: true, priority: 3, note: '缺水浇水 / 有草除草 / 有虫捉虫 / 熟了收' },
+  { id: 'recycle', kind: 'sell', label: '卖废品', place: '', action: '', window: '08:00-18:00', optional: true, priority: 2, note: '攒够废品顺路卖' },
+  { id: 'seafood', kind: 'sell', label: '卖鱼', place: '', action: '', window: '10:00-22:00', optional: true, priority: 2, note: 'profile 里有鲜鱼才去' },
   { id: 'work', kind: 'work', label: '打工', place: '', action: '', window: '09:00-21:00', optional: true, priority: 2, note: '零工，按贝/小时挑店' },
   { id: 'delivery', kind: 'delivery', label: '送外卖', place: '', action: '', window: '11:00-13:00,17:00-19:00,22:00-01:00', optional: true, priority: 3, note: '饭点窗口、没满 6 单先跑' },
   { id: 'fish', kind: 'fish', label: '钓鱼', place: '', action: '', window: '05:00-22:00', optional: true, priority: 1, note: '水边挂竿，一天最多 20 竿' },
-  { id: 'lottery', kind: 'fun', label: '彩票站抄价', place: 'lottery', action: '', window: '10:00-21:00', optional: true, priority: 1, note: '路过抄价，买不买看心情' },
-  { id: 'flea', kind: 'fun', label: '旧货市集', place: 'flea', action: '', window: '18:00-23:00', optional: true, priority: 1, note: '逛旧货 / 租摊卖东西' },
-  { id: 'cinema', kind: 'fun', label: '看电影', place: 'cinema', action: '', window: '12:00-22:00', optional: true, priority: 0, note: '有闲钱、心情好才去' },
-  { id: 'home', kind: 'home', label: '回家', place: 'home', action: '', window: '21:30-23:59', optional: false, priority: 4, note: '22 点后必须回 / 洗澡睡觉' },
+  { id: 'lottery', kind: 'fun', label: '彩票站抄价', place: '', action: '', window: '10:00-21:00', optional: true, priority: 1, note: '路过抄价，买不买看心情' },
+  { id: 'flea', kind: 'fun', label: '旧货市集', place: '', action: '', window: '18:00-23:00', optional: true, priority: 1, note: '逛旧货 / 租摊卖东西' },
+  { id: 'cinema', kind: 'fun', label: '看电影', place: '', action: '', window: '12:00-22:00', optional: true, priority: 0, note: '有闲钱、心情好才去' },
+  { id: 'home', kind: 'home', label: '回家', place: '', action: '', window: '21:30-23:59', optional: false, priority: 4, note: '22 点后必须回 / 洗澡睡觉' },
 ]
 
 export function toMin(hhmm) {

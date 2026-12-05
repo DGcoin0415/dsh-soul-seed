@@ -15,6 +15,13 @@ export const RUN_TIMEOUT = 10 * 60 * 1000
 
 export const CHECKS = [
   {
+    target: 'crop',
+    script: 'crop-check.mjs',
+    desc: '裁剪健康',
+    note: '空转率 / system-prune 频率',
+  },
+
+  {
     target: 'plugins',
     script: 'scan-plugins.mjs',
     desc: '插件巡检',

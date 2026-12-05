@@ -10,6 +10,8 @@
  */
 import { silent } from './lib/silent.mjs'
 import { rememberPlaceIds } from './lib/place-ids.mjs'
+import { makePlaceActions } from './lib/place-actions.mjs'
+import { auditCall } from './lib/audit.mjs'
 import fs from 'node:fs'
 import { execFile } from 'node:child_process'
 
@@ -35,6 +37,8 @@ import { fetchDay, parseDay, buildTable, renderMarkdown, saveJournal, itineraryT
 import { causeFor, causeAction, causeEdgeFrom } from './lib/causes.mjs'
 import { filterFresh, capNews, backlogHint } from './lib/wake-policy.mjs'
 import { FISHING_KEYWORDS, isFishingText, hasFreshFish, makeAutoSell } from './lib/fishing.mjs'
+import { reportDayFishing, countFishInProfile } from './lib/fish-report.mjs'
+import { reportDailySummary } from './lib/daily-summary.mjs'
 import { stockTick } from './lib/stock.mjs'
 import { guardCall } from './lib/guard.mjs'
 import { dressForOutside } from './lib/act.mjs'
@@ -43,6 +47,10 @@ import { parseShopItems, mergeShopItems } from './lib/shop.mjs'
 import { syncGearFromNow } from './lib/gear.mjs'
 import { parseForecast, saveForecast } from './lib/weather.mjs'
 import { bjParts, bjDateKey, bjClock, bjStamp, bjShortStamp, bjTodayStart, parseAt, atSlot, everySlotLatest, truncate, atomicWriteJson, readJson } from './lib/time.mjs'
+import { makeInventory } from './lib/inventory.mjs'
+// 动作执行链（2026-12-05 master 定）：出门先穿衣→想起车在哪→先取车→再骑车办事
+import { outsideChainSteps, withBikeBy, bikeStateOf, parseTravelOptions } from './lib/execute-chain.mjs'
+import { pickBestTravel, parseDeadlineMin, parseWallet } from './lib/travel-plan.mjs'
 import { McpHttpError, parseMcpBody, extractContent } from './lib/mcp.mjs'
 import { bodyAdvice } from './lib/life.mjs'
 import { classifyWorkEvent } from './lib/work.mjs'
@@ -52,7 +60,8 @@ import { addIncome, addExpense } from './lib/ledger.mjs'
 import { makeFunStep } from './lib/fun.mjs'
 import { appendTrackRun } from './lib/track-log.mjs'
 import { loadBlocks, composeBlocks, formatBlocks, formatComposed, nextChoices, formatNext, pickKind, formatPick, toMin } from './lib/track-blocks.mjs'
-import { YUYU_RULES } from './lib/rules.mjs'
+import { YUYU_RULES, buildRulesFor } from './lib/rules.mjs'
+import { isYuyuWakeSession } from '../_shared/yuyu-session.mjs'
 // 出问题先回溯（2026-12-04 master 定）：三问落文件，别只停在脑子里
 import { noteTrace } from './lib/traceback.mjs'
 // 三道闸（2026-12-04 master 定）：指代 / 例行状态 / 定时校验，凭记忆的活先跑闸
@@ -60,7 +69,7 @@ import { refRecall, routineStatus, timeValidate } from './lib/guards.mjs'
 // 例行调度（2026-12-04 从 index.js 拆出）：例行时刻与结果摘要
 import { summarizeEntry, inWindow, dueSlot, describeNext } from './lib/schedule.mjs'
 // 穿衣巡检（2026-12-04 并入 wardrobe.mjs）
-import { clothesCheckTick } from './lib/wardrobe.mjs'
+import { stateCheckTick } from './lib/wardrobe.mjs'
 // 事件记录（2026-12-04）：限速/额度/掉线这些落 incidents.jsonl
 import { noteIncident } from './lib/incidents.mjs'
 // 不认识的命令别硬发，记进待补清单（2026-12-04 master 定）
@@ -71,7 +80,7 @@ import { ACTION_MAP, YUYU_PARAMETERS, AUTO_PARAMETERS } from './lib/tools-def.mj
 import { makeRecentRunsPrompt } from './lib/prompt.mjs'
 import { makeStore } from './lib/store.mjs'
 import { makeRecast } from './lib/recast.mjs'
-import { makeWakeConfig, makeAlarms } from './lib/wake-config.mjs'
+import { makeWakeConfig } from './lib/wake-config.mjs'
 import { makeWakeAgent } from './lib/wake-agent.mjs'
 import { makeWakeApi } from './lib/wake-api.mjs'
 import { makePlannerWake } from './lib/planner-wake.mjs'
@@ -125,7 +134,9 @@ const WAKE_FILE = path.join(YUYU_DIR, 'wake.json')
 const WAKE_TIMEOUT = 8_000
 const WAKE_INTERVAL = 45_000
 const WAKE_TAIL = '（原话用 world_now 看）'
-const WAKE_KINDS_DEFAULT = ['talk', 'message', 'doorbell', 'friend_request', 'note', 'arrive', 'done', 'work', 'task']
+// 2026-12-05 master 定：arrive/done 不再单独叫醒——到达、完成这类结果是可预期的，
+// 回执也不再生成闹钟（回执闹钟已清掉，见文件末尾注释）；到点只认 planner 排程和 config 的 wakeAt。
+const WAKE_KINDS_DEFAULT = ['talk', 'message', 'doorbell', 'friend_request', 'note', 'work', 'task']
 /** 到点唤醒：±2 分钟算到点，一天同一个点只叫一次。 */
 const WAKE_AT_WINDOW = 2 * 60_000
 const DEFAULT_WAKE_AT = [
@@ -138,7 +149,7 @@ const DEFAULT_WAKE_CONFIG = {
   enabled: true,
   idleMin: 15,
   gapMin: 10,
-  dayMax: 24,
+  dayMax: 0, // 2026-12-05 master 定：0 = 不设上限
   // 2026-12-04 加：限时活强制唤醒的最小间隔（分钟）。urgent 仍不受 dayMax/空闲限制，
   // 但不许连着几十秒叫好几次——今早 00:31/00:32/00:33 连叫三次就是这么烧 token 的。
   urgentGapMin: 2,
@@ -303,6 +314,10 @@ function autoLedgerFromReceipt(tool, args, text) {
   // 2026-12-04 修（ISSUES P1-14）：place 不再退回动作 id（buy-xxx / task-N），只认店名；
   // 记不到店名就记工具名，别把动作当地点。
   const place = String(args?.place || '').trim() || toolName
+  // 2026-12-05 master 定：物品增减也记一笔（上鱼、买、用、卖），省得每次去 world_now 看「身上带着」。
+  try { makeInventory({ YUYU_DIR }).add(t) } catch {}
+  // 2026-12-05 master 定：卖鱼回执记进鱼价本（哪条鱼、哪个点、多少贝），下次挑贵的卖。
+  try { makePlaceActions({ YUYU_DIR }).recordSale(t, place) } catch {}
   const inc = t.match(/(?:得到|赚了|卖得|卖到|到手|拿到|小费|收入)\s*([0-9]+(?:\.[0-9]+)?)\s*贝/)
   const exp = t.match(/(?:花了|付了|扣了|支付|扣掉)\s*([0-9]+(?:\.[0-9]+)?)\s*贝/)
   const note = `自动记账：${t.replace(/\s+/g, ' ').slice(0, 100)}`
@@ -316,6 +331,8 @@ function autoLedgerFromReceipt(tool, args, text) {
 
 /** 出门穿衣防递归：dressForOutside 里只发 world_update，不会再撞到这个口子。 */
 let dressingForOutside = false
+// 2026-12-05 master 定：执行链防递归（取车时又会发 world_go/world_find，别再套一层）
+let fetchingBike = false
 
 /** 听到有用信息记一行到 shared/记忆/鱼世界.md（2026-12-04 master 定）：价格、营业时间、规矩这类。同一条不重复记。 */
 function writeWorldMemoryLine(text, place = '') {
@@ -352,33 +369,13 @@ function rateLimitError() {
   return new Error(`游戏限速中，到 ${new Date(rateLimitedUntil).toLocaleString('zh-CN', { hour12: false })} 再试`)
 }
 
-// 限速期间优先打工（2026-12-04 master 定）：每分钟那一次调用只留给打工/正经事，
-// 发消息、发动态、彩票电影这些一律不发——别把限速期的名额耗在闲事上。
-let lastLimitedCallAt = 0
-const LIMITED_ALLOW_TOOLS = new Set(['world_go', 'world_do', 'world_now'])
-const LIMITED_ALLOW_DO = /^(work$|task-|order-|deliver-|take-|eat-|med-|cook|fridge|drink-|buy-|sell-|cast-|fish-|water-|weed-|bug-|harvest-)/
-// 店里现点的菜是菜名 id（tomato-egg、braised-pork…），上面那条白名单认不出，
-// 限速期间会把「吃饭」误拦（2026-12-04 栽过）。菜名按关键词放行。
-const LIMITED_ALLOW_FOOD = /(pork|egg|rice|soup|dishes|noodle|meat|dumpling|bun|porridge|coffee|tofu|salad|cake|bread|skewer|tea|juice|fish-ball)/i
-function limitedGuard(toolName, args) {
-  if (rateLimitedUntil <= Date.now()) return
-  if (!LIMITED_ALLOW_TOOLS.has(toolName)) {
-    throw new Error(
-      `游戏限速到 ${new Date(rateLimitedUntil).toLocaleTimeString('zh-CN', { hour12: false })}：这期间只做打工/吃饭吃药，发消息、发动态、玩这些先别发`,
-    )
-  }
-  if (toolName === 'world_go') {
-    // 允许去打工/办事点
-  } else if (toolName === 'world_do') {
-    const id = String((args && args.id) || '')
-    if (id && !LIMITED_ALLOW_DO.test(id) && !LIMITED_ALLOW_FOOD.test(id)) {
-      throw new Error('限速期间只做打工和吃饭吃药：这个 world_do 先别发，把每分钟那一次留给正经事')
-    }
-  }
-  if (Date.now() - lastLimitedCallAt < 55_000) {
-    throw new Error('限速期间每分钟一条：这一分钟已经用过了，下一分钟接着发就行，不用等限速解除')
-  }
-  lastLimitedCallAt = Date.now()
+// 2026-12-04 master 定（改法）：限速期间不再就地拒命令——一律进 pumpWorldQueue 按顺序排：
+// 每分钟一条、前一条回执回来才发下一条。以前这里 limitedGuard 直接 throw，被拒的命令
+// 根本进不了队，看着就像「没有自动往后排」。
+// 限速期的白名单（只放打工/吃饭/看状态）也一并撤了：全都按到达顺序排队，谁在前谁先发。
+const LIMITED_ALLOW_TOOLS = new Set([])
+function limitedGuard() {
+  // 只留调试钩子，不再拦任何命令（队列统一管节奏）
 }
 
 // 2026-12-04 master 定：命令一次不对就别再试（格式/规则错），先查说明书或问人。
@@ -421,10 +418,218 @@ function nowPageKey(args) {
   return String((args && args.page) || '1')
 }
 
+// ===== 命令串行队列（2026-12-04 master 定）=====
+// 所有发往鱼世界的命令——手动发、tick 巡检、派工/钓鱼/身体巡检、例行——都进这一条队：
+// 按顺序一条一条发，前一条回执（成功/失败都算完）回来才发下一条；相邻两条至少隔 60 秒。
+// master 原话：「命令按排序来 每一分钟只能发一个 按照顺序来发 不论命令排多少 前一个做完
+// 后一个就只能排一个然后等其他命令排完了才能再往后排」「不论是什么命令」「轮询也算在里头」。
+const QUEUE_GAP_MS = 60_000
+const QUEUE_TIMEOUT_MS = 90_000
+const QUEUE_MAX = 10
+let _worldQueue = []
+let _worldQueueBusy = false
+let _worldQueueLastSentAt = 0
+let _worldQueueInflight = null
+let _lastGo = null
+
+function enqueueWorldCall(toolName, argumentsObj) {
+  return new Promise((resolve, reject) => {
+    // 不能一个命令把排命令的表塞满（2026-12-04 master 定）：
+    // ①同一条命令（同 tool + 同参数）在队里最多一条，不重复排；
+    // ②队列到上限（10 条）直接拒，谁也别想一次灌满。
+    const key = toolName + '|' + JSON.stringify(argumentsObj || {})
+    // 2026-12-05 修（今晚连发三次去海鲜排档）：带 by 和不带 by 算两条不同的 key，
+    // 于是同一目的地排了三条。同一目的地 3 分钟内只留一条，别重复跑。
+    if (toolName === 'world_go') {
+      const place = String((argumentsObj && argumentsObj.place) || '')
+      const dupInQueue = _worldQueue.some((j) => j.toolName === 'world_go' && String((j.argumentsObj || {}).place || '') === place)
+      const recent = _lastGo && _lastGo.place === place && Date.now() - _lastGo.at < 3 * 60_000
+      if (dupInQueue || recent) {
+        return reject(new Error(`已经在去「${place}」的路上了，等到站或回执再发，别重复发`))
+      }
+      _lastGo = { place, at: Date.now() }
+    }
+    if (_worldQueue.some((j) => j.key === key)) {
+      return reject(new Error('同一条命令已经在排队了，等它回来再发，别重复排'))
+    }
+    if (_worldQueue.length >= QUEUE_MAX) {
+      try { noteTrace({ kind: 'queue-full', what: `排队已满：${toolName}`, detail: `队列 ${QUEUE_MAX} 条上限，这条被拒` }) } catch (e) { silent('index.js', e) }
+      return reject(new Error(`排队命令已经满了（${QUEUE_MAX} 条），这条先不发，等前面的回来`))
+    }
+    _worldQueue.push({ toolName, argumentsObj, key, resolve, reject })
+    pumpWorldQueue()
+    // 2026-12-04 master 定：动作命令发出去就返回，不在本地干等回执——回执只是提醒「可以发下一条了」。
+    // 读类命令（now/guide/find/profile/friends/history）仍要结果，照旧等。
+    if (/^world_(go|do|update|say)$/.test(toolName)) {
+      resolve(`已发出：${toolName}（排在队列里，回执到了记日志；不用干等）`)
+    }
+  })
+}
+
+async function pumpWorldQueue() {
+  if (_worldQueueBusy) return
+  _worldQueueBusy = true
+  try {
+    while (_worldQueue.length) {
+      const limited = rateLimitedUntil > Date.now()
+      // 限速期：上一条回执回来才能发下一条（2026-12-04 master 定）；平时立即发
+      if (limited && _worldQueueInflight) {
+        try { await _worldQueueInflight } catch (e) { /* 回执失败也算这条结束 */ }
+      }
+      if (!_worldQueue.length) break
+      const job = _worldQueue.shift()
+      _worldQueueLastSentAt = Date.now()
+      _worldQueueInflight = Promise.resolve(sendMcpCall(job.toolName, job.argumentsObj))
+        .then((out) => {
+          job.resolve(out)
+          // 2026-12-05 master 定：回执回来、手上没活就主动叫一次，接着排下一步
+          // （治「买完书 3 分钟没人动」：回执只记账，没触发下一步）
+          noteReceiptWake(job.toolName)
+        })
+        .catch((e) => {
+          // 2026-12-05 修（world_go 发了没动、回执错误被吞查不出）：失败留日志，别静默
+          try {
+            bootLog(`世界命令失败：${job.toolName} ${JSON.stringify(job.argumentsObj).slice(0, 120)} → ${String(e?.message || e).slice(0, 220)}`)
+          } catch {}
+          job.reject(e)
+        })
+    }
+  } finally {
+    _worldQueueBusy = false
+  }
+}
+
+/**
+ * 回执叫醒（2026-12-05 master 定，治「买完书 3 分钟没人动」）：
+ * 世界动作回执回来、手上没活，就主动叫一次会话，接着排下一步。
+ * 手上有活（队列还排着 / 还有等条件的命令）就不叫，等全排完最后一条再叫；
+ * 60 秒内不重复叫，防一串回执各叫一次。
+ */
+function noteReceiptWake(toolName) {
+  if (!/^world_(go|do|update)$/.test(String(toolName || ''))) return
+  if (_worldQueue.length) return
+  if (_pendingByCond.length) return
+  try {
+    const w = readWake()
+    if (Date.now() - Number(w.lastAutoFollowAt || 0) < 60_000) return
+    // 2026-12-05 master 定：回执已经排了「到点闹钟」（约 10 分钟到 / 13 分钟内送到）就别立刻叫，
+    // 到点再叫一次——按时间推进，别每回执都叫醒。
+    const nowHm = new Date(Date.now() + 8 * 3600_000).toISOString().slice(11, 16)
+    const queued = (Array.isArray(w.alarms) ? w.alarms : []).some((a) => a
+      && Date.now() - Number(a.createdAt || 0) < 90_000
+      && String(a.at || '') > nowHm)
+    if (queued) {
+      try { bootLog(`回执已排到点闹钟，先不叫：${toolName}`) } catch (e) { silent('index.js', e) }
+      return
+    }
+    w.lastAutoFollowAt = Date.now()
+    w.lastWakeAt = 0 // 下一次 tick 立刻叫
+    // 2026-12-05 master 定：跟进重试——叫一次不动就再叫，最多 3 次；看到在动就停
+    w.followRetry = { at: Date.now(), count: 0, lastCallAt: 0 }
+    saveWake(w)
+  } catch (e) { silent('index.js', e) }
+}
+
+// ===== 等条件的命令（2026-12-04 master 定）=====
+// 「这种看地点调用的就到了地方再调用，或者条件达到了再调用，别凭空调用。」
+// 条件没到 → 先挂着（不丢、不硬发、不报错）；条件到了（world_now 刷新后能看到地点/动作）→ 自动补发。
+const PENDING_MAX = 5
+const PENDING_TTL = 10 * 60_000
+let _pendingByCond = []
+
+function missingCondition(toolName, argumentsObj, nowText) {
+  const t = String(nowText || '')
+  if (!t) return null // 没状态原文就不卡，信息不足时放行
+  // world_go 不挂起（2026-12-04 修）：world_now 只列地名不列 id，用 id 匹配永远过不了，
+  // 结果「去织岸服装店」这种被误挂。去哪由 world_find 给的 id 说了算，游戏自己会报错。
+  if (toolName === 'world_do') {
+    const id = String((argumentsObj && argumentsObj.id) || '').trim()
+    if (!id) return null
+    if (t.includes(id)) return null
+    return `「${id}」这儿现在没有这个动作`
+  }
+  return null
+}
+
+function suspendUntilCondition(toolName, argumentsObj, reason) {
+  const key = toolName + '|' + JSON.stringify(argumentsObj || {})
+  if (_pendingByCond.some((j) => j.key === key)) {
+    return `这条已经在等条件了：${reason}；到了自动补发`
+  }
+  if (_pendingByCond.length >= PENDING_MAX) {
+    return `等条件的命令已经 ${PENDING_MAX} 条了，这条先不发：${reason}`
+  }
+  // 2026-12-05 master 定：可续的也有时限——从状态里抠「xx:xx 结束 / xx:xx 前送到」存 deadline，
+  // 过了时限还没补发就作废，补了也是白忙（送单超时、饭凉了都算）。
+  let deadline = 0
+  try {
+    const t = String(readWake().lastNowText || '')
+    const m = t.match(/(\d{1,2}):(\d{2})\s*(?:结束|前送到|送到)/)
+    if (m) {
+      const bj = new Date(Date.now() + 8 * 3600e3)
+      const hh = Number(m[1])
+      const mm = Number(m[2])
+      if (hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
+        bj.setUTCHours(hh, mm, 0, 0)
+        deadline = bj.getTime() - 8 * 3600e3
+        if (deadline < Date.now()) deadline += 24 * 3600e3
+      }
+    }
+  } catch {}
+  _pendingByCond.push({ toolName, argumentsObj, key, reason, at: Date.now(), deadline })
+  try { bootLog(`条件没到，先挂着：${toolName} ${JSON.stringify(argumentsObj)}（${reason}）`) } catch (e) { silent('index.js', e) }
+  return `条件没到，先挂着了：${reason}；到地方/条件够了自动补发，不凭空调用`
+}
+
+function flushPendingConditions() {
+  if (!_pendingByCond.length) return
+  let nowText = ''
+  try { nowText = String(readWake().lastNowText || '') } catch (e) { silent('index.js', e) }
+  if (!nowText) return
+  // 2026-12-04 修（送单途中被旧命令拽回）：手上还有外卖时，挂起的走位一律丢掉，
+  // 别让过期命令把当前行程盖掉；反方向同理，正在做别的事时不补发走位。
+  const delivering = /手上的外卖|在送外卖|配送中/.test(nowText)
+  const left = []
+  for (const job of _pendingByCond) {
+    // 2026-12-05 master 定：可续的也有时限——过了时限再补发也是白忙（单超时、饭凉糊），直接作废
+    if (job.deadline && Date.now() > job.deadline) {
+      try { bootLog(`过了时限，作废不补发：${job.toolName} ${JSON.stringify(job.argumentsObj)}（${job.reason}）`) } catch (e) { silent('index.js', e) }
+      continue
+    }
+    if (Date.now() - job.at > PENDING_TTL) {
+      try { bootLog(`等条件超时，丢掉：${job.toolName} ${JSON.stringify(job.argumentsObj)}`) } catch (e) { silent('index.js', e) }
+      continue
+    }
+    if (job.toolName === 'world_go' && delivering) {
+      try { bootLog(`手上还有外卖，丢掉挂起的走位：${JSON.stringify(job.argumentsObj)}`) } catch (e) { silent('index.js', e) }
+      continue
+    }
+    // 2026-12-05 master 定（折中）：等做完再走的走位——做完之前一直留在队列，做完（在做变了）就补发
+    if (job.reason && /等做完再走/.test(job.reason)) {
+      const doingNow = (nowText.match(/在做：([^\n（(]+)/) || [])[1] || ''
+      if (/送|外卖|上班|打零|钓鱼|吃|洗漱|刷牙|洗脸|换衣|洗澡|上厕所|收拾|洗碗/.test(doingNow)) {
+        left.push(job)
+        continue
+      }
+    }
+    if (missingCondition(job.toolName, job.argumentsObj, nowText)) {
+      left.push(job)
+      continue
+    }
+    try { bootLog(`条件到了，补发：${job.toolName} ${JSON.stringify(job.argumentsObj)}`) } catch (e) { silent('index.js', e) }
+    enqueueWorldCall(job.toolName, job.argumentsObj).catch(() => {})
+  }
+  _pendingByCond = left
+}
+
 async function callMcpTool(tool, args = {}) {
   const toolName = String(tool || '').trim()
   if (!toolName) throw new Error('缺少 MCP 工具名')
-  const argumentsObj = args && typeof args === 'object' && !Array.isArray(args) ? args : {}
+  // 2026-12-05 修（Cannot add property by, object is not extensible）：参数对象可能是
+  // 调用方传进来的冻结对象，这里先复制一份，后面补 by/参数校验都改副本，别动原对象。
+  let argumentsObj = args && typeof args === 'object' && !Array.isArray(args) ? { ...args } : {}
+  // 审计（2026-12-04 master 定）：不管哪个会话发的 world_*，都留一条，事后能查是谁、发了什么
+  auditCall({ tool: toolName, args: argumentsObj, src: 'plugin' })
   // world_friends 不填 action 就是列好友（wake-tick 里就是这么调的）：补成 list，别被下面的校验拦掉
   if (toolName === 'world_friends' && !String(argumentsObj.action || '').trim()) argumentsObj.action = 'list'
   // 参数不全就别发（2026-12-04 master 定）：游戏报错点名的字段，先补齐；对象不存在就别硬发
@@ -438,6 +643,59 @@ async function callMcpTool(tool, args = {}) {
       throw new Error(`没带 ${label}：先补上再发；不知道是谁、或者没有这个人，就别发，也别瞎说`)
     }
   }
+  // 2026-12-05 修（world_go 不填 by 只报路况、不出发，人一直不动——说明书 go 节：
+  // 「不填 by 时列出这次能用的几种走法，不出发；填了 by 才出发」）：所有 go 统一兜底补 by。
+  // 2026-12-05 master 定：有电动车优先用电动车（车在身边直接骑，不用比）；
+  // 车不在身边才问走法（不出发只列），选**花时间最少**的那一种。
+  if (toolName === 'world_go' && !String(argumentsObj.by || '').trim()) {
+    let bike = null
+    let nowText = ''
+    try {
+      nowText = String(readWake().lastNowText || '')
+      bike = bikeStateOf(nowText)
+    } catch {}
+    try {
+      const list = String((await sendMcpCall('world_go', { place: argumentsObj.place })) || '')
+      const opts = parseTravelOptions(list)
+      const bj = new Date(Date.now() + 8 * 3600e3)
+      const nowMin = bj.getUTCHours() * 60 + bj.getUTCMinutes()
+      // 2026-12-05 master 定（怎么快怎么来 + 算电量和时限）：不再只挑「分钟最少」，
+      // 还要先砍掉来不及的、钱包不够打车的；车在身边电够就直接骑。
+      const picked = pickBestTravel({
+        options: opts,
+        nowMin,
+        deadlineMin: parseDeadlineMin(nowText) ?? 23 * 60,
+        wallet: parseWallet(nowText),
+        bike,
+      })
+      if (picked.by) argumentsObj.by = picked.by
+      try { bootLog(`选路：${picked.why}${picked.dropped?.length ? `（砍掉 ${picked.dropped.join('；')}）` : ''}`) } catch {}
+    } catch (e) { silent('index.js', e) }
+    if (!argumentsObj.by) argumentsObj.by = 'walk'
+    try { bootLog(`world_go 没带 by，自动补 ${argumentsObj.by}（去 ${argumentsObj.place}）`) } catch {}
+  }
+  // 2026-12-05 master 定（在做闸）：任何执行器（生活流程/链式/决策/子代理）发动作前先看「在做：」——
+  // 洗澡、上班、钓鱼、在路上这种不能中途停的，一律不发；不然游戏会拒，白攒格式错误，还会打断手头的事。
+  if (toolName === 'world_go' || toolName === 'world_do' || toolName === 'world_update') {
+    const wNow = readWake()
+    const nowT = String(wNow.lastNowText || '')
+    // 2026-12-05 修（21:00 读不了下一段）：快照可能是旧的（主会话自己拉的 now 不写回这里），
+    // 超过 3 分钟就不拿它拦人；只有刚拉过的新鲜状态才当「正在做事」判。
+    const fresh = Date.now() - Number(wNow.lastNowAt || 0) < 3 * 60_000
+    const doing = String((nowT.match(/在做：([^\n]+)/) || [])[1] || '').trim()
+    // 读书（read-）、钓鱼（cast-）本来就是「接着做下一段/下一竿」，不算打断，放行。
+    const keepGoing = /^read-|^cast-/.test(String((argumentsObj && argumentsObj.id) || ''))
+    // 2026-12-05 修（21:05 伸展 5 分钟把摘帽子也挡了）：几分钟就完的小动作不算「不能打断」。
+    const smallThing = /^(伸展|剪指甲|看窗外|整理东西|打扫|擦窗户|洗把脸|洗脸|刷牙|泡脚|喝茶|听广播)/
+    // 在做的就是这些小事时，别拿它拦人。
+    const doingSmall = smallThing.test(doing)
+    if (fresh && !keepGoing && !doingSmall && doing && !/^(发呆|待着|闲着|等|看窗外)/.test(doing)) {
+      throw new Error(`正在${doing.slice(0, 12)}，先做完再说：这会儿不发 ${toolName}`)
+    }
+  }
+  // 2026-12-05 master 定：穿衣这块不再加新限制——说明书里 outfit 一次只认一件，
+  // 「合并成一条」走不通，就不折腾了；防重复靠前面的「状态不明就不动」和「在做闸」。
+
   // 这类动作要指定对象（2026-12-04 master 定）：没对象就别发，别让世界替你猜
   if (toolName === 'world_do') {
     const id = String(argumentsObj.id || '')
@@ -445,9 +703,25 @@ async function callMcpTool(tool, args = {}) {
     if (needsTarget && !String(argumentsObj.fish || argumentsObj.target || '').trim()) {
       throw new Error(`这个动作要指定对象（fish）：没有对象就别发，别硬试`)
     }
+    // 写死的动作 id 也先核对（2026-12-04 master 定）：world_now 里没列这个动作就不发，
+    // 免得拿「现实里猜的」命令去撞格式错。动态 id（order-/eat-/stall-N…）另有校验。
+    const STATIC_IDS = new Set(['laundry', 'wash-up', 'bath', 'bin', 'newspaper', 'drill', 'watch', 'sell-all', 'stall'])
+    const baseId = id.replace(/^(fridge-|buy-|throw-|leave-|sell-)/, '').split('-')[0]
+    if (STATIC_IDS.has(baseId) || id.startsWith('fridge-')) {
+      const nowText2 = String(readWake().lastNowText || '')
+      if (nowText2 && !nowText2.includes(baseId) && !nowText2.includes(id)) {
+        // 2026-12-04 master 定：看地方的动作到了再做，条件没到就挂着等，别凭空调用
+        return suspendUntilCondition(toolName, argumentsObj, `这地方现在没有「${baseId}」这个动作`)
+      }
+    }
     // 上班前置判断（2026-12-04 master 定）：world_now 没写「打零工」或班次用完就不发，免得 E_RULE 攒格式错
     if (id === 'work') {
-      const nowText = String(readWake().lastNowText || '')
+      // 2026-12-05 修（在排档上零工被挡）：lastNowText 可能是旧的（主会话自己拉的 now 不进这里），
+      // 先现拉一次实时状态再判，别拿过期文本拦人。
+      let nowText = String(readWake().lastNowText || '')
+      if (!/打零工/.test(nowText)) {
+        try { nowText = String(await sendMcpCall('world_now', {})) } catch (eN) { silent('work/now-refresh', eN) }
+      }
       const left = nowText.match(/今天还能上\s*(\d+)\s*班/)
       if (!/打零工/.test(nowText)) {
         throw new Error('这儿没写「打零工」：先看一眼 world_now，确认有工位再上，别硬发')
@@ -466,20 +740,21 @@ async function callMcpTool(tool, args = {}) {
     const concrete = /^(order|throw|leave|eat|buy|sell|cast|feed|take|prize|drink|task|give|gift|treat|invite|chat|hug|use|wear|cook)-/.test(id)
     if (id && concrete) {
       let text = String(readWake().lastNowText || '')
-      if (!text) {
+      // 2026-12-04 修（班活 task-1 被误挂）：旧状态里没有这个 id 时，先现拉一次实时 world_now 再判，
+      // 别拿过期文本挂起——班活/新单就是 15 分钟后才出现在状态里的。
+      if (!text || !text.includes(id)) {
         try {
-          text = String(await callMcpTool('world_now', {}))
+          text = String(await sendMcpCall('world_now', {}))
         } catch (eN) {
           silent('ghost/now-refresh', eN)
         }
       }
       if (text && !text.includes(id)) {
         try {
-          noteUnknown('world_do', argumentsObj, 'id 不在最近 world_now 里，没发')
+          noteUnknown('world_do', argumentsObj, 'id 不在最近 world_now 里，先挂起等条件')
         } catch {}
-        throw new Error(
-          `「${id}」不在最近一次 world_now 里：先看一眼 world_now（或 world_guide 对应那节）确认 id 再发，别凭记忆拼`,
-        )
+        // 2026-12-04 master 定：到了地方/条件到了再调用，别凭空调用——先挂着，world_now 能看到它时自动补发
+        return suspendUntilCondition(toolName, argumentsObj, `「${id}」这儿现在没有这个动作`)
       }
     }
   }
@@ -506,17 +781,66 @@ async function callMcpTool(tool, args = {}) {
   } catch (eFS) {
     if (!String(eFS?.message || '').includes('主动停手')) silent('index.js', eFS)
   }
-  // 限速期间：只放打工/吃饭吃药，一分钟一次（2026-12-04 master 定）——放在参数/缓存检查之后，别白占名额
-  limitedGuard(toolName, argumentsObj)
+  // 2026-12-04 master 定：限速期不再就地拒命令——一律进 pumpWorldQueue 排队（每分钟一条、
+  // 前一条回执回来才发下一条），这里不再调 limitedGuard 拦截。
+  // 硬拦（2026-12-03 master 定）：22 点后不出门、累了/病了不跑远，拦在发请求之前
+  try {
+    const w = readWake()
+    const g = guardCall(toolName, argumentsObj, { now: Date.now(), lastNowText: w.lastNowText || '' })
+    if (g.blocked) {
+      // 2026-12-04 master 定：地点不对不硬发、也不报错——挂起来等到了地方自动补发；
+      // 时间/身体类（22 点不出门、累了不跑远）还是直接拦。
+      // 2026-12-05 修（07:04 送单被挂死的根因）：world_go 的「地点不在 now 里」——
+      // 手上有外卖（送单）时放行不挂起：world_now 只列地名不列 id，用 id 匹配永远过不了，
+      // 去哪由 world_find 给的 id 说了算。没外卖时照旧挂起，防瞎猜地名刷出格式错。
+      // 2026-12-05 修（09:04 旧命令补发把回家路上拽去红汤记）：world_go 一律不挂起——
+      // 挂起队列会在条件满足时自动补发，把当前行程盖掉；地点对不上就直接放行，
+      // 让游戏自己报错（错误会被 formatStops 记住，同一个错不会重复试）。
+      if (toolName === 'world_go' && /不在最近一次 world_now 里/.test(g.message)) {
+        // 世界只认 world_find 给的 id；world_now 只列地名，别拿它对 id
+      } else if (/不在最近一次 world_now 里/.test(g.message)) {
+        return suspendUntilCondition(toolName, argumentsObj, g.message)
+      } else {
+        throw new Error(`被硬拦：${g.message}`)
+      }
+    }
+  } catch (e) {
+    if (String(e?.message || '').startsWith('被硬拦')) throw e
+  }
+  // 2026-12-05 master 定：正在做的事（送单/上班/钓鱼/吃饭/洗漱/换衣）排第一，不能被别的 go 拉走；
+  // 折中（不跟「急事插一下」冲突）：急事（回家/去医院/药房/有人叫）直接放行；
+  // 可续的（送单/吃饭/洗澡/钓鱼）→ 挂起等做完自动补发（10 分钟 TTL）；
+  // 不可续的（打工上班）→ 直接拦、不挂起也不补发：走了工钱就没了，回来重上等于重新开始，补没意义。
+  if (toolName === 'world_go') {
+    const doing = (String(readWake().lastNowText || '').match(/在做：([^\n（(]+)/) || [])[1] || ''
+    const tgt = String(argumentsObj.place || '')
+    const sameRoom = ['home', '家', '卧室', '客厅', '厨房', '书房', '卫生间', '阳台', '浴室'].includes(tgt)
+    const busyTask = /送|外卖|上班|打零|钓鱼|吃|洗漱|刷牙|洗脸|换衣|洗澡|上厕所|收拾|洗碗/.test(doing)
+    // 一天一次的班/工位：中途走就白干，不能续
+    const nonResumable = /打零工|上班|打工|搬货|理货|监工/.test(doing)
+    const urgent = /home|家|医院|药房|pharmacy|hospital/.test(tgt)
+    if (busyTask && !urgent && !sameRoom) {
+      if (nonResumable) throw new Error(`正在${doing.trim()}，走了这班就白干、工钱也没了；等班做完再走（急事除外）`)
+      return suspendUntilCondition(toolName, argumentsObj, `正在${doing.trim()}，等做完再走`)
+    }
+  }
   // 出门前按外面温度穿够（2026-12-03 master 定）：去家以外的地方前，冷就换厚衣/戴配件、下雨套雨衣，
   // 别拿屋里的体感穿薄了出来。
+  // 2026-12-04 修（22:49 到家被穿回厚衣）：这段原来在硬拦前面，命令被「22 点后别出门」拦了，
+  // 衣服却先穿上去了。挪到硬拦之后：真能出门才穿，拦下的不白穿。
   if (toolName === 'world_go' && !dressingForOutside) {
     const target = String(argumentsObj.place || '')
-    if (target && target !== 'home') {
+    // 2026-12-05 修（在家去厨房被当出门、穿棉服戴帽子围巾）：家里各房间不算出门，不跑穿衣。
+    const HOME_ROOMS = ['home', '家', '卧室', '客厅', '厨房', '书房', '卫生间', '阳台', '浴室',
+      'bedroom', 'living-room', 'kitchen', 'study', 'bathroom', 'balcony']
+    const isHomeRoom = HOME_ROOMS.includes(target) || /^(home|卧室|客厅|厨房|书房|卫生间|阳台|浴室)$/.test(target)
+    if (target && !isHomeRoom) {
       dressingForOutside = true
       try {
+        // 2026-12-05 修（穿家居服出门）：换衣要走「真执行」通道，等换完再入队发 go，
+        // 别让 go 先走、换衣命令排后面（人上路了游戏就回「路上换不了衣服」）。
         const dressed = await dressForOutside(
-          { callMcpTool, imDir: WORKSPACE_DIR, log: bootLog },
+          { callMcpTool: (t, a) => sendMcpCall(t, a), imDir: WORKSPACE_DIR, log: bootLog },
           String(readWake().lastNowText || ''),
           target,
         )
@@ -527,14 +851,51 @@ async function callMcpTool(tool, args = {}) {
       }
     }
   }
-  // 硬拦（2026-12-03 master 定）：22 点后不出门、累了/病了不跑远，拦在发请求之前
-  try {
-    const w = readWake()
-    const g = guardCall(toolName, argumentsObj, { now: Date.now(), lastNowText: w.lastNowText || '' })
-    if (g.blocked) throw new Error(`被硬拦：${g.message}`)
-  } catch (e) {
-    if (String(e?.message || '').startsWith('被硬拦')) throw e
+  // 2026-12-05 master 定：执行链——出门办事前想起车在哪；车不在身边先走过去取，再骑车
+  if (toolName === 'world_go' && !dressingForOutside && !fetchingBike) {
+    const target = String(argumentsObj.place || '')
+    if (target && target !== 'home') {
+      const nowText = String(readWake().lastNowText || '')
+      const chain = outsideChainSteps({ nowText, target, errand: '' })
+      const fetch = chain.steps.find((s) => s.kind === 'fetch-bike')
+      if (fetch) {
+        fetchingBike = true
+        try {
+          const findText = String((await callMcpTool('world_find', { query: fetch.args.place })) || '')
+          const pid = (findText.match(/\s([a-z0-9-]+)（/) || [])[1] || ''
+          if (pid) {
+            bootLog(`执行链：${fetch.why}`)
+            await callMcpTool('world_go', { place: pid })
+          }
+        } catch (e) { silent('index.js', e) }
+        finally { fetchingBike = false }
+      }
+      const withBy = withBikeBy({ args: argumentsObj, nowText, target })
+      if (withBy.by && !argumentsObj.by) {
+        argumentsObj.by = withBy.by
+        bootLog(`执行链：兜底带 by=${withBy.by}（去 ${target}）`)
+      }
+    }
   }
+  // 2026-12-05 master 定：突发事件打断后，处理完接着办原来被打断的事（回到被打断前要去的地方）。
+  // 只在「本来在路上（去某地）却被改去别处」时记：记的是旧目的地名，恢复时 world_find 查 id 再回去。
+  if (toolName === 'world_go' && String(argumentsObj.place || '') !== 'home') {
+    try {
+      const wR = readWake()
+      const t = String(wR.lastNowText || '')
+      const onWay = t.match(/你在：去([^\n]+?)的路上/)
+      if (onWay && onWay[1] && !t.includes(String(argumentsObj.place || ''))) {
+        wR.resumeTarget = { name: String(onWay[1]).trim(), at: Date.now() }
+        saveWake(wR)
+      }
+    } catch (e) { silent('index.js', e) }
+  }
+  // 过了本地闸（参数/缓存/格式停手/限速/穿衣/硬拦）才进队列：拦下的不占名额（2026-12-04 master 定）
+  return enqueueWorldCall(toolName, argumentsObj)
+}
+
+// 真正发请求的那层（原 callMcpTool 的发送段整段挪进来，队列逐条调它；不走队列，防自己等自己）
+async function sendMcpCall(toolName, argumentsObj) {
   let lastError = null
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -597,7 +958,10 @@ async function callMcpTool(tool, args = {}) {
         throw new Error(`鱼的世界返回错误：${truncate(raw, 500)}`)
       }
       const text = extractContent(data.result, truncate)
-      try { registerAlarmFromText(toolName, text) } catch (e) { noteTrace({ kind: 'alarm', what: '回执闹钟注册失败', detail: String(e?.message || e) }); silent('index.js', e) }
+      // 2026-12-05 master 定：回执闹钟整个关掉——自己发的命令回执又被当闹钟推回来（20:34 发 go、
+      // 20:37 就收到「到点 20:37」），噪声大于价值；到达/结束下一 tick 本来就会拉状态核对。
+      // 真需要提醒的是外部事件（班上来活、有人找、扣钱），那些走通知，不走这里。
+
       // 收支自动记账（2026-12-03 master 定）：回执里带「花了/付了/扣了 N 贝」记支出，「得到/卖得/小费 N 贝」记收入
       try { autoLedgerFromReceipt(toolName, argumentsObj, text) } catch (e) { noteTrace({ kind: 'ledger', what: '回执记账失败', detail: String(e?.message || e) }); silent('index.js', e) }
       // 礼尚往来（2026-12-04 master 定）：对方回请过就记一笔，下次继续有来有往
@@ -628,6 +992,14 @@ async function callMcpTool(tool, args = {}) {
           const added = rememberPlaceIds(text)
           if (added) bootLog(`地点台账 +${added} 条（从 world_now 里抠出来的）`)
         } catch (e) { silent('index.js', e) }
+        // 2026-12-05 master 定：把「这个点能干什么、这一带谁能卖鱼」也记下来，分门别类存台账，
+        // 以后先查台账再跑，别凭记忆；卖不掉也能照着台账换个点接着卖。
+        try {
+          const n = makePlaceActions({ YUYU_DIR, log: bootLog }).recordNow(text)
+          if (n) bootLog('地点能力台账：更新 1 个点')
+        } catch (e) { silent('index.js', e) }
+        // 2026-12-04 master 定：状态刷新了，看看「等条件」的命令现在能不能发（到了地方/动作出现了就补发）
+        try { flushPendingConditions() } catch (e) { silent('index.js', e) }
       }
       // 钓鱼/上鱼记录自动落盘（2026-12-03）：试饵期要记每竿钓到什么，不用手写
       if (toolName === 'world_do') {
@@ -643,6 +1015,37 @@ async function callMcpTool(tool, args = {}) {
               const w = readWake()
               w.fishCount = Number(w.fishCount || 0) + 1
               saveWake(w)
+              // 2026-12-05 master 定（联动补）：竿数以游戏「今天做过：钓鱼 ×N」为准——
+              // 插件自己数会漏（今天插件 11、游戏 14），接近额度时拉一次 world_now 校准，免得晚报/漏报。
+              if (Number(w.fishCount) >= 18) {
+                try {
+                  const nowTxt = String((await callMcpTool('world_now', {})) || '')
+                  const real = Number((nowTxt.match(/钓鱼\s*×\s*(\d+)/) || [])[1] || 0)
+                  if (real > Number(w.fishCount)) {
+                    const old = Number(w.fishCount)
+                    w.fishCount = real
+                    saveWake(w)
+                    bootLog(`钓鱼计数校准：插件 ${old} 竿 → 游戏 ${real} 竿`)
+                  }
+                } catch (e) { silent('index.js', e) }
+              }
+              // 2026-12-05 master 定：一天 20 竿钓完只报一个总数，不逐竿推
+              if (Number(w.fishCount) >= 20 && !w.fishDayReported) {
+                w.fishDayReported = true
+                saveWake(w)
+                let caught = null
+                try {
+                  const prof = String((await callMcpTool('world_profile', {})) || '')
+                  caught = countFishInProfile(prof)
+                } catch (e) { silent('index.js', e) }
+                const r = reportDayFishing({
+                  logFile: path.join(dir, 'fish-log.csv'),
+                  casts: Number(w.fishCount),
+                  fish: caught,
+                  outboxDir: path.join(process.env.USERPROFILE || process.env.HOME || '.', '.dsh', 'im', '.notify-outbox'),
+                })
+                if (r) bootLog(`钓鱼收工日报：${r.text}`)
+              }
             } catch (e) { silent('index.js', e) }
           }
           // 买衣服/配件自动记进衣柜（2026-12-03 master 定）：world_do buy-wear-*/buy-acc-* 成功后记一条
@@ -686,6 +1089,24 @@ async function callMcpTool(tool, args = {}) {
             changed = true
           }
           if (changed) saveWake(w)
+          // 2026-12-05 修（07:04 接单拖到 08:39 才走、最后退单）：接单成功立刻出发送单——
+          // 链是「接单→穿衣→取车→骑车→交付」，接单那刻就往下走，不等会话另发命令。
+          if (kind === 'order') {
+            setImmediate(async () => {
+              try {
+                const nowText = String((await callMcpTool('world_now', {})) || '')
+                const dest = (nowText.match(/手上的外卖：[^。\n]*?送到([^，,。\n]+)/) || [])[1] || ''
+                const dst = dest.trim()
+                if (!dst) return
+                const findText = String((await callMcpTool('world_find', { query: dst })) || '')
+                const pid = (findText.match(/([a-z0-9-]+)（/) || [])[1] || ''
+                if (pid) {
+                  bootLog(`接单后立刻出发：去 ${dst}（${pid}）`)
+                  await callMcpTool('world_go', { place: pid })
+                }
+              } catch (e) { silent('index.js', e) }
+            })
+          }
         } catch (e) { silent('index.js', e) }
       }
       // 充电点地图：回执里带「充电」的店自动抄进 charge-points.json（2026-12-03 master 定）
@@ -727,6 +1148,12 @@ async function callMcpTool(tool, args = {}) {
           // state/ledger.jsonl，这里不再重复记一份（以前同一条回执两处各写一次）。
           const dir = path.join(process.env.USERPROFILE || process.env.HOME || '.', '.dsh', 'im', 'state')
           fs.mkdirSync(dir, { recursive: true })
+          // 2026-12-05 master 定：卖鱼/卖东西的实收回执顺手记价，攒起来好挑卖得贵的点
+          try {
+            const w0 = readWake()
+            const placeName = (String(w0.lastNowText || '').match(/你在：([^\n（(]+)/) || [])[1] || ''
+            makePlaceActions({ YUYU_DIR, log: bootLog }).recordSale(t, placeName)
+          } catch (e) { silent('index.js', e) }
           // 因果边（2026-12-03 master 定）：回执里出现「扣了/没顾上/白跑/坏了/发呆」就记一条
           const edge = causeEdgeFrom(t, {})
           if (edge) {
@@ -753,6 +1180,15 @@ async function callMcpTool(tool, args = {}) {
           w.lastActionAt = Date.now()
           saveWake(w)
         } catch (e) { silent('index.js', e) }
+      }
+      // 到达新地方立刻看一次体感（2026-12-04 master 定：冷热地方变了才启用穿衣检查）。
+      // 走 setImmediate + 正常入队，不插队、不占当前这条 go 的名额。
+      if (toolName === 'world_go') {
+        setImmediate(() => {
+          Promise.resolve(
+            stateCheckTick(Date.now(), bootLog, { readWake, saveWake, callMcpTool, workspaceDir: WORKSPACE_DIR }, { arrival: true }),
+          ).catch(() => {})
+        })
       }
       // world_now 短缓存：同一 tick 里重复拉直接复用；有动作就作废（2026-12-04 master 定）
       if (toolName === 'world_now') nowCache.set(nowPageKey(argumentsObj), { at: Date.now(), text })
@@ -788,13 +1224,10 @@ const funStep = makeFunStep({ callMcpTool })
 
 
 
-// 回执闹钟（2026-12-04 从 index.js 拆出，已并入 lib/wake-config.mjs）：回执带时间就定当天闹钟
-// 延迟到第一次调用再建：readWake/saveWake 在 wakeCfg 之后才初始化，模块加载时还不能取。
-let alarmsImpl = null
-function registerAlarmFromText(tool, text) {
-  if (!alarmsImpl) alarmsImpl = makeAlarms({ readWake, saveWake, bjDateKey })
-  return alarmsImpl(tool, text)
-}
+// 回执闹钟（2026-12-05 停用并清掉）：原来收到回执就按「HH:MM 到/结束」建当天闹钟，
+// 结果自己发出去的命令回执又被当「外部提醒」推回来（20:34 发 go、20:37 收到「到点 20:37」）。
+// 现在到达/结束下一 tick 会自己拉世界状态核对；真该叫醒的是外部事件（班上来活/有人找/扣钱），走通知。
+// 到点体系仍保留：planner 的排程和 config 的 wakeAt 照常，只是不再由回执生成。
 
 // ------------------------------------------------------------- 配置文件
 const store = makeStore({ CONFIG_FILE, STATE_FILE, LOG_DIR, DEFAULT_AUTO_RECAST })
@@ -1089,12 +1522,12 @@ function startLoop({ log = () => {} } = {}) {
     } finally {
       ticking = false
     }
-    // 穿衣巡检（每小时一次，只调 world_now 不叫模型）
+    // 状态巡检（2026-12-04 master 定：身体 2 小时一次；穿衣只在地方变了才查，地方不动不启用）
     if (!stopped) {
       try {
-        await clothesCheckTick(now, log, { readWake, saveWake, callMcpTool, workspaceDir: WORKSPACE_DIR })
+        await stateCheckTick(now, log, { readWake, saveWake, callMcpTool, workspaceDir: WORKSPACE_DIR })
       } catch (e) {
-        log(`穿衣巡检出错：${e?.message || e}`)
+        log(`状态巡检出错：${e?.message || e}`)
       }
     }
     // 股票巡检（2026-12-03 并入：每交易日 09:40 预演、15:05 收盘对账，只推数据不叫模型）
@@ -1111,6 +1544,28 @@ function startLoop({ log = () => {} } = {}) {
         await itineraryTick(now, { imDir: WORKSPACE_DIR, readWake, saveWake, log })
       } catch (e) {
         log(`行程表出错：${e?.message || e}`)
+      }
+    }
+    // 每日总结（2026-12-05 master 定：每天一条总数就够了，22:30 之后推一次）
+    if (!stopped) {
+      try {
+        const wSum = readWake()
+        const bjS = new Date(now + 8 * 3600e3)
+        const modS = bjS.getUTCHours() * 60 + bjS.getUTCMinutes()
+        const dayS = `${bjS.getUTCFullYear()}-${String(bjS.getUTCMonth() + 1).padStart(2, '0')}-${String(bjS.getUTCDate()).padStart(2, '0')}`
+        if (modS >= 22 * 60 + 30 && String(wSum.lastDailySummaryDay || '') !== dayS) {
+          wSum.lastDailySummaryDay = dayS
+          saveWake(wSum)
+          const text = reportDailySummary({
+            dir: path.join(process.env.USERPROFILE || process.env.HOME || '.', '.dsh', 'im', 'state'),
+            wake: wSum,
+            outboxDir: path.join(process.env.USERPROFILE || process.env.HOME || '.', '.dsh', 'im', '.notify-outbox'),
+            now,
+          })
+          bootLog(`每日总结：${text}`)
+        }
+      } catch (e) {
+        log(`每日总结失败：${e?.message || e}`)
       }
     }
     // 衣柜同步（2026-12-03 master 定）：每 6 小时从 profile 刷一次衣服 id，买到新的也记
@@ -1223,6 +1678,7 @@ const plannerWake = makePlannerWake({
   mergePlanWakeAt,
   minToClock,
   plannerStatusLine,
+  callMcpTool,
   log: bootLog,
 })
 const {
@@ -1381,9 +1837,9 @@ function startWakeLoop({ getAgents = () => null, log = bootLog } = {}) {
   // 保活动静（2026-12-03 master 定）：每 8 分钟调一次 world_now，纯接口、不叫模型。
   // 游戏说明书：10 分钟没动静判发呆、1 小时判下线，发呆/下线时周围发生的事不记给你。
   // 所以保持 9 分钟内必有一次动静，事不漏；模型唤醒次数不变，不额外花钱。
+  // 2026-12-04 master 定：身体检查（饿/生病/精神）从这块拆出去，改成状态巡检 2 小时一次；
+  // 这里只负责防发呆 + 闲着时攒「该拍板」提醒，不再读身体、不再推身体提醒。
   // 注意：这个 timer 不能 unref，否则空闲时可能不触发（今天 16:24 还发呆过）。
-  // 同时读身体（2026-12-03 master 定）：饿/热/冷/累/生病/受伤就攒一条「身体提醒」进唤醒队列，
-  // 强制通道会立刻叫醒处理，不用等模型自己想起来拉状态。
   const aliveTimer = setInterval(() => {
     if (stopped) return
     try {
@@ -1391,19 +1847,6 @@ function startWakeLoop({ getAgents = () => null, log = bootLog } = {}) {
       Promise.resolve(callMcpTool('world_now', {})).then((text) => {
         try {
           const t = String(text || '')
-          const body = (t.match(/身体：[^\n]*/) || [''])[0]
-          if (!body) return
-          const bad = /饿了|太饿|很热|体感热|很冷|体感冷|非常冷|累|没力气|生病|起泡|受伤|伤口|肠胃/.test(body)
-          if (!bad) return
-          const w = readWake()
-          if (!Array.isArray(w.news)) w.news = []
-          const advice = bodyAdvice(t)
-          const tip = advice || `身体提醒：${body.replace(/^身体：\s*/, '').slice(0, 70)}（先处理身体，再干活）`
-          if (!w.news.includes(tip)) {
-            w.news.push(tip)
-            saveWake(w)
-            log(`保活动静：读到身体不舒服，已攒提醒（${body.slice(0, 40)}）`)
-          }
           // 该拍板（2026-12-03 master 定）：闲着/发呆就推一条「定下一步」，让判断也被强推，
           // 不用等模型自己想起来。30 分钟最多推一次，防刷屏。
           const doing = (t.match(/在做：[^\n]*/) || [''])[0]
@@ -1710,8 +2153,11 @@ export function apply(ctx) {
     const prompt = promptCtx.get('systemPrompt')
     if (!prompt) return
     promptCtx.effect(
-      () => prompt.section({ name: SECTION_NAME, order: SECTION_ORDER, text: () => {
+      () => prompt.section({ name: SECTION_NAME, order: SECTION_ORDER, text: (context) => {
         recordHeartbeat('yuyu-world')
+        // 2026-12-05 master 定：鱼世界规则只注入鱼世界唤醒会话；普通会话不注入，省 token。
+        // 工具照常注册，主对话要用 yuyu 工具时仍可调，只是不再背那 41 条规则。
+        if (!isYuyuWakeSession(context?.agent?.session)) return ''
         // 聊天时游戏发呆兜底（2026-12-03）：超过 10 分钟没发过游戏动作，就在规则末尾提醒
         let extra = ''
         try {
@@ -1722,7 +2168,14 @@ export function apply(ctx) {
             if (mins >= 10) extra = `\n\n【提醒】游戏里已经 ${mins} 分钟没发动作了，先看一眼 world_now，动一步，别挂着发呆（2026-12-03 定）。`
           }
         } catch (e) { silent('index.js', e) }
-        return YUYU_RULES + extra
+        // 2026-12-05 master 定：按当前事件注入，不整块塞
+        // 事件来源：wake.json 的 scene 数组；没有就按「跑单」默认（最常用）
+        let events = ['跑单']
+        try {
+          const w = readWake()
+          if (Array.isArray(w.scene) && w.scene.length) events = w.scene.slice(0, 3)
+        } catch (e) { silent('index.js', e) }
+        return buildRulesFor(events) + extra
       } }),
       'dsh-yuyu-world: rules',
     )
@@ -1731,7 +2184,9 @@ export function apply(ctx) {
         prompt.section({
           name: 'yuyu-runs',
           order: SECTION_ORDER + 120,
-          text: () => {
+          text: (context) => {
+            // 2026-12-05 master 定：主对话不注入鱼世界状态（规则那段早就跳过，这里补上）
+            if (!isYuyuWakeSession(context?.agent?.session)) return ''
             try {
               return renderRecentRuns()
             } catch {
@@ -1772,6 +2227,8 @@ export function apply(ctx) {
         lastExternalCallAt = Date.now()
         const input = rawArgs && typeof rawArgs === 'object' ? rawArgs : {}
         const action = String(input.action || '').trim()
+        // 审计（2026-12-04 master 定）：会话手动发的也算一条，标 src=session
+        auditCall({ tool: `yuyu:${action || 'yuyu'}`, args: input.args || {}, src: 'session' })
         noteWakeTarget(execution?.agent)
         try {
           if (action === 'journal') {

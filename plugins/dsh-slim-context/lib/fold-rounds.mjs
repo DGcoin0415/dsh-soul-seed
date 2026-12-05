@@ -18,8 +18,48 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { classify, messageChars, PLUGIN_SOURCE_KIND } from './plan.mjs'
+import { recordEstimate, calibration } from './accuracy.mjs'
+
+// ===== 召回记录（2026-12-05 master 定：按召回记录决定裁谁）=====
+// memory-index 的 memory_sessions 搜到过的文本，指纹记在 recall-hits.jsonl；
+// 折叠时候选轮次先查一遍：被搜到过的留着，别裁正在用的。
+const HITS_FILE = path.join(process.env.DSH_MEMORY_INDEX || path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'memory-index'), 'recall-hits.jsonl')
+let hitCache = { at: 0, set: new Set() }
+
+function loadHitHashes() {
+  const now = Date.now()
+  if (now - hitCache.at < 60 * 1000) return hitCache.set
+  const set = new Set()
+  try {
+    for (const line of fs.readFileSync(HITS_FILE, 'utf8').split('\n')) {
+      if (!line) continue
+      try {
+        const e = JSON.parse(line)
+        if (e.hash) set.add(e.hash)
+      } catch {}
+    }
+  } catch {}
+  hitCache = { at: now, set }
+  return set
+}
+
+/** 这轮内容有没有被搜到过（按前 80 字指纹）。 */
+function roundRecalled(round, list) {
+  const hits = loadHitHashes()
+  if (!hits.size) return false
+  for (let i = round.startIdx; i <= round.endIdx; i++) {
+    const msg = list[i]?.message
+    if (!msg) continue
+    const text = typeof msg === 'string' ? msg : (Array.isArray(msg.content) ? msg.content.map((c) => (typeof c === 'string' ? c : c?.text || '')).join('') : String(msg.text || ''))
+    if (!text) continue
+    const h = crypto.createHash('sha1').update(text.slice(0, 80)).digest('hex').slice(0, 16)
+    if (hits.has(h)) return true
+  }
+  return false
+}
 
 /**
  * 找 causal-client.mjs（联想插件的边库客户端）。
@@ -418,6 +458,8 @@ export function planFoldRounds(entries, options = {}) {
   for (const round of candidates) {
     if (selected.length >= cfg.foldMaxRounds) break
     if (bodyChars > 0 && bodyChars - freed <= keepTargetChars) break
+    // 被 memory_sessions 搜到过的轮次留着，别裁正在用的（2026-12-05）
+    if (roundRecalled(round, list)) continue
     selected.push(round)
     freed += round.chars
   }
@@ -725,7 +767,7 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
     if (!cfg.enabled) { out.reason = 'enabled=false'; return out }
     const st = stateFor(session.id)
     stats.checks += 1
-    const { entries, pct, pctBody, plan, gate } = planFor(session, 1, force)
+    const { entries, pct, pctBody, tokens, window: win, plan, gate } = planFor(session, 1, force)
     stats.lastPct = Number.isFinite(pctBody) ? pctBody : stats.lastPct
     stats.lastTotalPct = Number.isFinite(pct) ? pct : stats.lastTotalPct
     if (gate) { stats.skipped += 1; stats.lastReason = gate; out.reason = gate; return out }
@@ -851,6 +893,31 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
     stats.cards += 1
     stats.lastAfterPct = plan.estimatedAfterPct
     stats.lastFile = written.file
+
+    // 2026-12-05 master 定（校准接折叠）：折叠也记精度账本——下一轮 trim 的 settle 拿真实占用对账；
+    // 估省用 trim 同一份校准倍数校正，两边口径一致（之前 accuracy 只有 trim 在用）。
+    try {
+      const dirAcc = cfg.archiveDir || config.archiveDir || ''
+      if (dirAcc) {
+        const calib = calibration(dirAcc, session.id)
+        const factor = Number(calib.factor) > 0 ? Number(calib.factor) : 1
+        const perTok = Number(plan.charsPerToken) > 0 ? Number(plan.charsPerToken) : 2
+        const freed = Number(plan.freedChars) || 0
+        const savedPctRaw = tokens > 0 ? (freed / perTok) / tokens * 100 : 0
+        const savedPct = savedPctRaw * factor
+        recordEstimate(dirAcc, {
+          session: session.id,
+          beforePct: pctBody,
+          estAfterPct: Math.max(0, Math.round((Number(pctBody) - savedPct) * 10) / 10),
+          estAfterRaw: Math.max(0, Math.round((Number(pctBody) - savedPctRaw) * 10) / 10),
+          savedPctRaw: Math.round(savedPctRaw * 10) / 10,
+          savedChars: freed,
+          window: Number(win) || 0,
+          pruned: plan.selected.length,
+          factor,
+        })
+      }
+    } catch { /* 账本坏了不影响折叠 */ }
 
     // shared/折叠.md 节点：复用 folds.appendFoldNode，不另造一套
     if (appendFold && typeof appendFold === 'function') {

@@ -148,50 +148,6 @@ export function makeWakeConfig({ WAKE_FILE, DEFAULT_WAKE_AT, DEFAULT_WAKE_CONFIG
     ensureWake,
   }
 }
-
-/**
- * 回执闹钟（2026-12-04 从 index.js 拆出，2026-12-04 晚并入 wake-config：
- * 两者都只管 wake.json 里的字段，合成一个模块少一条依赖）。
- *
- * 回执里带时间就顺手定一个当天闹钟，不只外卖，走路/吃饭/上班/钓鱼都算。
- * 依赖由外面传，模块本身不碰文件系统，方便单测。
- */
-export function makeAlarms({ readWake, saveWake, bjDateKey, now = () => Date.now() } = {}) {
-  return function registerAlarmFromText(tool, text) {
-    if (!/^world_(go|do)$/.test(String(tool))) return
-    if (typeof readWake !== 'function' || typeof saveWake !== 'function') return
-    const s = String(text || '')
-    const norm = (h, m) => `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
-    let at = ''
-    // ① 时段「14:27–15:27」取结束时间
-    const range = s.match(/(\d{1,2}):(\d{2})\s*[–—~－-]\s*(\d{1,2}):(\d{2})/)
-    if (range) at = norm(range[3], range[4])
-    // ② 「HH:MM 到 / 结束 / 好 / 吃完 / 下班」；带「前」的是最后期限，不算
-    if (!at) {
-      const kw = s.match(/(\d{1,2}):(\d{2})\s*(?:到|结束|好|吃完|下班|收竿)/)
-      if (kw) at = norm(kw[1], kw[2])
-    }
-    if (!/^\d{2}:\d{2}$/.test(at)) return
-    // 延后 1 分钟再响，防游戏回执慢一拍（2026-12-03 master 定）
-    {
-      const [h0, m0] = at.split(':').map(Number)
-      const total = h0 * 60 + m0 + 1
-      if (total < 24 * 60) at = norm(Math.floor(total / 60), total % 60)
-    }
-    const t = typeof now === 'function' ? now() : Date.now()
-    const nowHm = new Date(t + 8 * 3600_000).toISOString().slice(11, 16)
-    if (at <= nowHm) return // 已经过点的不记，免得立刻白叫一次
-    const date = typeof bjDateKey === 'function' ? bjDateKey(t) : new Date(t + 8 * 3600_000).toISOString().slice(0, 10)
-    const wake = readWake()
-    if (!wake || typeof wake !== 'object') return
-    if (!Array.isArray(wake.alarms)) wake.alarms = []
-    if (wake.alarms.some((a) => a && a.date === date && a.at === at)) return
-    wake.alarms.push({
-      at,
-      date,
-      text: `到点 ${at}：${s.replace(/\s+/g, ' ').slice(0, 80)}。响时先 world_now 拉一眼完整信息（几点走、几点到、耗多久）再动（2026-12-02 master 定）`,
-    })
-    if (wake.alarms.length > 8) wake.alarms = wake.alarms.slice(-8)
-    saveWake(wake)
-  }
-}
+// 2026-12-05 master 定：回执闹钟清掉——自己发出去的命令回执被做成「到点」推回来（20:34 发 go、20:37 收到）。
+// 到达/结束下一 tick 会自己拉状态核对；到点只认 planner 排程和 config 的 wakeAt。
+// wake.alarms 字段仍在（wake-tick 读它做去重），只是不再由回执生成。

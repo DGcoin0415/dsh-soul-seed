@@ -79,14 +79,26 @@ export function atomicWriteJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const text = JSON.stringify(value, null, 2)
   const temp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`
-  try {
-    fs.writeFileSync(temp, text, 'utf8')
-    fs.renameSync(temp, file)
-  } finally {
+  fs.writeFileSync(temp, text, 'utf8')
+  // 2026-12-05 修（EPERM：wake.json 被别的进程占着时改名失败，状态存不住）：
+  // 重试几回，还失败就直接覆盖写，别把这一轮状态丢了
+  let ok = false
+  for (let i = 0; i < 3 && !ok; i += 1) {
     try {
-      if (fs.existsSync(temp)) fs.unlinkSync(temp)
+      fs.renameSync(temp, file)
+      ok = true
     } catch {}
   }
+  if (!ok) {
+    try {
+      fs.writeFileSync(file, text, 'utf8')
+      ok = true
+    } catch {}
+  }
+  try {
+    if (fs.existsSync(temp)) fs.unlinkSync(temp)
+  } catch {}
+  return ok
 }
 
 export function readJson(file, fallback) {

@@ -179,17 +179,9 @@ export function apply(ctx) {
   })
 
   // ---------------------------------------------------- 每日回落
-  try {
-    const at = String(cfg.decayAt || '04:00')
-    const [h, m] = at.split(':').map(Number)
-    const timer = setInterval(() => {
-      const now = new Date()
-      if (now.getHours() === (h || 4) && now.getMinutes() === (m || 0)) {
-        try { const d = loadPeople(peopleFile); decayByTime(d, 0.25); savePeople(peopleFile, d) } catch {}
-      }
-    }, 60 * 1000)
-    if (timer && typeof timer.unref === 'function') timer.unref()
-  } catch { /* 定时器挂不上不影响工具 */ }
+  // 2026-12-05 master 定：衰减并进夜间管道统一排队（memory-index 的 night-job 第 7 步），
+  // 这里不再自己挂 03:00/04:00 定时器，免得跟夜间管道同时开。
+
 }
 
 export default { apply }

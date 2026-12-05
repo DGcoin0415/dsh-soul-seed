@@ -101,7 +101,7 @@ export async function checkPlugins({ pluginsDir, profilesDir, timeoutMs = 8000 }
   const profDir = profilesDir || path.join(home, '.dsh', 'profiles')
   const res = { total: 0, alive: [], broken: [], warnings: [], profiles: [], checkedAt: Date.now() }
 
-  const names = listDirs(pDir)
+  const names = listDirs(pDir).filter((n) => !n.startsWith('_')) // _shared 这类公共代码目录不是插件
   res.total = names.length
   for (const name of names) {
     const dir = path.join(pDir, name)

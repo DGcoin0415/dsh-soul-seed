@@ -143,7 +143,7 @@ export async function stockTick(now, deps = {}) {
     }
   }
 
-  if (min >= PREVIEW_FROM && min <= PREVIEW_TO && !done.preview) {
+  if (min >= PREVIEW_FROM && min <= 15 * 60 && !done.preview) {
     try {
       const d = await fetchMarket()
       saveMarket(imDir, d)
@@ -160,7 +160,7 @@ export async function stockTick(now, deps = {}) {
     }
   }
 
-  if (min >= CLOSE_FROM && min <= CLOSE_TO && !done.close) {
+  if (min >= CLOSE_FROM && min <= 23 * 60 + 30 && !done.close) {
     try {
       let d = null
       try { d = await fetchMarket(); saveMarket(imDir, d) } catch {}

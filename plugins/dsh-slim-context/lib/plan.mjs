@@ -60,6 +60,15 @@ export const DEFAULTS = {
   // 一次最多收几条：老会话攒了几百份时别一口气全换（一次 pre-step 写上百个 surface 太重），
   // 每轮收一批，几轮就追平；新会话每轮只多 1~2 份，一两次就收干净。
   systemCopyPruneMax: 12,
+  // 攒批门槛（2026-12-05 master 定：跟别的裁剪一样，攒一波大的再裁）：
+  // 旧副本攒够 minBatch 条、或累计能省 minChars 字才动手；都不够就再攒一轮。
+  // 以前只要多出 1 份（2.5 万字）就每轮收一次，前缀每轮断一次，命中率被拖垮。
+  systemCopyMinBatch: 3,
+  systemCopyMinChars: 30000,
+  // 占用到这个百分比才收旧副本（2026-12-05 master 定：快满了才裁，平时让副本攒着）
+  systemCopyTriggerPct: 70,
+  // 占用到这个百分比就别攒了，有多少收多少（都要爆了还攒什么）
+  systemCopyUrgentPct: 80,
   // —— 压不动时的重试（2026-12-04 master 定）——
   // 压完没落回起裁线，别一直每轮都压（每压一次动前缀、缓存全废、费钱），
   // 允许连续重试 retryLimit 次；还压不动就停手，等占用再涨 retryResetDelta 个点再给一轮。
@@ -68,13 +77,18 @@ export const DEFAULTS = {
   // —— 压前算账（2026-12-04 master 定；08:05 放宽）——
   // 压一刀会把「第一个被压位置」往后的历史前缀作废，下一发要按全价重算。
   // 省下的字数不够赔重算的 paybackRounds 倍就先不压；占用过了硬顶就无视成本照压。
-  // 2026-12-04 08:05 master 定「放宽点，省得压不了」：回本期 3→10，硬顶 85→75。
+  // 2026-12-04 08:05 master 定「放宽点，省得压不了」：回本期 3→10。
+  // 2026-12-05 master 定：硬顶 75→70——75% 窗口 + 25.6 万回复预留正好顶到 1 兆，
+  // 涨一点就超窗（08:38 那次请求 1052001 > 1048576），提前 5 个点动手。
   costGate: true,
   costGatePaybackRounds: 10,
-  costGateForcePct: 75,
-  // 被迫压时（过了 costGateForcePct）别一刀回到目标：只压到 forceTrimTargetPct，
-  // 且从靠后的工具输出开始挑（前缀缓存从第一个被压位置往后全作废，越靠后损失越小）。
-  forceTrimTargetPct: 75,
+  // 2026-12-05：压前算账改用钱——缓存命中价相对全价的比例（DeepSeek 约 25%）
+  cachePriceRatio: 0.25,
+  costGateForcePct: 70,
+  // 被迫压时（过了 costGateForcePct=70）压到位：目标跟 pressureTargetPct 一致（45%），
+  // 但依旧从靠后的工具输出开始挑（前缀缓存从第一个被压位置往后全作废，越靠后损失越小）。
+  // 12-05 修：原来只小压 1 个点（74%），08:38 证明压了还是超窗，到线就得腾够。
+  forceTrimTargetPct: 45,
   forcePreferLatest: true,
 }
 

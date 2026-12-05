@@ -21,6 +21,11 @@ import {
   renderRoot,
   saveLedger,
   soulDir,
+  proposeEdit,
+  listPending,
+  checkPending,
+  applyEdit,
+  discardEdit,
 } from './lib/soul.mjs'
 import { startNameWake, defaultFlagFile } from './lib/wake.mjs'
 import { buildIndex as ragBuild, recall as ragRecall } from './lib/rag.mjs'
@@ -34,6 +39,7 @@ import { startPages } from './lib/pages.mjs'
 import { startAutoContinue } from './lib/autocontinue.mjs'
 import { readConfig as readCardConfig, loadCard, listCards, readMemory, renderMemory } from './lib/card.mjs'
 import { recordHeartbeat } from '../_shared/inject-heartbeat.mjs'
+import { isYuyuWakeSession } from '../_shared/yuyu-session.mjs'
 
 // 因果边：记忆写入成功后顺手打一条线；任何失败都静默，不影响 soul 工具本身
 async function recordSoulCausal(kind, title, source) {
@@ -54,10 +60,30 @@ const TOOL_PARAMETERS = {
   properties: {
     action: {
       type: 'string',
-      enum: ['init', 'where', 'tree', 'read', 'note', 'person-get', 'person-bump', 'rag-index', 'rag-recall', 'leaves', 'tidy'],
+      enum: [
+        'init',
+        'where',
+        'tree',
+        'read',
+        'note',
+        'edit',
+        'pending',
+        'check',
+        'apply',
+        'discard',
+        'person-get',
+        'person-bump',
+        'rag-index',
+        'rag-recall',
+        'leaves',
+        'tidy',
+      ],
       description:
         'init 首次启用时建好目录骨架（只补缺的，不覆盖已有）；where 看记忆目录和根页大小；tree 列整棵树；read 读某个枝（file 参数）；' +
-        'note 往当月历史追加一条结论（text 参数）；person-get 查某人账本（key）；' +
+        'note 往当月历史追加一条结论（text 参数）；' +
+        'edit 提交一条「改旧条目」草稿（target、text、why），不动原文；pending 列待审草稿；check 干跑校验（id）；' +
+        'apply 正式应用草稿（id，应用前自动备份）；discard 丢弃草稿（id）；' +
+        'person-get 查某人账本（key）；' +
         'person-bump 加减好感（key、delta）；（心情相关已迁到 mood 工具）；' +
         'decay 把所有人的心情按半衰期衰减一遍；rag-index 把 shared/长文 里的原文建向量索引（模糊回忆）；rag-recall 按语义检索旧对话（query 参数）。',
     },
@@ -65,7 +91,10 @@ const TOOL_PARAMETERS = {
     file: { type: 'string', description: 'read 用：shared/ 下的相对路径，例如 规矩/人与关系.md' },
     key: { type: 'string', description: 'person-* 用：账号键，例如 qq:1042442284' },
     name: { type: 'string', description: 'person-get / person-bump 用：昵称' },
-    text: { type: 'string', description: 'note 用：一句话结论' },
+    text: { type: 'string', description: 'note 用：一句话结论；edit 用：改后的新内容' },
+    link: { type: 'string', description: 'note 用：想链接的旧条目 id（只增不改+链接，可空）' },
+    target: { type: 'string', description: 'edit 用：要改的那条旧记录的 id 或文件名' },
+    why: { type: 'string', description: 'edit 用：为什么改（写进草稿）' },
     delta: { type: 'number', description: 'person-bump 用：好感增量，例如 -3 或 +5' },
     score: { type: 'number', description: 'person-mood 用：心情分 0-100' },
     label: { type: 'string', description: 'person-mood 用：心情标签，例如 烦 / 开心' },
@@ -178,7 +207,9 @@ export function apply(ctx) {
         prompt.section({
           name: SECTION_NAME,
           order: SECTION_ORDER,
-          text: () => {
+          text: (context) => {
+            // 鱼世界唤醒会话只注入「最基本的人设 + 鱼世界规则」：根页跳过，省 token（2026-12-04 定）
+            if (isYuyuWakeSession(context?.agent?.session)) return ''
             recordHeartbeat('misa-soul')
             const root = renderRoot()
             if (!root) return ''
@@ -498,19 +529,35 @@ export function apply(ctx) {
 
   // ------------------------------------------------- Ollama 自恢复
   // 本地 embedding 靠它，服务没起就拉起来，否则检索会静默退化。
+  // 2026-12-04 master 定：别把「忙」当「没起」——之前 3 秒超时误判，每 5 分钟拉一个，
+  // 拉出来的 llama-server 各带一个控制台窗口，一排弹窗就是这么来的。
   ctx.effect(() => {
+    const SPAWN_GAP_MS = 30 * 60 * 1000
+    let lastSpawnAt = 0
+    const processRunning = () => {
+      try {
+        const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq ollama.exe'], { encoding: 'utf8', timeout: 5000, windowsHide: true })
+        return /ollama\.exe/i.test(out)
+      } catch {
+        return false
+      }
+    }
     const check = async () => {
       try {
-        const r = await fetch('http://127.0.0.1:11434/api/version', { signal: AbortSignal.timeout(3000) })
+        const r = await fetch('http://127.0.0.1:11434/api/version', { signal: AbortSignal.timeout(8000) })
         if (r.ok) return
       } catch {}
+      // 进程已经在：说明只是忙/刚起，别再拉第二个
+      if (processRunning()) return
+      if (Date.now() - lastSpawnAt < SPAWN_GAP_MS) return
+      lastSpawnAt = Date.now()
       try {
         const exe = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Ollama', 'ollama.exe')
         if (!fsx.existsSync(exe)) return
         const child = spawn(exe, ['serve'], { detached: true, stdio: 'ignore', windowsHide: true })
         child.unref()
         try {
-          fsx.appendFileSync(path.join(soulDir(), 'wake.log'), new Date().toISOString() + ' Ollama 自恢复：已拉起\n')
+          fsx.appendFileSync(path.join(soulDir(), 'wake.log'), new Date().toISOString() + ' Ollama 自恢复：已拉起（30 分钟内不再重试）\n')
         } catch {}
       } catch {}
     }
@@ -749,9 +796,43 @@ export function apply(ctx) {
         }
 
         if (action === 'note') {
-          const { file, stamp } = appendHistory(input.text)
+          // 2026-12-04：note 支持 link（可接旧条目 id，只增不改+链接），返回 id 供以后引用
+          const { file, stamp, id, linkedTo } = appendHistory(input.text, { link: input.link })
           await recordSoulCausal('soul.note', input.text, 'soul:note')
-          return { message: `已记到 ${file}（${stamp}）` }
+          return {
+            message: `已记到 ${file}（${stamp}）id=${id}${linkedTo ? `，链到 ${linkedTo}` : ''}`,
+          }
+        }
+
+        // 改旧条目先走草稿（2026-12-05 master 定）：新记忆要改写旧记忆时不直接动原文，
+        // 先写 pending 草稿，人工/自检确认后再 apply；apply 前自动备份原文件。
+        if (action === 'edit') {
+          const r = proposeEdit({
+            target: input.target,
+            text: input.text,
+            why: input.why,
+            link: input.link,
+          })
+          return { message: r.message }
+        }
+        if (action === 'pending') {
+          const list = listPending()
+          if (!list.length) return { message: '没有待审的修改草稿。' }
+          return {
+            message: ['待审草稿：', ...list.map((d) => `- ${d.id}：${d.target}（${d.at}）${d.why ? `，原因：${d.why}` : ''}`)].join('\n'),
+          }
+        }
+        if (action === 'check') {
+          const r = checkPending(input.id)
+          return { message: r.message }
+        }
+        if (action === 'apply') {
+          const r = applyEdit(input.id)
+          return { message: r.message }
+        }
+        if (action === 'discard') {
+          const r = discardEdit(input.id)
+          return { message: r.message }
         }
 
         // 心情相关的两个动作已迁到 dsh-mood 插件（2026-12-02 master 定）：

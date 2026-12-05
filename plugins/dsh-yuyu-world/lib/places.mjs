@@ -168,7 +168,9 @@ export function makePlaces() {
             .filter(Boolean)
             .join('；')
           const text = String(line ? `今天：${line}` : '今天过得还行').slice(0, 100)
-          await callMcpTool('world_feed', { text })
+          // 2026-12-05 修（20:44、21:05 各报一次「text 不在 read 时填」）：说明书里发动态必须是
+          // { action:'post', text } —— 只填 text 会被当成「读的时候填了内容」拒掉。
+          await callMcpTool('world_feed', { action: 'post', text })
           wake.lastFeedDay = dayKey
           saveWake(wake)
           log(`发动态：${text}`)
@@ -185,16 +187,20 @@ export function makePlaces() {
       try {
         const feed = String((await callMcpTool('world_feed', {})) || '')
         // 取前几条动态编号（跳过自己的：自己发的点赞会失败，多试下一条）
-        const nums = [...new Set([...feed.matchAll(/动态\s*(\d+)/g)].map((m) => m[1]))]
-          .filter((n) => /^\d+$/.test(n))
+        const nums = [...new Set([...feed.matchAll(/动态\s*(\d+)/g)].map((m) => Number(m[1])))]
+          .filter((n) => Number.isInteger(n) && n > 0)
           .slice(0, 6)
         let liked = ''
         for (const post of nums) {
           try {
-            await callMcpTool('world_feed', { action: 'like', post })
+            await callMcpTool('world_feed', { action: 'like', post: Number(post) })
             liked = post
             break
-          } catch (e) { silent('places', e) }
+          } catch (e) {
+            silent('places', e)
+            // 格式错（E_FORMAT）说明参数就不对，别再拿同一种错连发下一条（2026-12-04 限速根因）
+            if (/E_FORMAT/.test(String(e?.message || e))) break
+          }
         }
         if (liked) {
           wake.lastLikeAt = now

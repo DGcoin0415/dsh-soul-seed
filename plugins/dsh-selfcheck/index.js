@@ -120,7 +120,7 @@ export function apply(ctx) {
         parameters: {
           type: 'object',
           properties: {
-            action: { type: 'string', enum: ['list', 'run', 'last', 'loaded', 'feature', 'prefix', 'mojibake'], description: '默认 run' },
+            action: { type: 'string', enum: ['list', 'run', 'last', 'loaded', 'feature', 'prefix', 'mojibake', 'self'], description: '默认 run；self=整体自我体检（冲突/重复/该优化的，跟常规自检分开）' },
             target: {
               type: 'string',
               enum: ['all', 'plugins', 'bom', 'tree', 'path', 'scan'],
@@ -138,6 +138,16 @@ export function apply(ctx) {
         },
         execute: async (args) => {
           const action = args?.action || 'run'
+          // 整体自我体检（2026-12-05 master 定）：跟常规自检分开，专查「我们这套」有没有冲突/重复/该优化的
+          if (action === 'self') {
+            try {
+              const mod = await import('../dsh-memory-index/lib/self-audit.mjs')
+              const r = await mod.runSelfAudit({})
+              return { action, ...r }
+            } catch (err) {
+              return { action, ok: false, text: '自我体检失败：' + (err && err.message ? err.message : err) }
+            }
+          }
           if (action === 'list') {
             return { action, text: listText(dir) }
           }

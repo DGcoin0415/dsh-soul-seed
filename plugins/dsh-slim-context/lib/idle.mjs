@@ -73,8 +73,8 @@ export const IDLE_DEFAULTS = {
   idleMaxSessions: 80,          // state 里最多记多少个会话
   // —— 工具批次归档（2026-11-28 21:10 master 定）：一个真人轮里工具链太长时，归档较老的那段 ——
   enableToolBatchArchive: true, // 工具批次归档总开关
-  toolBatchMinCalls: 8,         // 当前真轮里跑完的工具调用 ≥ 这么多次就动手
-  toolBatchMinChars: 30000,     // 或者工具输出累计 ≥ 这么多字也动手；0 = 只按次数
+  toolBatchMinCalls: 20,        // 当前真轮里跑完的工具调用 ≥ 这么多次才动手（2026-12-05：8→20，原 8 次一天触发上千次）
+  toolBatchMinChars: 80000,     // 或者工具输出累计 ≥ 这么多字才动手；0 = 只按次数（2026-12-05：3万→8万）
   toolBatchKeep: 3,             // 最近几对「tool-call + 结果」完整保留
 }
 
@@ -1065,8 +1065,8 @@ export function createIdleArchive(ctx = {}, config = {}, deps = {}) {
       if (kind === 'user-done') return '主人说办完'
       return '工具批次'
     }).join(' + ')
-    const line = `[slim-context] ${kindText} → 归档 ${appliedTotal} 条`
-      + (queuedTotal > 0 ? `（另有 ${queuedTotal} 条排队等 step/start 补写）` : '')
+    const line = `[slim-context] ${kindText} → 当场归档 ${appliedTotal} 条`
+      + (queuedTotal > 0 ? `、排队 ${queuedTotal} 条等 step/start 补写` : '')
       + `（腾出约 ${savedTotal} 字`
       + (triggersSeen.includes('tool-batch')
         ? `，工具批次丢 ${batchInfo?.droppedPairs ?? 0} 对、保留最近 ${cfg.toolBatchKeep} 对`

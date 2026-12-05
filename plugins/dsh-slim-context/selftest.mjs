@@ -863,32 +863,32 @@ eq('idleArchiveMinutes=0 · 闲置这条关掉', idleOff.stats.archives, 0)
 
 // ================================================================ 16. 工具批次归档
 console.log('\n=== 16. 工具批次归档 · 规划 ===')
-eq('工具批次默认：开 / 8 次 / 3 万字 / 留 3 对',
+eq('工具批次默认：开 / 20 次 / 8 万字 / 留 3 对',
   [IDLE_DEFAULTS.enableToolBatchArchive, IDLE_DEFAULTS.toolBatchMinCalls,
     IDLE_DEFAULTS.toolBatchMinChars, IDLE_DEFAULTS.toolBatchKeep],
-  [true, 8, 30000, 3])
+  [true, 20, 80000, 3])
 
 const tbMsgs = [sys(), injected(), user(1, '长任务')]
 for (let i = 1; i <= 12; i++) tbMsgs.push(toolCallAssistant(i), toolResult(i, '工'.repeat(500)))
-const tb = planToolBatchArchive(tbMsgs, {})
+const tb = planToolBatchArchive(tbMsgs, { toolBatchMinCalls: 8 })
 eq('12 次调用 → 到门槛', [tb.completedCalls, tb.qualified], [12, true])
 eq('保留最近 3 对', tb.keepPairs, 3)
 eq('归档 9 对 / 18 条', [tb.droppedPairs, tb.droppedCount], [9, 18])
 eq('归档后消息体检（无孤儿/无空）', validateSurface(tbMsgs.filter((_, i) => !tb.candidate.includes(i))), [])
 eq('当前轮 user 不在候选里', tb.candidate.includes(2), false)
 eq('7 次调用不到门槛', (() => {
-  const p = planToolBatchArchive(tbMsgs.slice(0, 3 + 14), {})
+  const p = planToolBatchArchive(tbMsgs.slice(0, 3 + 14), { toolBatchMinCalls: 8 })
   return [p.qualified, p.runs.length, p.droppedPairs]
 })(), [false, 0, 0])
-eq('保留 1 对时归档 11 对', planToolBatchArchive(tbMsgs, { toolBatchKeep: 1 }).droppedPairs, 11)
+eq('保留 1 对时归档 11 对', planToolBatchArchive(tbMsgs, { toolBatchKeep: 1, toolBatchMinCalls: 8 }).droppedPairs, 11)
 
 const tbCharMsgs = [sys(), injected(), user(1, '长任务')]
 for (let i = 1; i <= 4; i++) tbCharMsgs.push(toolCallAssistant(i), toolResult(i, '工'.repeat(20000)))
-const tbChars = planToolBatchArchive(tbCharMsgs, {})
+const tbChars = planToolBatchArchive(tbCharMsgs, { toolBatchMinChars: 30000 })
 eq('4 次调用但工具输出 ≥3 万字 → 合格', [tbChars.completedCalls, tbChars.qualified, tbChars.droppedPairs], [4, true, 1])
 
 const tbPendingMsgs = [...tbMsgs, toolCallAssistant(13)]
-const tbPending = planToolBatchArchive(tbPendingMsgs, {})
+const tbPending = planToolBatchArchive(tbPendingMsgs, { toolBatchMinCalls: 8 })
 eq('未完成的最后一对：不计数、不归档', [tbPending.pendingCalls, tbPending.candidate.includes(tbPendingMsgs.length - 1)], [1, false])
 
 // ================================================================ 17. 稳定前缀模板

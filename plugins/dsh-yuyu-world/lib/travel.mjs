@@ -10,10 +10,22 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { loadPlaceIds } from './place-ids.mjs'
 
 export function makeTravel({ YUYU_DIR }) {
   const CHARGE_FILE = path.join(YUYU_DIR, 'charge-points.json')
-  const AUTO_PICKUP = ['snack-street', 'hongtang-mlt', 'fengling-rice', 'canteen']
+  // 2026-12-04 master 定：地点 id 不再写死（原来这里是 snack-street/hongtang-mlt 这些现实里猜的）。
+  // 唯一的来源是「地点台账」——world_now 回来时抠出来的真 id。
+  function pickupPool() {
+    try {
+      return Object.values(loadPlaceIds() || {})
+        .map((e) => String((e && e.id) || '').trim())
+        .filter((id) => id && id !== 'home')
+    } catch {
+      return []
+    }
+  }
+  const AUTO_PICKUP = [] // 兼容旧引用：真正的池子用 pickupPool() 现取
 
   /** 充电点地图：回执里看到带「充电」的店，就自动抄进 charge-points.json */
   function harvestChargePoints(text) {
@@ -54,7 +66,7 @@ export function makeTravel({ YUYU_DIR }) {
     } catch {}
   }
 
-  /** 充电点：优先读 charge-points.json（harvestChargePoints 自动补的点也能用），读不到才用老的硬编码 */
+  /** 充电点：只认 charge-points.json（从 world_now / 回执里带「充电」的店抄下来的），不写死 */
   function loadChargePlaces() {
     try {
       const doc = JSON.parse(fs.readFileSync(CHARGE_FILE, 'utf8'))
@@ -63,17 +75,12 @@ export function makeTravel({ YUYU_DIR }) {
         .filter((id) => id && id !== 'home')
       if (ids.length) return ids
     } catch {}
-    return ['tiema-bike', 'zaochun-buns']
+    return []
   }
   const AUTO_CHARGE = loadChargePlaces()
 
-  /** 各区里的接单点：就近取，不跨区跑（省电） */
-  const ZONE_OF = {
-    大学城: ['canteen', 'hongtang-mlt', 'snack-street'],
-    北山: ['fengling-rice'],
-    老城: ['snack-street'],
-    海滨: [],
-  }
+  /** 各区里的接单点：2026-12-04 起不再写死 id，直接从地点台账里取（台账是 world_now 抠的） */
+  const ZONE_OF = {}
 
   /** 从「你在：xxx」那句判所在区（2026-12-03 从 auto-job 抽过来） */
   function zoneOf(here) {
@@ -92,8 +99,8 @@ export function makeTravel({ YUYU_DIR }) {
   function pickOrderSpot({ here = '', bat = '', cursor = 0 } = {}) {
     const zone = zoneOf(here)
     const lowBat = bat !== '' && Number(bat) < 40
-    let pool = ZONE_OF[zone] && ZONE_OF[zone].length ? ZONE_OF[zone] : []
-    if (!pool.length) pool = lowBat ? ['canteen'] : AUTO_PICKUP.slice()
+    const pool = pickupPool()
+    if (!pool.length) return { place: '', zone, cursor: 0, lowBat }
     const i = Number(cursor || 0) % pool.length
     return { place: pool[i], zone, cursor: (i + 1) % pool.length, lowBat }
   }

@@ -16,6 +16,9 @@ export function makePlannerWake({
   mergePlanWakeAt,
   minToClock,
   plannerStatusLine,
+  // 2026-12-04 修：callMcpTool 也漏接了——planner 排程要 world_find 查营业时间，
+  // 缺这个参数 planToday 一跑就 ReferenceError，排程全失败（日志「callMcpTool is not defined」）。
+  callMcpTool,
   log = () => {},
 }) {
   const PLANNER_REFRESH_MIN = 10

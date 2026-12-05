@@ -12,6 +12,7 @@
  * 依赖注入：callMcpTool / log / now 由 index.js 传进来，模块本身不碰 DSH 上下文。
  */
 import { addIncome } from './ledger.mjs'
+import { lookupPlace } from './place-ids.mjs'
 
 /** 废品关键词（跟说明书「翻垃圾桶和卖废品」那节的货对得上） */
 export const SCRAP_KEYWORDS = [
@@ -108,8 +109,14 @@ export function makeAutoScrap({ callMcpTool, log = () => {}, now = () => Date.no
         prof = String((await callMcpTool('world_profile', {})) || '')
       } catch {}
       if (!hasScrapItems(prof)) return null
-      log('自动卖废品：profile 里有废品，回收站开着，顺路去卖')
-      return await callMcpTool('world_go', { place: 'recycle', by: 'ebike' })
+      // 2026-12-04 master 定：地点 id 不再写死，只从地点台账里取（world_now 抠出来的）
+      const spot = lookupPlace('recycle')
+      if (!spot || !spot.id) {
+        log('自动卖废品：台账里还没有回收站的地名，先不去（不拿猜的 id 发命令）')
+        return null
+      }
+      log(`自动卖废品：profile 里有废品，回收站开着，顺路去 ${spot.name || spot.id} 卖`)
+      return await callMcpTool('world_go', { place: spot.id, by: 'ebike' })
     } catch (e) {
       log('自动卖废品失败：' + (e && e.message ? e.message : e))
       return null

@@ -10,7 +10,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { parsePlaces } from './decide.mjs'
 import { pickOutfit, loadWardrobe } from './wardrobe.mjs'
+import { loadForecast, forecastIsStale } from './weather.mjs'
 import { shouldTreat, recordITreat, recordTheyTreat, getFish, touchFish } from './social-ledger.mjs'
+import { ensureBike } from './chain.mjs'
 
 const DEFAULT_TTL = 10 * 60_000
 
@@ -80,8 +82,11 @@ export async function actOnDecision(dec, deps = {}) {
   if (kind === 'eat') {
     const nowText = String(worldNow || '')
     // 堵决策循环（2026-12-04 master 定）：饿了每轮都重新选店，会导致"去A→去B→去A"来回跑
-    // 1) 已经在吃/喝 → 不动
-    if (/在做：吃|在做：喝/.test(nowText)) return null
+    // 1) 手头正做着事（吃、喝、看书、洗、睡…）→ 不打断；只有发呆/待着才算闲着
+    //    2026-12-05 修：原来只认「在做：吃|在做：喝」，碰上「在做：自己夹一碗麻辣烫」没挡住，
+    //    15:19 插件自己又开 world_go 去榕下米粉，把人从饭桌上拽走（master 定）。
+    const doingM = nowText.match(/在做：([^\n（(]+)/)
+    if (doingM && !/^(发呆|待着|闲着|等)/.test(doingM[1].trim())) return null
     // 2) 正在去饭馆的路上 → 等到达，不重新选店
     if (/你在：去[^\n]*的路上/.test(nowText)) return null
     // 3) 已经到店 → 直接点餐（world_do 菜单里的 eat- 项；药不算）
@@ -109,19 +114,41 @@ export async function actOnDecision(dec, deps = {}) {
     // 22:00 以后（到凌晨 4 点）算深夜：只在家吃或就近吃，不跑远（2026-12-03 master 定）
     const hour = new Date(now + 8 * 3600_000).getUTCHours()
     const late = hour >= 22 || hour < 4
+    // 2026-12-05 master 定：早上 8 点前饿了就在家随便吃点，要么等 8 点出门吃
+    const early = hour < 8
     const poor = Number.isFinite(dec.wallet) && dec.wallet < 100
     // 尽量存钱（2026-12-03 master 定）：钱见底又在家，先吃家里能吃的，别下馆子
     // 太晚了也一样：家里有现成的就先吃家里的，别骑车出去（23:46 跑 13 分钟去烧烤就是没这道闸）
     if (dec.atHome) {
       const dish = String(worldNow || '').match(/·\s*(.+?)\s+(eat-dish-[a-z0-9-]+)/)
-      if (dish && (poor || late)) {
+      if (dish && (poor || late || early)) {
         try {
           await callMcpTool('world_do', { id: dish[2] })
-          return `吃家里：${dish[1]}（${late ? '太晚了不出门' : '省着花'}）`
+          return `吃家里：${dish[1]}（${late ? '太晚了不出门' : early ? '早上不出门，先吃家里' : '省着花'}）`
         } catch (e) {
           log(`在家吃失败：${e?.message || e}`)
         }
       }
+    }
+    // 2026-12-05 master 定：早上 8 点前饿了就在家吃——人不在家也先回家，别下馆子
+    // （原来这段只写在 atHome 里，人在外面还是会 world_find 找店 → 凌晨 5 点跑去浪花汉堡那种）
+    if (early) {
+      if (dec.atHome) {
+        try {
+          await callMcpTool('world_do', { id: 'hot-water' })
+          return '早上饿：在家弄点热的，8 点后再出门吃'
+        } catch (e) {
+          log(`早上在家弄吃的失败：${e?.message || e}`)
+        }
+        return null
+      }
+      try {
+        await callMcpTool('world_go', { place: 'home', by: 'ebike' })
+        return '早上饿：先回家吃（8 点前不出门下馆子）'
+      } catch (e) {
+        log(`早上回家吃饭失败：${e?.message || e}`)
+      }
+      return null
     }
     const findText = String((await callMcpTool('world_find', { query: '吃饭' })) || '')
     const place = pickOpenEatingPlace(findText)
@@ -147,6 +174,11 @@ export async function actOnDecision(dec, deps = {}) {
       }
     }
     try {
+      // 2026-12-05 出门链：要骑车就先把车找回来——车不在身边，先去停车点取车，别步行几十分钟
+      if (t.by === 'ebike') {
+        const got = await ensureBike({ callMcpTool, worldNow, log })
+        if (got) return got
+      }
       await callMcpTool('world_go', { place: place.id, by: t.by })
     } catch (e) {
       // 失败恢复：换另一种交通再试一次（骑车不行换打车/公交，打车不行换走路）
@@ -496,11 +528,11 @@ export async function planTrip(dec, deps = {}) {
 }
 
 /**
- * 出门前按外面温度穿够（2026-12-03 master 定：别拿屋里的体感穿薄了出门）。
+ * 出门穿衣（2026-12-04 master 定：出门按天气预报穿好再出门——看天气、看预报，不靠出门现试）。
  * 在 world_go 去「家以外」之前调：
- *  - 外面冷（≤8°C）且身上没穿棉服 → 先换厚衣；
- *  - 冷天把没戴的围巾/手套/帽子戴上（戴着的再填一次会摘，所以只戴没戴的）；
- *  - 下雨且衣柜里有雨衣 → 套上（雨衣在哪都能穿）。
+ *  - 先看天气预报（state/weather-forecast.json 今天那份）：预报冷（≤8°C）先换厚衣、戴围巾/手套/帽子；
+ *  - 预报有雨雪 → 衣柜有雨衣就套上；预报过期才回落当前世界温度；
+ *  - 热天（预报不冷）不加衣，出门前不触发热了脱衣那条。
  * 返回做了什么（没做就 null）。
  */
 const OUTDOOR_COLD_C = 8
@@ -509,13 +541,34 @@ export async function dressForOutside(deps = {}, worldNowText = '', place = '') 
   const target = String(place || '')
   if (!target || target === 'home' || typeof callMcpTool !== 'function') return null
   const t = String(worldNowText || '')
-  const temp = Number((t.match(/(-?\d+)\s*°C/) || [])[1])
+  const tempNow = Number((t.match(/(-?\d+)\s*°C/) || [])[1])
   const wearing = (t.match(/穿着：([^\n]+)/) || [])[1] || ''
   const worn = ((t.match(/戴着：([^\n]+)/) || [])[1] || '').split(/[、,，]/).map((x) => x.trim()).filter(Boolean)
   const done = []
-  // 下雨：衣柜里有雨衣就套（雨衣在哪都能穿，不看室内外）
-  const weatherLine = (t.match(/^\s*[^\n]*°C[^\n]*/) || [''])[0]
-  if (/雨|雪/.test(weatherLine)) {
+  // ① 看天气预报（2026-12-04 master 定：出门按预报穿，不靠出门现试）
+  let fc = null
+  try { fc = loadForecast(imDir) } catch (e) { silent('act', e) }
+  const fcText = fc && !forecastIsStale(fc) ? String(fc.today || '') : ''
+  const fcTemps = (fcText.match(/(-?\d+)\s*°C/g) || []).map((s) => Number(s.match(/-?\d+/)[0]))
+  const fcLow = fcTemps.length ? Math.min(...fcTemps) : NaN
+  const temp = Number.isFinite(fcLow) ? fcLow : tempNow
+  const rainExpected = /雨|雪/.test(fcText) || /雨|雪/.test((t.match(/^\s*[^\n]*°C[^\n]*/) || [''])[0])
+  // ① 出门链第一步（2026-12-05 master 定）：穿着睡衣/家居服不能出门——先换一套休闲服
+  // （冷天下面还会换棉服；睡衣换休闲服只换一次，不是反复来回）
+  if (/睡衣|家居/.test(wearing)) {
+    try {
+      const casual = (loadWardrobe(imDir).items || []).find((it) => String(it.id || '').startsWith('wear-') && !/睡衣|家居/.test(String(it.name || '')))
+      if (casual) {
+        await callMcpTool('world_update', { outfit: casual.id })
+        done.push(`换 ${casual.name}`)
+        // 2026-12-05 master 定：不带备用衣服出门——穿两件（打底+外套），热了脱一层 carry- 放包就行。
+      }
+    } catch (e) {
+      log(`换休闲服失败：${e?.message || e}`)
+    }
+  }
+  // ② 雨雪：衣柜里有雨衣就套（雨衣在哪都能穿，不看室内外）
+  if (rainExpected) {
     try {
       const rain = (loadWardrobe(imDir).items || []).find((it) => /雨衣/.test(String(it.name || '')))
       if (rain && !/雨衣/.test(wearing)) {

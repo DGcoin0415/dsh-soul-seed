@@ -438,7 +438,7 @@ export function apply(ctx) {
       tools.register({
         name: GATE,
         description:
-          '按需开工具组。不带参数=看有哪些组和每组里有什么；action=open + group=组名 打开整组（本会话一直有效）；action=close 收回。',
+          '【tool-gate·工具闸】 按需开工具组。不带参数=看有哪些组和每组里有什么；action=open + group=组名 打开整组（本会话一直有效）；action=close 收回。',
         parameters: {
           type: 'object',
           properties: {

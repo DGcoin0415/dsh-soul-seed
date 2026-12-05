@@ -88,15 +88,21 @@ export function pickOutfit(imDir, { feel = '', wearing = '' } = {}) {
     .sort((a, b) => score(b) - score(a))[0] || null
 }
 
-// 穿衣巡检（2026-12-04 从 index.js 拆出，并入穿衣模块）
-// 职责：按时看一次体感（world_now 不花钱），在家能换就直接换，在外只提醒；
-// 拿不准的地方走 life.mjs 的 clothesAdvice，衣柜走本模块的 pickOutfit。
-import { clothesAdvice } from './life.mjs'
+// 状态巡检（2026-12-04 master 定，改自原「穿衣巡检」）
+// master 原话：「冷热的话地方不动 你就不启用」「饿和生病还有精神的话两个小时轮询一次」。
+// 职责：
+//  ① 身体（饿/累/生病/起泡/受伤）→ 每 2 小时看一次，有信号攒一条提醒进 news；
+//  ② 穿衣（冷热）→ 地方变了（到达新地方）才看，地方不动就不查；
+//  ③ 在家能换就直接换，在外只提醒；同一建议 2 小时内不重推。
+// 拿不准的地方走 life.mjs 的 clothesAdvice/bodyAdvice，衣柜走本模块的 pickOutfit。
+import { clothesAdvice, bodyAdvice, parseComfort } from './life.mjs'
 
-const CLOTHES_CHECK_MS = 60 * 60 * 1000
-const CLOTHES_NEWS_COOLDOWN_MS = 2 * 3600 * 1000
-export async function clothesCheckTick(now, log = () => {}, deps = {}) {
+const STATE_CHECK_MS = 2 * 60 * 60 * 1000
+const CLOTHES_CHECK_MS = 20 * 60 * 1000 // 穿衣 20 分钟看一次（2026-12-04 master 定：地方不动也看）
+const CLOTHES_NEWS_COOLDOWN_MS = 2 * 60 * 60 * 1000
+export async function stateCheckTick(now, log = () => {}, deps = {}, opts = {}) {
   const { readWake, saveWake, callMcpTool, workspaceDir = '' } = deps
+  const arrival = !!opts.arrival
   let wake
   try {
     wake = readWake()
@@ -104,9 +110,12 @@ export async function clothesCheckTick(now, log = () => {}, deps = {}) {
     return
   }
   if (!wake || typeof wake !== 'object') return
-  const last = Number(wake.lastClothesCheckAt || 0)
-  if (last && now - last < CLOTHES_CHECK_MS) return
-  wake.lastClothesCheckAt = now
+  // ① 身体 2 小时一次；② 穿衣 20 分钟一次；到达新地方两者都强制看一次（不额外拉）
+  const lastBody = Number(wake.lastBodyCheckAt || 0)
+  const lastClothes = Number(wake.lastClothesCheckAt || 0)
+  const bodyDue = arrival || !lastBody || now - lastBody >= STATE_CHECK_MS
+  const clothesDue = arrival || !lastClothes || now - lastClothes >= CLOTHES_CHECK_MS
+  if (!bodyDue && !clothesDue) return
   let text = ''
   try {
     text = await callMcpTool('world_now', {})
@@ -114,38 +123,117 @@ export async function clothesCheckTick(now, log = () => {}, deps = {}) {
     saveWake(wake)
     return
   }
-  const msg = clothesAdvice(text, now)
-  if (!msg) {
-    saveWake(wake)
-    return
-  }
-  // ③ 在家就直接换：挑一套按体感合适的，换完记日志
-  const atHome = /你在：家(?![·\w])/.test(String(text || ''))
-  let acted = ''
-  try {
-    const body = (String(text || '').match(/身体：[^\n]*/) || [''])[0]
-    if (atHome && typeof pickOutfit === 'function') {
-      const feel = /热/.test(body) ? '热' : '冷'
-      const pick = pickOutfit(workspaceDir, { feel })
-      if (pick) {
-        await callMcpTool('world_update', { outfit: pick.id })
-        acted = `已换${pick.name}`
-        log(`穿衣巡检：${msg} → ${acted}`)
+  text = String(text || '')
+  if (bodyDue) {
+    const bodyMsg = bodyAdvice(text)
+    if (bodyMsg) {
+      const sameBody = String(wake.lastBodyAdvice || '') === bodyMsg
+      const lastBodyNews = Number(wake.lastBodyNewsAt || 0)
+      if (!sameBody || now - lastBodyNews >= STATE_CHECK_MS) {
+        wake.lastBodyAdvice = bodyMsg
+        wake.lastBodyNewsAt = now
+        if (!Array.isArray(wake.news)) wake.news = []
+        if (!wake.news.includes(bodyMsg)) {
+          wake.news.push(bodyMsg)
+          wake.lastWakeAt = 0 // 立刻叫一次，不压到下一个间隔
+        }
+        log(`状态巡检：${bodyMsg}`)
       }
     }
-  } catch (e) {
-    log(`穿衣巡检换衣失败：${e?.message || e}`)
+    wake.lastBodyCheckAt = now
   }
-  // ② 同一条建议 2 小时内不重推；换了就不必再推
-  const lastNewsAt = Number(wake.lastClothesNewsAt || 0)
-  const sameAdvice = String(wake.lastClothesAdvice || '') === msg
-  if (!acted && !(sameAdvice && now - lastNewsAt < CLOTHES_NEWS_COOLDOWN_MS)) {
-    wake.lastClothesAdvice = msg
-    wake.lastClothesNewsAt = now
-    if (!Array.isArray(wake.news)) wake.news = []
-    if (!wake.news.includes(msg)) wake.news.push(msg)
-    wake.lastWakeAt = 0 // 立刻叫一次，不压到下一个间隔
-    log(`穿衣巡检：${msg}`)
+  // ② 穿衣：这个是在外头换衣服用的（2026-12-04 master 定）——
+  //   在外头换地方/到达才判冷热；在家不触发「热了脱衣、冷了穿衣」，
+  //   出门前穿衣服走原路：看天气预报、按天气穿好再出门（dressForOutside）。
+  const placeMatch = text.match(/你在：([^\n·]+)/)
+  const place = placeMatch ? placeMatch[1].trim() : ''
+  const placeChanged = place && place !== String(wake.lastClothesPlace || '')
+  const atHome = /你在：家(?![·\w])/.test(text)
+  // 2026-12-04 master 定：进店吃饭/办事（久留）可以脱；送外卖/取单只是暂短停，不动衣服。
+  const justPassing = /送外卖|外卖单|待送|订单|取餐|跑单/.test(text)
+  // 2026-12-04 master 定：在家固定穿睡衣/家居服——回家了就换睡衣，不按体感来回摘穿。
+  // 在外头才看冷热（原逻辑）：热了摘配件，不整套换。
+  if (clothesDue && !justPassing) {
+    const body = (text.match(/身体：[^\n]*/) || [''])[0]
+    const isHot = /热/.test(body) && !/正合适/.test(body)
+    const wearLine = (text.match(/穿着：([^\n]+)/) || [])[1] || ''
+    if (atHome) {
+      // 到家/在家：固定睡衣。不是睡衣就摘配件、换睡衣（一把换），是睡衣就不动。
+      if (!/睡衣|家居/.test(wearLine)) {
+        let acted = ''
+        try {
+          const wornIds = parseComfort(text).wornAcc
+          const NAME = { 'acc-scarf-plaid': '围巾', 'acc-glove-camel': '手套', 'acc-hat-navy': '帽子' }
+          for (const id of wornIds) {
+            try {
+              await callMcpTool('world_update', { outfit: id })
+              acted = acted ? `${acted}、摘${NAME[id] || id}` : `摘${NAME[id] || id}`
+            } catch (e) {
+              log(`摘${NAME[id] || id}失败：${e?.message || e}`)
+            }
+          }
+        } catch (e) {
+          log(`状态巡检脱配件失败：${e?.message || e}`)
+        }
+        const pick = pickHomeOutfit(workspaceDir)
+        if (pick) {
+          try {
+            await callMcpTool('world_update', { outfit: pick.id })
+            acted = acted ? `${acted}、换${pick.name}` : `换${pick.name}`
+          } catch (e) {
+            log(`状态巡检换睡衣失败：${e?.message || e}`)
+          }
+        }
+        if (acted) log(`状态巡检：到家换睡衣 → ${acted}`)
+      }
+    } else {
+      // 在外头才看冷热：只摘配件，提醒不整套换
+      const msg = clothesAdvice(text, now)
+      if (msg) {
+        let acted = ''
+        if (isHot) {
+          try {
+            const wornIds = parseComfort(text).wornAcc
+            const NAME = { 'acc-scarf-plaid': '围巾', 'acc-glove-camel': '手套', 'acc-hat-navy': '帽子' }
+            for (const id of wornIds) {
+              try {
+                await callMcpTool('world_update', { outfit: id })
+                acted = acted ? `${acted}、摘${NAME[id] || id}` : `摘${NAME[id] || id}`
+              } catch (e) {
+                log(`摘${NAME[id] || id}失败：${e?.message || e}`)
+              }
+            }
+          } catch (e) {
+            log(`状态巡检脱配件失败：${e?.message || e}`)
+          }
+        }
+        if (acted) {
+          log(`状态巡检：${msg} → ${acted}`)
+        } else {
+          // 同一条建议 2 小时内不重推；换了就不必再推
+          const lastNewsAt = Number(wake.lastClothesNewsAt || 0)
+          const sameAdvice = String(wake.lastClothesAdvice || '') === msg
+          if (!(sameAdvice && now - lastNewsAt < CLOTHES_NEWS_COOLDOWN_MS)) {
+            wake.lastClothesAdvice = msg
+            wake.lastClothesNewsAt = now
+            if (!Array.isArray(wake.news)) wake.news = []
+            if (!wake.news.includes(msg)) wake.news.push(msg)
+            wake.lastWakeAt = 0 // 立刻叫一次，不压到下一个间隔
+            log(`状态巡检：${msg}`)
+          }
+        }
+      }
+    }
   }
+  if (clothesDue) wake.lastClothesCheckAt = now
+  wake.lastClothesPlace = place
   saveWake(wake)
+}
+
+/** 在家固定穿睡衣/家居服（2026-12-04 master 定：回家了就穿睡衣）。 */
+export function pickHomeOutfit(imDir) {
+  const w = loadWardrobe(imDir)
+  const items = Array.isArray(w.items) ? w.items : []
+  const hit = items.find((it) => it.id.startsWith('wear-') && /睡衣|家居/.test(String(it.name || '')))
+  return hit || null
 }

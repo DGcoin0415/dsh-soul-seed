@@ -3,6 +3,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import crypto from 'node:crypto'
+import { atomicWrite } from './atomic.mjs'
 
 export const ROOT_FILE = 'SHARED-STATE.md'
 const HISTORY_DIR = '历史'
@@ -90,8 +92,12 @@ export function readBranch(relPath, maxChars = 20000) {
   return text.length > maxChars ? `${text.slice(0, maxChars)}\n…（已截断）` : text
 }
 
-/** 往当月的历史文件追加一条结论。 */
-export function appendHistory(text) {
+/**
+ * 往当月的历史文件追加一条结论。
+ * 2026-12-04（学 mem0 V3 只增不改+链接，master 定）：每条带稳定 id；
+ * opts.link 指向相关旧条目 id 时挂 link，旧条目不删不改，只加链。
+ */
+export function appendHistory(text, opts = {}) {
   const clean = String(text || '').trim()
   if (!clean) throw new Error('内容为空')
   const now = new Date()
@@ -101,8 +107,11 @@ export function appendHistory(text) {
   const file = path.join(dir, `${ym}.md`)
   if (!fs.existsSync(file)) fs.writeFileSync(file, `# 历史 · ${ym}\n`, 'utf8')
   const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
-  fs.appendFileSync(file, `\n## ${stamp}\n\n- ${clean}\n`, 'utf8')
-  return { file, stamp }
+  const id = `h-${crypto.createHash('sha1').update(`${stamp}|${clean}`).digest('hex').slice(0, 8)}`
+  const link = String(opts.link || '').trim()
+  const meta = link ? `<!-- id:${id} link:${link} -->` : `<!-- id:${id} -->`
+  fs.appendFileSync(file, `\n## ${stamp}\n\n- ${clean} ${meta}\n`, 'utf8')
+  return { file, stamp, id, linkedTo: link || null }
 }
 
 // ------------------------------------------------------------------ 账本
@@ -344,4 +353,113 @@ export function readMappedSessions() {
   }
   out.sort((a, b) => Number(b.direct) - Number(a.direct))
   return out
+}
+
+// ===== 改记忆草稿层（2026-12-05 master 定：改旧记忆先另存为，确认没问题再正式改）=====
+const PENDING_DIR = '待改记忆'
+
+function pendingDir() {
+  return path.join(sharedDir(), PENDING_DIR)
+}
+
+function pendingFile(id) {
+  const safe = String(id || '').replace(/[^a-zA-Z0-9_-]/g, '')
+  return path.join(pendingDir(), `${safe}.json`)
+}
+
+/**
+ * 提草稿：不碰原文，写 shared/待改记忆/<id>.json。
+ * target 只允许 shared/ 下的相对路径；oldText 必须能在目标文件里唯一定位。
+ */
+export function proposeEdit({ target, oldText, newText, reason = '' } = {}) {
+  const t = String(target || '').trim()
+  const oldT = String(oldText || '').trim()
+  const newT = String(newText || '').trim()
+  if (!t || !oldT || !newT) throw new Error('target / oldText / newText 都不能空')
+  if (oldT === newT) throw new Error('新旧内容一样，不用改')
+  const full = resolveBranch(t)
+  const text = readText(full)
+  if (text === null) throw new Error(`目标文件读不到：${t}`)
+  const count = text.split(oldT).length - 1
+  if (count === 0) throw new Error('原文在目标文件里找不到，草稿不生成')
+  if (count > 1) throw new Error(`原文出现 ${count} 次，定位不唯一，先缩小范围再提`)
+  const id = `p-${Date.now().toString(36)}`
+  const draft = {
+    id,
+    at: new Date().toISOString(),
+    target: t,
+    oldText: oldT,
+    newText: newT,
+    reason: String(reason || '').trim(),
+    status: 'pending',
+  }
+  fs.mkdirSync(pendingDir(), { recursive: true })
+  atomicWrite(pendingFile(id), JSON.stringify(draft, null, 2))
+  return draft
+}
+
+/** 列所有草稿。 */
+export function listPending() {
+  let names = []
+  try {
+    names = fs.readdirSync(pendingDir()).filter((n) => n.endsWith('.json'))
+  } catch {
+    return []
+  }
+  const out = []
+  for (const n of names.sort()) {
+    try {
+      out.push(JSON.parse(fs.readFileSync(path.join(pendingDir(), n), 'utf8')))
+    } catch {}
+  }
+  return out
+}
+
+/** 自检一份草稿：原文还在不在、唯一不唯一、新内容是否过大。 */
+export function checkPending(id) {
+  const full = pendingFile(id)
+  if (!fs.existsSync(full)) throw new Error(`草稿 ${id} 不存在`)
+  const d = JSON.parse(fs.readFileSync(full, 'utf8'))
+  const target = resolveBranch(d.target)
+  const text = readText(target)
+  const checks = []
+  const ok = (name, pass, detail = '') => checks.push({ name, pass, detail })
+  ok('目标文件存在', text !== null)
+  if (text !== null) {
+    const count = text.split(d.oldText).length - 1
+    ok('原文仍唯一定位', count === 1, `现在出现 ${count} 次`)
+  }
+  ok('新内容不算空', String(d.newText || '').trim().length > 0)
+  ok('新内容不超过 2 万字', String(d.newText || '').length <= 20000)
+  const pass = checks.every((c) => c.pass)
+  return { id, target: d.target, pass, checks }
+}
+
+/**
+ * 应用草稿：自检不过就不动；过了先备份原文（.bak-时间戳），再替换、删草稿。
+ */
+export function applyEdit(id) {
+  const check = checkPending(id)
+  if (!check.pass) {
+    const bad = check.checks.filter((c) => !c.pass).map((c) => c.name).join('、')
+    throw new Error(`自检不过：${bad}`)
+  }
+  const d = JSON.parse(fs.readFileSync(pendingFile(id), 'utf8'))
+  const target = resolveBranch(d.target)
+  const text = readText(target)
+  const backup = `${target}.bak-${Date.now()}`
+  atomicWrite(backup, text)
+  atomicWrite(target, text.split(d.oldText).join(d.newText))
+  try {
+    fs.unlinkSync(pendingFile(id))
+  } catch {}
+  return { id, target: d.target, backup }
+}
+
+/** 丢掉草稿，原文不动。 */
+export function discardEdit(id) {
+  const full = pendingFile(id)
+  if (!fs.existsSync(full)) throw new Error(`草稿 ${id} 不存在`)
+  fs.unlinkSync(full)
+  return { id, discarded: true }
 }

@@ -284,26 +284,15 @@ export function saveJournal(workspace, markdown) {
 
 // ===================== 原 lib/itinerary.mjs =====================
 const HOME = '家'
-const PLACE_NAMES = {
-  'snack-street': '北门小吃街',
-  canteen: '二食堂',
-  'rongxia-rice': '榕下米粉',
-  'res-kitchen': '湾里人家',
-  bathhouse: '暖潮洗浴中心',
-  'home-work': '家',
-  home: '家',
-  garden: '北坡菜园',
-  library: '图书馆',
-  tonglu: '铜炉记',
-  'hongtang-mlt': '红汤记',
-  'res-mart': '便利店',
-  'res-park': '社区公园',
-}
+// 2026-12-04 master 定：不再维护「现实里猜的 id → 中文名」映射表（canteen/snack-street/hongtang-mlt 这些都删了）。
+// 复盘里直接显示 world_now / 回执里本来就写好的地名，查不到就照原样显示。
+const PLACE_NAMES = {}
 
 function placeName(v) {
   const s = String(v == null ? '' : v).trim()
   return PLACE_NAMES[s] || s
 }
+
 function hhmm(min) {
   if (min == null || !Number.isFinite(Number(min))) return '—'
   const m = Math.round(Number(min))

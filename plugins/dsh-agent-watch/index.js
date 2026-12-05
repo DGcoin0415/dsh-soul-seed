@@ -41,6 +41,7 @@ import {
   READGUARD_DEFAULTS,
 } from './lib/readguard.mjs'
 import { writeDraft } from './lib/draft.mjs'
+import { recordHeartbeat } from '../_shared/inject-heartbeat.mjs'
 
 export const name = 'dsh-agent-watch'
 /** 需要 Agent 注册表；sessionQuery / subagents / systemPrompt 在 apply 里按需取。 */
@@ -551,6 +552,7 @@ export function apply(ctx, config = {}) {
           name: 'agent-watch-subagent-rules',
           order: RULES_SECTION_ORDER,
           text: (assembly) => {
+            recordHeartbeat('agent-watch', assembly?.agent?.session?.id)
             if (stopped) return ''
             try {
               const agent = assembly?.agent
@@ -658,12 +660,38 @@ export function apply(ctx, config = {}) {
     try {
       ctx.effect(
         () => {
-          const timer = setInterval(() => {
-            void watcher.checkOnce().catch((error) => warn(ctx, '这一轮检查出错', error))
-            void noOutputSweep().catch((error) => warn(ctx, '零产出这一轮检查出错', error))
-          }, cfg.intervalMs)
-          if (timer && typeof timer.unref === 'function') timer.unref()
-          return () => clearInterval(timer)
+          const baseMs = Number(cfg.intervalMs) || 2 * 60_000
+          // 2026-12-05 master 定：没有子代理就不看护——空转没意义。
+          // 有子代理时按 intervalMs 查，没有就拉长到 30 分钟一次，只探测「有没有新子代理」。
+          const idleMs = Math.max(baseMs, 30 * 60_000)
+          let timer = null
+          const hasChildren = () => {
+            try {
+              const agents = service(ctx, 'agents')
+              const list = agents?.list?.() ?? []
+              const subSvc = service(ctx, 'subagents')
+              return list.some((a) => {
+                if (!a) return false
+                try {
+                  if (subSvc !== undefined && typeof subSvc.rootOf === 'function') return subSvc.rootOf(a) !== a
+                } catch {}
+                return true
+              })
+            } catch {
+              return true // 拿不准就当有，别漏看护
+            }
+          }
+          const tickOnce = () => {
+            const kids = hasChildren()
+            if (kids) {
+              void watcher.checkOnce().catch((error) => warn(ctx, '这一轮检查出错', error))
+              void noOutputSweep().catch((error) => warn(ctx, '零产出这一轮检查出错', error))
+            }
+            timer = setTimeout(tickOnce, kids ? baseMs : idleMs)
+            if (timer && typeof timer.unref === 'function') timer.unref()
+          }
+          tickOnce()
+          return () => { if (timer) clearTimeout(timer) }
         },
         'dsh-agent-watch: interval check',
       )
@@ -921,7 +949,7 @@ export function apply(ctx, config = {}) {
       const definition = {
         name: 'agent_stop',
         description:
-          '停掉一个子代理：按名字（name / label / id 前缀）找，依次试 interrupt / abort / cancel。' +
+          '【agent-watch·子代理看护】 停掉一个子代理：按名字（name / label / id 前缀）找，依次试 interrupt / abort / cancel。' +
           '用来掐卡住、空转、读太久不动手的子代理。只停子代理，不停主会话。',
         parameters: {
           type: 'object',

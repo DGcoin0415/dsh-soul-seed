@@ -15,8 +15,8 @@ import path from 'node:path'
 
 export const MEMGUARD_DEFAULTS = {
   enabled: true,
-  /** 多久查一次（毫秒）；默认 30 分钟 */
-  intervalMs: 30 * 60 * 1000,
+  /** 多久查一次（毫秒）；2026-12-05 master 定：体检不急，放半夜——默认一天一次 */
+  intervalMs: 24 * 60 * 60 * 1000,
   /** 单个页超过多少字节要喊一声 */
   warnBytes: 120 * 1024,
   /** 日志文件超过多少字节就切档 */
@@ -123,13 +123,27 @@ export function installMemGuard(ctx, cfg = {}) {
   }
 
   let timer = null
-  try {
-    timer = setInterval(tick, Math.max(60000, Number(cfg.intervalMs) || MEMGUARD_DEFAULTS.intervalMs))
-    if (timer && typeof timer.unref === 'function') timer.unref()
-    // 起来先跑一次，别等半小时
-    Promise.resolve().then(tick).catch(() => {})
-  } catch (error) {
-    log(`定时器没挂上：${error?.message || error}`)
+  // 2026-12-05 master 定：体检不自己挂定时器——统一由夜间管道（memory-index 的 night-job 第 6 步）
+  // 在 03:00 排队调 runOnce；只有显式 cfg.selfSchedule === true 才自己按 03:00 挂一份备用。
+  if (cfg.selfSchedule === true) {
+    try {
+      const atHour = Math.min(23, Math.max(0, Number(cfg.nightHour) || 3))
+      const atMin = Math.min(59, Math.max(0, Number(cfg.nightMinute) || 0))
+      const check = () => {
+        try {
+          const d = new Date(Date.now() + 8 * 3600_000)
+          if (d.getUTCHours() !== atHour || d.getUTCMinutes() !== atMin) return
+          const day = d.toISOString().slice(0, 10)
+          if (state.nightDay === day) return
+          state.nightDay = day
+          tick()
+        } catch { /* 到点判断出错不影响 */ }
+      }
+      timer = setInterval(check, 60_000)
+      if (timer && typeof timer.unref === 'function') timer.unref()
+    } catch (error) {
+      log(`定时器没挂上：${error?.message || error}`)
+    }
   }
 
   return {

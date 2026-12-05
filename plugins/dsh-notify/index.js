@@ -19,6 +19,8 @@ import { backlogSection } from './lib/backlog.mjs'
 import { healthLine, checkPlugins, renderHealthLine } from './lib/health.mjs'
 import { collectStale, renderStale } from './lib/stale.mjs'
 import { bjDay } from './lib/util.mjs'
+import { recordHeartbeat } from '../_shared/inject-heartbeat.mjs'
+import { applyAlertFeed } from './lib/alert-feed.mjs'
 
 export const name = 'dsh-notify'
 
@@ -86,6 +88,7 @@ export function apply(ctx) {
           name: PROMPT_SECTION,
           order: 950,
           text: () => {
+            recordHeartbeat('notify')
             try {
               return renderPromptHint()
             } catch {
@@ -105,7 +108,7 @@ export function apply(ctx) {
     const definition = {
       name: 'notify',
       description:
-        '主动推送：把一件事的后续推给 master。默认推回当前会话（在哪问的在哪回），没有发起会话时兜底发微信私聊。' +
+        '【notify·推送】 主动推送：把一件事的后续推给 master。默认推回当前会话（在哪问的在哪回），没有发起会话时兜底发微信私聊。' +
         'action=push 推一条（text）；status 看配置和统计；on/off 开关推送。',
       parameters: TOOL_PARAMETERS,
       output: {
@@ -228,6 +231,9 @@ export function apply(ctx) {
       console.warn('[dsh-notify] 挂 notify 服务失败：', e?.message ?? e)
     } catch {}
   }
+
+  // 告警回喂（2026-12-03 由 dsh-alert-feed 无损并入；不受 notify.enabled 影响）
+  applyAlertFeed(ctx)
 
   // 首次加载把目录和状态建好，别等第一次 tick
   try {

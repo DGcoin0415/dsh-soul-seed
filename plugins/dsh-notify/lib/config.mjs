@@ -51,6 +51,8 @@ export const DEFAULTS = {
   digestBacklogMax: 5,
   /** 早报附录②：每天早上体检一次插件（index.js 在不在、能不能 import） */
   digestHealth: true,
+  /** 早报附录③：昨日花销一行（读 costs.jsonl，2026-12-03 加） */
+  digestCost: true,
   /** 挂账检查：工单/任务 24 小时没动就推一条（每天一次，可关） */
   staleCheck: true,
   staleAt: '09:00',
@@ -83,6 +85,7 @@ export function loadConfig(workspace) {
   // 四项新功能：默认开，配置里显式 false 才算关
   cfg.digestBacklog = cfg.digestBacklog !== false
   cfg.digestHealth = cfg.digestHealth !== false
+  cfg.digestCost = cfg.digestCost !== false
   cfg.staleCheck = cfg.staleCheck !== false
   cfg.digestBacklogMax =
     Number(cfg.digestBacklogMax) > 0 ? Math.round(Number(cfg.digestBacklogMax)) : DEFAULTS.digestBacklogMax
