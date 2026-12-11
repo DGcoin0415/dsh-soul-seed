@@ -29,7 +29,6 @@ import { makeStockAction } from './stock.mjs'
 import { makeHomeLife } from './home-life.mjs'
 import { appendTaskNote } from './task-note.mjs'
 import { handoverLine, writeHandover } from './handover.mjs'
-import { shouldRemind as needNewspaper } from './newspaper.mjs'
 import { whoFrom, lastWordsOf, pickReply, avoidRepeat } from './reply.mjs'
 import { parseFriendRequests, pickToAccept, looksNormal } from './friend-accept.mjs'
 import { evolveOnce } from './evolve.mjs'
@@ -1277,13 +1276,6 @@ export function makeWakeTick({
         }
       }
     } catch (eGs) { silent('wake-tick/guide-sync', eGs) }
-    // 2026-12-06 master 定：早上路过便利店/公交站买报纸（一天一份，6 点后才有）
-    try {
-      if (needNewspaper()) {
-        const hintNp = '今天还没买报纸——路过便利店或公交车站就买一份（world_do newspaper），看看天气和最新一条'
-        if (!wake.news.some((n) => String(n).includes('还没买报纸'))) wake.news.push(hintNp)
-      }
-    } catch {}
     // 2026-12-06 master 定：额度没清、没到 22:00，人窝在家里就催出门（今天 20:00 提前收工就是没人催）
     try {
       const atHome = /你在：家/.test(String(wake.lastNowText || ''))

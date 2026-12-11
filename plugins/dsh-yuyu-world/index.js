@@ -98,7 +98,6 @@ import { applyEventToStats, remaining as dayStatsRemaining, loadStats } from './
 import { ensureDayPlan, dayPlanLine } from './lib/day-plan.mjs'
 import { scratchAllowed, scratchRecord } from './lib/scratch-limit.mjs'
 import { parseBattery, recordBattery, batteryLine, minutesLeft } from './lib/battery.mjs'
-import { newspaperAllowed, markBought } from './lib/newspaper.mjs'
 // 2026-12-09 master 定：master 发的目的地不许被插件拉走——会话命令标来源
 import { asSession, isSession } from './lib/cmd-origin.mjs'
 
@@ -397,8 +396,7 @@ function autoLedgerFromReceipt(tool, args, text) {
         const sid = String((args && (args.id || args.action)) || '')
         if (toolName === 'world_do' && /^scratch-/.test(sid)) scratchRecord(1)
         // 2026-12-06：报纸买了就记一份，一天只能一份
-        if (toolName === 'world_do' && sid === 'newspaper') markBought()
-      } catch {}
+              } catch {}
     }
     // 2026-12-06 master 定：记「刚出发」时间，穿衣巡检 3 分钟内不再发穿脱（路上会让它白试）
     if (toolName === 'world_go') w.lastGoAt = Date.now()
@@ -783,11 +781,6 @@ async function callMcpTool(tool, args = {}) {
     if (/^eat-/.test(String(id))) {
       const blk = eatPortionBlock(String(readWake().lastNowText || ''), String(id))
       if (blk) throw new Error(blk)
-    }
-    // 2026-12-06 master 定：报纸一天一份——买过就拦（说明书：6 点起便利店/公交站卖）
-    if (String(id) === 'newspaper') {
-      const np = newspaperAllowed()
-      if (!np.ok) throw new Error(`被硬拦：${np.message}`)
     }
     // 2026-12-06 master 定：接单前确认电动车——车不在身边就先回去取，别步行送单超时扣钱
     if (/^order-/.test(String(id))) {

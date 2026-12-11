@@ -22,6 +22,8 @@ import path from 'node:path'
 import { loadPlaceIds } from './place-ids.mjs'
 import { loadBlocks, composeBlocks } from './track-blocks.mjs'
 import { dueManualTasks, markManualDone, expireStaleManual, isOffDuty } from './manual-tasks.mjs'
+import { gardenWindow } from './task-gates.mjs'
+import { recordTurnCost } from './cost-turn.mjs'
 import { parseWorkPlaces, pickBestWork, workWhy } from './work-place.mjs'
 import { pickOpenEatingPlace, pickEatAction } from './act.mjs'
 // 2026-12-11 master 定：早晨块只做洗漱早饭，别跑出去玩（今早穿睡衣去操场）
@@ -130,6 +132,32 @@ export function makeAutoJob({
           if (dueMT.length) { saveWake(wMT); return null }
         }
       } catch (eMT) { log(`手动派活检查失败：${eMT?.message || eMT}`) }
+
+      // 2026-12-12 master 定（固定点不漏·菜园）：时间窗一到就把「去菜园」排进手动待办，一天一次。
+      try {
+        const wG = readWake()
+        const dG = new Date(Date.now() + 8 * 3600e3)
+        const nowMinG = dG.getUTCHours() * 60 + dG.getUTCMinutes()
+        const dayG = dG.toISOString().slice(0, 10)
+        const win = gardenWindow(nowMinG)
+        if (win.ok && wG.gardenSeeded !== dayG && !isOffDuty(wG)) {
+          const listG = Array.isArray(wG.manualTasks) ? wG.manualTasks : []
+          const idG = 'garden-' + dayG
+          if (!listG.some((t) => t && t.id === idG)) {
+            listG.push({ id: idG, text: '固定点：去北坡菜园打理', place: 'garden', at: Date.now(), done: false })
+            wG.manualTasks = listG
+            log(`固定点：菜园窗到了（${win.reason}），排进手动待办`)
+          }
+          wG.gardenSeeded = dayG
+          saveWake(wG)
+        }
+      } catch (eG2) { silent('auto-job/garden', eG2) }
+      // 2026-12-11 master 定（A40 落地）：每拍顺手记一次花费（5 分钟节流），
+      // 不再靠模型记得跑 cost-turn.mjs——今天漏记了一大片。
+      try {
+        const r = recordTurnCost()
+        if (r && r.entry && r.entry.deltaCny > 0) log(`记账：本段 +¥${r.entry.deltaCny.toFixed(3)} / ${r.entry.deltaCalls} 次`)
+      } catch (eC) { silent('auto-job/cost-turn', eC) }
       // 2026-12-11 master 定（治「收工后插件还自己排活、跟人拉扯」）：已收工就只回家/歇着，
       // 不自己找单、不巡店、不上工。收工状态当天有效，第二天自动过期，不用人再解一次。
       try {
@@ -138,6 +166,21 @@ export function makeAutoJob({
         // 不该被真实 23:xx 的收工时段整段拦掉（2026-12-11：夜里跑自测三条假红就是这么来的）。
         const offByClock = nowMinOverride == null ? isOffDuty(wOff, Date.now()) : false
         if (offByClock) {
+          // 2026-12-12 master 定（倒金字塔·实证验证那一层）：每天收工后自动跑一次「规则有效性」，
+          // 出 shared/资料/规则有效性.md——哪些规则出过事却还只靠文字、哪些近期没踩过，一眼看得见。
+          try {
+            const todayR = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+            const wR = readWake()
+            if (String(wR.lastRuleScore || '') !== todayR) {
+              const imDir = String(wR.imDir || '').trim() || path.join(os.homedir(), '.dsh', 'im')
+              const { spawn } = await import('node:child_process')
+              spawn(process.execPath, [path.join(imDir, 'rule-score.mjs')], { cwd: imDir, detached: true, stdio: 'ignore' }).unref()
+              const wR2 = readWake()
+              wR2.lastRuleScore = todayR
+              saveWake(wR2)
+              log('收工自检：已跑规则有效性打分')
+            }
+          } catch (eRS) { silent('auto-job/rule-score', eRS) }
           const tb = String(await callMcpTool('world_now', {}) || '')
           if (!/你在：家/.test(tb)) {
             await callMcpTool('world_go', { place: 'home' })

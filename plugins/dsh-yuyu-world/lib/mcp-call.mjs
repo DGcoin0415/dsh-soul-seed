@@ -37,6 +37,10 @@ import { recordGo } from './absorb-now.mjs'
 import { catchOf } from './fishing-guide.mjs'
 import { absorbNow } from './absorb-now.mjs'
 import { checkAndMarkGo } from './go-lock.mjs'
+import { indoorActionOf } from './arg-normalize.mjs'
+import { needAskMaster, lotteryAllowed } from './task-gates.mjs'
+import { readSnapshot } from './world-state.mjs'
+import { readLottery, noteLottery } from './lottery-store.mjs'
 
 export function createMcpCall(deps) {  const { HOME, YUYU_DIR, WORKSPACE_DIR, writeWorldMemoryLine, mcp, postRpc, initialize, autoLedgerFromReceipt, noteRateLimit, noteFormatStop, nowCache, bikeMismatch, flushPendingConditions, callMcpTool, nowShared, NOW_SHARED_MS, autoSellStep, autoSellBusy, harvestChargePoints, readWake, saveWake, bootLog } = deps
   // 2026-12-08 修接线体检：卖鱼自触发的 in-flight 锁（原来引用了没声明的函数，收竿回执会 ReferenceError）
@@ -289,6 +293,80 @@ async function sendMcpCall(toolName, argumentsObj) {
         return '今天出行次数用完了（E_QUOTA），这条不发，明天再做。'
       }
     } catch (e) { silent('index.js', e) }
+  }
+
+  // 2026-12-12 master 定（治「上楼下楼错发成 go，人站原地像卡住」）：屋里动作自动改走 world_do。
+  if (toolName === 'world_go') {
+    try {
+      const ind = indoorActionOf((argumentsObj && argumentsObj.place) || '')
+      if (ind) {
+        bootLog(`出行纠错：「${(argumentsObj || {}).place}」是屋里动作，改走 world_do（${ind.id}）`)
+        return sendMcpCall('world_do', { id: ind.id })
+      }
+    } catch (eI) { silent('index.js', eI) }
+  }
+
+  // 2026-12-12 master 定（规则转闸·第一批）：大件/报名不许自己花钱——买之前必须问 master。
+  // 判据在 lib/task-gates.mjs 的 needAskMaster（有自测），这里只许调它，不另写一套。
+  if (toolName === 'world_do') {
+    const _id = String((argumentsObj && argumentsObj.id) || '')
+    if (/^buy-/.test(_id) && needAskMaster(_id)) {
+      bootLog(`大件闸：${_id} 是大件/报名，得先问 master`)
+      throw new Error(`${_id} 是大件/报名（规则「大开销不自己花」），得先问 master 点头再买`)
+    }
+  }
+
+  // 2026-12-12 master 定（刮刮乐上限接成闸）：一周三天、一天 3 张，判据在 task-gates.lotteryAllowed。
+  // 每刮一张记一行 state/lottery.jsonl，判的时候读回来——不靠会话记忆。
+  if (toolName === 'world_do') {
+    const _idS = String((argumentsObj && argumentsObj.id) || '')
+    if (/^scratch-card/.test(_idS)) {
+      const _day = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+      const _r = lotteryAllowed(readLottery(YUYU_DIR), _day)
+      if (!_r.ok) {
+        bootLog(`刮刮乐闸：${_r.reason}`)
+        throw new Error(`刮刮乐：${_r.reason}`)
+      }
+      return sendMcpCall(toolName, argumentsObj).then((out) => { noteLottery(YUYU_DIR, _day, 1); return out })
+    }
+  }
+
+  // 2026-12-12 master 定（低电闸）：电 <25% 还骑车跑远（非回家）→ 拒，先充。
+  if (toolName === 'world_go') {
+    try {
+      const snap = readSnapshot()
+      const pct = snap && snap.battery != null ? Number(snap.battery) : null
+      const place = String((argumentsObj && (argumentsObj.place || argumentsObj.id)) || '')
+      const by = String((argumentsObj && argumentsObj.by) || '')
+      const goingHome = /^(home|casa|家)$/.test(place)
+      if (pct != null && pct < 25 && /ebike|bike/i.test(by) && !goingHome) {
+        bootLog(`低电闸：电 ${pct}% 不骑车跑远，先充`)
+        throw new Error(`电只剩 ${pct}%，骑不到就趴窝——先就近充电，或者走去近的地方`)
+      }
+    } catch (eL) {
+      if (eL && /电只剩/.test(String(eL.message))) throw eL
+      silent('index.js', eL)
+    }
+  }
+
+  // 2026-12-12 master 定（卖鱼按价）：单条 <10 贝、人又在家 → 别贱卖，晒成鱼干（价目读结构化快照）。
+  if (toolName === 'world_do') {
+    try {
+      const _idF = String((argumentsObj && argumentsObj.id) || '')
+      if (/^sell-/.test(_idF)) {
+        const snap = readSnapshot()
+        const atHome = String((snap && snap.placeId) || '') === 'home'
+        const item = (snap && Array.isArray(snap.prices) ? snap.prices : [])
+          .find((p) => p && _idF.includes(String(p.id)))
+        if (atHome && item && Number(item.price) < 10) {
+          bootLog(`卖鱼闸：${item.name} 只值 ${item.price} 贝，在家改晒鱼干`)
+          throw new Error(`${item.name} 单条只值 ${item.price} 贝（<10），你在家——先 cook-dried-fish 晒成鱼干，别贱卖`)
+        }
+      }
+    } catch (eF) {
+      if (eF && /别贱卖/.test(String(eF.message))) throw eF
+      silent('index.js', eF)
+    }
   }
 
   // 2026-12-11 master 定（单一出口·目的锁）：不管哪个模块发 world_go，都得从这里过一道——

@@ -22,6 +22,67 @@ export function stateFile() {
   return path.join(base, 'state', 'world-state.json')
 }
 
+/** 2026-12-12 master 定：地点 id / 店开没开 / 价目，也在这份快照里结构化出来。 */
+function shopsFile() {
+  const dir = String(process.env.DSH_YUYU_HOME || '').trim()
+  const base = dir ? path.resolve(dir) : path.join(os.homedir(), '.dsh', 'yuyu')
+  return path.join(base, 'ledger', 'shops.jsonl')
+}
+
+export function loadShops() {
+  try {
+    const f = shopsFile()
+    if (!fs.existsSync(f)) return []
+    return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => {
+      try { return JSON.parse(l) } catch { return null }
+    }).filter(Boolean)
+  } catch { return [] }
+}
+
+/** 中文店名 → 地点 id（台账里 name 相等或互相包含就认，认不出返回 ''）。 */
+export function resolvePlaceId(placeName, shops = loadShops()) {
+  const n = String(placeName || '').trim()
+  if (!n) return ''
+  for (const s of shops) {
+    const name = String(s && s.name || '')
+    if (!name) continue
+    if (name === n) return String(s.id || '')
+  }
+  for (const s of shops) {
+    const name = String(s && s.name || '')
+    if (name && (n.includes(name) || name.includes(n))) return String(s.id || '')
+  }
+  return ''
+}
+
+/** 营业时间文本 → {openNow: true|false|null, hours}；判不出来就是 null（不瞎猜）。 */
+export function openNowOf(shop, nowMin) {
+  const hours = String((shop && shop.hours) || '')
+  const m = hours.match(/(\d{1,2}):(\d{2})\s*[–\-~至到]\s*(\d{1,2}):(\d{2})/)
+  if (!m) return { openNow: null, hours }
+  const a = Number(m[1]) * 60 + Number(m[2])
+  const b = Number(m[3]) * 60 + Number(m[4])
+  const t = Number.isFinite(nowMin) ? nowMin : (new Date(Date.now() + 8 * 3600e3).getUTCHours() * 60 + new Date(Date.now() + 8 * 3600e3).getUTCMinutes())
+  const open = a <= b ? (t >= a && t < b) : (t >= a || t < b)
+  return { openNow: open, hours }
+}
+
+/** 「在这里能买/能卖/收废品」里的条目 → [{name,id,price}]（价目结构化）。 */
+export function parsePrices(text) {
+  const out = []
+  const lines = String(text || '').split('\n')
+  let inBlock = false
+  for (const line of lines) {
+    if (/在这里能(买|卖)|收废品|能买的东西|能卖的东西/.test(line)) { inBlock = true; continue }
+    if (/^\s*$/.test(line)) { inBlock = false; continue }
+    if (!inBlock) continue
+    const m = line.match(/([^\s（(]+)\s+([a-z0-9-]{3,})\s*(?:——|—|-)?\s*(\d+)\s*贝/i)
+    if (m) out.push({ name: m[1].trim(), id: m[2], price: Number(m[3]) })
+  }
+  return out
+}
+
+
 /** MCP 回执可能是字符串、{text}、{content:[{text}]}，统一取文本。 */
 export function textOf(out) {
   if (!out) return ''
@@ -82,15 +143,29 @@ export function parseSnapshot(text, now = Date.now()) {
   const bikeLine = (t.match(/电动车[：:][^\n]+/) || [])[0] || ''
   const anyPct = pctOf(bikeLine) != null ? pctOf(bikeLine) : pctOf(t)
   const battery = base.battery == null ? anyPct : Number(base.battery)
+  // 2026-12-12 master 定：地点 id、店开没开、价目都进快照——闸只读这份，不再各自解析中文。
+  const placeName = String(base.where || base.place || '').trim()
+  const shops = (() => { try { return loadShops() } catch { return [] } })()
+  const placeId = (() => { try { return resolvePlaceId(placeName || travelTo(t), shops) } catch { return '' } })()
+  const shop = (() => {
+    try {
+      const s = shops.find((x) => x && String(x.id) === placeId)
+      return s ? { id: placeId, name: String(s.name || ''), ...openNowOf(s), kinds: s.kinds || [] } : null
+    } catch { return null }
+  })()
+  const prices = (() => { try { return parsePrices(t) } catch { return [] } })()
   return {
     at: now,
-    place: String(base.where || base.place || '').trim(),
+    place: placeName,
     body: String(base.body || '').trim(),
     battery,
     carrying: String(base.carrying || '').trim(),
     bike: bike ? { here: !!bike.here, at: String(bike.where || ''), pct: anyPct, charging: /充电/.test(t) } : (bikeLine ? { here: false, at: '', pct: anyPct, charging: /充电/.test(t) } : null),
     doing,
     travelTo: travelTo(t),
+    placeId,
+    shop,
+    prices,
     feel: feel.feel,
     hot: feel.hot,
     cold: feel.cold,

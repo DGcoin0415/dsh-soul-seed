@@ -153,4 +153,32 @@ export function normalizeArgs(tool, args) {
   return { args: src, fixed, dropped, redirect }
 }
 
-export default { normalizeArgs, ALLOWED, ALIAS }
+// 2026-12-12 master 定（治「上楼下楼发成 go，人站原地像卡住」）：
+// world_go 只该填外面的地点；屋里/上下楼这些其实是 world_do 的动作 id。
+// 传进来是这些词就直接改走 world_do，别让世界回「没这个地点」再卡一轮。
+const INDOOR_ACTIONS = {
+  downstairs: 'downstairs',
+  upstairs: 'upstairs',
+  下楼: 'downstairs',
+  上楼: 'upstairs',
+  卧室: 'bedroom',
+  客厅: 'living-room',
+  厨房: 'kitchen',
+  书房: 'study',
+  卫生间: 'bathroom',
+  阳台: 'balcony',
+  洗澡: 'bath',
+  洗脸: 'wash-up',
+  刷牙: 'wash-up',
+  睡觉: 'sleep',
+}
+
+/** place 是屋里动作时返回 {id}；不是返回 null。 */
+export function indoorActionOf(place) {
+  const p = String(place || '').trim()
+  if (!p) return null
+  const hit = INDOOR_ACTIONS[p]
+  return hit ? { id: hit } : null
+}
+
+export default { normalizeArgs, ALLOWED, ALIAS, indoorActionOf }

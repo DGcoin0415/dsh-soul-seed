@@ -41,7 +41,7 @@ function minToClock(m) {
 /** 按固定口径生成今天的块：外卖三段 + 空档零工 + 其余自由。 */
 export function buildDayPlan(nowMs = Date.now()) {
   const blocks = []
-  blocks.push({ from: 7 * 60 + 30, to: ORDER_WINDOWS[0].from, kind: 'morning', text: '起床、洗漱、吃早饭（边吃边看附近贴单店——包子铺 07:00 就有单，有就记下来），顺路买报纸' })
+  blocks.push({ from: 7 * 60 + 30, to: ORDER_WINDOWS[0].from, kind: 'morning', text: '起床、洗漱、吃早饭（边吃边看附近贴单店——包子铺 07:00 就有单，有就记下来）' })
   let cursor = ORDER_WINDOWS[0].from
   for (const w of ORDER_WINDOWS) {
     if (w.from > cursor) {
