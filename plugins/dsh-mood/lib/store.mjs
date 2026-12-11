@@ -4,7 +4,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { clamp, affinityTier, moodTier } from './rules.mjs'
+import { clamp, affinityTier, moodTier, decayScore, HALF_LIFE_HOURS } from './rules.mjs'
 
 export function defaultPeopleFile() {
   const home = process.env.USERPROFILE || process.env.HOME || ''

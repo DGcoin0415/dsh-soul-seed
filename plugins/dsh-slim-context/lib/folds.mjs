@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-slim-context · folds —— 折叠节点自动写入 + 只读检索
  *
@@ -101,12 +105,12 @@ export function resolveFoldPaths({ workspace = '', config = {} } = {}) {
 
 function appendFoldLog(logFile, text, log) {
   // 先给调用方传进来的 ctx.logger（可选，测试/宿主日志），再写自己的日志文件；两处都失败也不炸
-  try { if (typeof log === 'function') log(text) } catch {}
+  try { if (typeof log === 'function') log(text) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/folds.mjs", e) }
   if (!logFile) return
   try {
     fs.mkdirSync(path.dirname(logFile), { recursive: true })
     fs.appendFileSync(logFile, `${new Date().toISOString()} [folds] ${text}\n`, 'utf8')
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/folds.mjs", e) }
 }
 
 const STOP_WORDS = new Set([
@@ -244,7 +248,7 @@ function maxFoldSeq(text, sid) {
       const n = Number(m[1])
       if (Number.isFinite(n) && n > max) max = n
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/folds.mjs", e) }
   return max
 }
 
@@ -329,7 +333,7 @@ function listMarkdown(dir, maxFiles) {
         for (const sub of listMarkdown(full, maxFiles - files.length)) files.push(sub)
       }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/folds.mjs", e) }
   return files
 }
 
@@ -386,7 +390,7 @@ export function searchFolds(query, opts = {}) {
       if (!file || files.length >= cfg.foldSearchMaxFiles) return
       try {
         if (fs.existsSync(file) && fs.statSync(file).isFile()) files.push(file)
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/folds.mjs", e) }
     }
     push(paths.foldFile)
     for (const f of listMarkdown(paths.handoffDir, cfg.foldSearchMaxFiles - files.length)) push(f)
@@ -414,7 +418,7 @@ export function searchFolds(query, opts = {}) {
     try {
       const paths = resolveFoldPaths({ workspace: opts.workspace || '', config: opts.config || {} })
       appendFoldLog(paths.logFile, `检索失败：${String(e?.message || e)}`)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/folds.mjs", e) }
     return []
   }
 }

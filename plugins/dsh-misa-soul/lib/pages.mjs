@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 分页：0 点和 12 点各刷一次（页是 12 小时一页，跑脚本只是把新消息追进当前页）。
 // 开机时会补一次：如果上一次该跑的时间点已经过了却没跑（关机、DSH 没开），起来立刻补。
 import fs from 'node:fs'
@@ -63,7 +67,7 @@ export function startPages({ home, log = () => {}, onError = () => {} } = {}) {
   const writeLast = (ms) => {
     try {
       atomicWrite(stateFile, { lastRun: ms })
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/pages.mjs", e) }
   }
 
   const run = async (why) => {

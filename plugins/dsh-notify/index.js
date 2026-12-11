@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../_shared/silent.mjs'
+
 /**
  * dsh-notify — 通用主动推送
  *
@@ -21,6 +25,7 @@ import { collectStale, renderStale } from './lib/stale.mjs'
 import { bjDay } from './lib/util.mjs'
 import { recordHeartbeat } from '../_shared/inject-heartbeat.mjs'
 import { applyAlertFeed } from './lib/alert-feed.mjs'
+import { isYuyuWakeSession } from '../_shared/yuyu-session.mjs'
 
 export const name = 'dsh-notify'
 
@@ -29,10 +34,12 @@ const TOOL_PARAMETERS = {
   properties: {
     action: {
       type: 'string',
-      enum: ['push', 'status', 'on', 'off', 'news', 'digest', 'stale', 'health'],
+      enum: ['push', 'status', 'on', 'off', 'news', 'news_draft', 'news_final', 'digest', 'stale', 'health'],
       description:
         'push 推一条（text 必填）；status 看当前推送配置和统计；on/off 开或关主动推送；' +
         'news 立刻生成并推一份今日新闻（平时每天 newsAt 自己推，这个用于手动补推/验源）；' +
+        'news_draft 取出今天那份新闻素材（脚本抓的原始条目）；' +
+        'news_final 把精简好的新闻正文推出去（text 传整段正文，会自动补附录）；' +
         'digest 只预览早报附录（今天接着干的 + 插件体检，不推送）；' +
         'stale 立刻跑一次挂账检查并推送（工单/任务挂 24 小时没动）；' +
         'health 立刻体检一次插件（只返回结果，不推送）。',
@@ -55,7 +62,7 @@ function renderPromptHint() {
     '',
     '- **凡是可能有后续的事，都要推**：长活跑完、子代理回来、后台任务完事、定时任务出结果、插件例行跑完、会话里跑完一件花了时间的事——除了回话，再用 `notify` 工具（action=push）推一条短结论，master 不看面板也能收到。',
     '- 推送默认回到这条会话（在哪问的在哪回），不会自动改道微信；要发微信就明说。',
-    '- 每天 `newsAt`（默认 08:30）插件会自己推一份今日新闻：每条一行（• 开头：标题｜一句说明｜站名），正文不放链接（2026-11-27 master 定，要链接就问咱，存在 state/last-news.json）；末尾再带两节：**今天接着干的**（任务.md / 接续.md 里没完的，最多 5 条）和**插件体检**一行（挂了的会写哪个、什么错）。',
+    '- 每天 `newsAt`（默认 08:30）插件先把抓到的新闻原文送进会话：`notify action=news_draft` 取素材 → 挑 3–5 条要闻 + 3 条 AI，每条一句人话（15–30 字，自己看懂再写，别抄 RSS 导语）→ `notify action=news_final` 传整段正文推出去（自动补附录）。口径：每条一行（• 开头：标题｜一句说明｜站名），正文不放链接（2026-11-27 master 定，要链接就问咱，存在 state/last-news.json）；末尾再带两节：**今天接着干的**（任务.md / 接续.md 里没完的，最多 5 条）和**插件体检**一行（挂了的会写哪个、什么错）。',
     '- 每天 `staleAt`（默认 09:00）再查一次挂账：工单「待处理」、任务「进行中/待办」超过 24 小时没动就推一条，同一天只推一次；没有挂着的活就不推。',
     '- 只推结果，不推过程；一句话能说清就别写三句。',
   ].join('\n')
@@ -87,7 +94,9 @@ export function apply(ctx) {
         prompt.section({
           name: PROMPT_SECTION,
           order: 950,
-          text: () => {
+          text: (context) => {
+            // 2026-12-06 master 定：游玩/接管鱼世界的会话不注主动推送这段——鱼世界规则里自带推送条。
+            if (isYuyuWakeSession(context?.agent?.session)) return ''
             recordHeartbeat('notify')
             try {
               return renderPromptHint()
@@ -194,6 +203,19 @@ export function apply(ctx) {
             if (!r) return { message: `查到 ${found.total} 条挂着的活，但没推出去（今天推过或通道不通）。内容：\n${text}` }
             return { message: `已推挂账提醒（${r}）：\n${text}` }
           }
+          if (action === 'news_draft') {
+            const draft = notify.readNewsDraft()
+            if (!draft) return { message: '还没有今天的新闻草稿（等 newsAt 到点，或先跑 action=news）。' }
+            return { message: `今日新闻素材（${draft.day}，${String(draft.text).length} 字）：\n\n${draft.text}` }
+          }
+          if (action === 'news_final') {
+            const text = String(input.text || '').trim()
+            if (!text) return { message: 'news_final 需要 text（精简后的整段正文）。' }
+            const sessionId = String(input.session || '').trim() || String(execution?.agent?.id || '')
+            const r = await notify.pushNewsFinal(text, sessionId)
+            if (r.ok) return { message: `今日新闻已推（${r.channel}）。` }
+            return { message: `没推出去：${r.reason}` }
+          }
           if (action === 'push') {
             const text = String(input.text || '').trim()
             if (!text) return { message: 'push 需要 text。' }
@@ -203,7 +225,7 @@ export function apply(ctx) {
             if (r.ok) return { message: `已推送到${r.channel}。` }
             return { message: `没推出去：${r.reason}（已记日志，下轮会重试）` }
           }
-          return { message: `未知 action：${action || '(空)'}（push / status / on / off）` }
+          return { message: `未知 action：${action || '(空)'}（push / status / on / off / news / news_draft / news_final）` }
         } catch (e) {
           return { message: `推送操作失败：${e?.message || e}` }
         }
@@ -229,7 +251,7 @@ export function apply(ctx) {
   } catch (e) {
     try {
       console.warn('[dsh-notify] 挂 notify 服务失败：', e?.message ?? e)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/index.js", e) }
   }
 
   // 告警回喂（2026-12-03 由 dsh-alert-feed 无损并入；不受 notify.enabled 影响）
@@ -240,7 +262,7 @@ export function apply(ctx) {
     const cfg = loadConfig(P.workspace)
     notify.readState()
     if (!cfg.enabled) return
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/index.js", e) }
 }
 
 // 自测用

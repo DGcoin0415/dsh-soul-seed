@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../_shared/silent.mjs'
+
 // dsh-selfcheck —— 把 im 下已有的四个自检脚本包成一个插件：手动跑 + 每日定时跑 + 结果留档。
 //
 // 只调用、不改动 im 下的 scan-self.mjs / path-check.mjs / bom-check.mjs / tree-check.mjs。
@@ -30,7 +34,7 @@ function log(msg) {
   const line = `[${fmtTime()}] ${msg}`
   try {
     appendLine(logPath(), line)
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/index.js", e) }
   return line
 }
 
@@ -89,10 +93,10 @@ export function apply(ctx) {
   try {
     if (ctx && typeof ctx.inject === 'function') {
       ctx.inject(['agents'], (c) => {
-        try { agentsRef = c.get('agents') || null } catch {}
+        try { agentsRef = c.get('agents') || null } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/index.js", e) }
       })
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/index.js", e) }
   let stopBoot = () => {}
   try {
     stopBoot = scheduleBootCheck({ dir, cfg, log, getAgents: () => agentsRef })
@@ -103,10 +107,10 @@ export function apply(ctx) {
   if (ctx && typeof ctx.effect === 'function') {
     try {
       ctx.effect(() => () => {
-        try { stop() } catch {}
-        try { stopBoot() } catch {}
+        try { stop() } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/index.js", e) }
+        try { stopBoot() } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/index.js", e) }
       })
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/index.js", e) }
   }
 
   ctx.inject(['tools'], (c) => {
@@ -120,7 +124,7 @@ export function apply(ctx) {
         parameters: {
           type: 'object',
           properties: {
-            action: { type: 'string', enum: ['list', 'run', 'last', 'loaded', 'feature', 'prefix', 'mojibake', 'self'], description: '默认 run；self=整体自我体检（冲突/重复/该优化的，跟常规自检分开）' },
+            action: { type: 'string', enum: ['list', 'run', 'last', 'loaded', 'feature', 'prefix', 'mojibake', 'self', 'narrow'], description: '默认 run；self=整体自我体检（冲突/重复/该优化的，跟常规自检分开）；narrow=扫所有插件里「只看一个判据」的写法' },
             target: {
               type: 'string',
               enum: ['all', 'plugins', 'bom', 'tree', 'path', 'scan'],
@@ -146,6 +150,17 @@ export function apply(ctx) {
               return { action, ...r }
             } catch (err) {
               return { action, ok: false, text: '自我体检失败：' + (err && err.message ? err.message : err) }
+            }
+          }
+          // 窄判据扫描（2026-12-09 master 定）：看窄的毛病不该只在鱼世界修——
+          // 扫所有插件里「只靠一个字段下结论」的写法，改一处之前先看同类还有几处。
+          if (action === 'narrow') {
+            try {
+              const m = await import('./lib/narrow.mjs')
+              const r = m.scanNarrow({ limit: 15 })
+              return { action, ...r, text: m.formatNarrow(r) }
+            } catch (err) {
+              return { action, ok: false, text: '窄判据扫描失败：' + (err && err.message ? err.message : err) }
             }
           }
           if (action === 'list') {

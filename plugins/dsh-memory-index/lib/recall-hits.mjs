@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * recall-hits.mjs —— 召回命中记录（2026-12-05 master 定：按召回记录决定裁谁）
  *
@@ -37,13 +41,13 @@ export function recordHit({ q, src, text }) {
         const e = JSON.parse(l)
         if (e.hash === hash && e.q === String(q || '').slice(0, 40) && now - Date.parse(e.at) < 4 * 3600 * 1000) return { ok: true, deduped: true }
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-memory-index/lib/recall-hits.mjs", e) }
     fs.appendFileSync(HITS_FILE, line + '\n', 'utf8')
     // 封顶
     try {
       const lines = fs.readFileSync(HITS_FILE, 'utf8').split('\n').filter(Boolean)
       if (lines.length > MAX_LINES) fs.writeFileSync(HITS_FILE, lines.slice(-MAX_LINES).join('\n') + '\n', 'utf8')
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-memory-index/lib/recall-hits.mjs", e) }
     return { ok: true }
   } catch {
     return { ok: false, reason: '写不进去' }

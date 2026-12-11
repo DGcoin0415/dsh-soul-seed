@@ -12,9 +12,14 @@ let lastFlush = 0
 // 同一处一小时内静默失败 3 次 → 自动落一条回溯（2026-12-04 master 定：出问题先回溯源头）
 const spikes = new Map()
 
-export function silent(where, err) {
+export function silent(where, err, ctx) {
   try {
     const key = String(where || 'unknown').slice(0, 80)
+    const detail = [
+      err && err.code ? String(err.code) : '',
+      String((err && (err.message || err)) || ''),
+      ctx ? JSON.stringify(ctx).slice(0, 180) : '',
+    ].filter(Boolean).join(' | ')
     buf.set(key, (buf.get(key) || 0) + 1)
     const now = Date.now()
     const s = spikes.get(key) || { since: now, n: 0, traced: false }
@@ -30,7 +35,7 @@ export function silent(where, err) {
       noteTrace({
         kind: 'silent-spike',
         what: `一处反复静默失败：${key}`,
-        detail: String((err && (err.message || err)) || ''),
+        detail,
         whyNot: '这处 catch 只吞不记（或判据没覆盖到），错了没人知道',
         result: '功能默默不执行，日志看着干净，事实是没干成，靠人迟早才发现',
         fix: `去 ${key} 那处看判据和参数，补校验；再错就用 noteTrace 记清原因，别只 silent`,
@@ -45,7 +50,7 @@ export function silent(where, err) {
     data.counts = data.counts && typeof data.counts === 'object' ? data.counts : {}
     for (const [k, v] of buf) data.counts[k] = Number(data.counts[k] || 0) + v
     data.updatedAt = new Date().toISOString()
-    data.lastError = String((err && (err.message || err)) || '').slice(0, 200)
+    data.lastError = ('[' + key + '] ' + detail).slice(0, 240)
     fs.mkdirSync(path.dirname(FILE), { recursive: true })
     fs.writeFileSync(FILE, JSON.stringify(data, null, 1), 'utf8')
     buf.clear()

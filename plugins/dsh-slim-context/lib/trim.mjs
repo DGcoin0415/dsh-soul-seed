@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-slim-context · trim —— 发请求前裁剪会话历史
  *
@@ -19,6 +23,7 @@ import os from 'node:os'
 import fs from 'node:fs'
 import crypto from 'node:crypto'
 import { charsPerTokenFor, charsPerTokenForTool } from './tokenEstimate.mjs'
+import { bump as bumpStats } from './stats-store.mjs'
 
 // 2026-12-05 master 定：精确裁剪也要挪开「被搜到过的」条目（跟 fold-rounds 一个规则）。
 // recall-hits 由 memory-index 的 memory_sessions 写，哈希取消息前 80 字，两边算法一致。
@@ -34,9 +39,9 @@ function loadRecallHits() {
       try {
         const e = JSON.parse(line)
         if (e.hash) set.add(e.hash)
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/trim.mjs", e) }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/trim.mjs", e) }
   _recallHitCache = { at: now, set }
   return set
 }
@@ -52,7 +57,105 @@ function hitHashOfMessage(message) {
   if (!text) return ''
   return crypto.createHash('sha1').update(text.slice(0, 80)).digest('hex').slice(0, 16)
 }
+
+// 2026-12-10 master 定：dsh-tool-cache 说「最近读过、还没变」的文件，工具结果别剪。
+// 清单由 dsh-tool-cache 写 state/tool-cache-keep.json；这里 30 秒缓一次，读不到就当没有。
+let _keepCache = { at: 0, paths: [] }
+export function loadProtectedPaths() {
+  const now = Date.now()
+  if (now - _keepCache.at < 30 * 1000) return _keepCache.paths
+  let paths = []
+  try {
+    const file = path.join(os.homedir(), '.dsh', 'im', 'state', 'tool-cache-keep.json')
+    const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+    paths = (Array.isArray(j?.files) ? j.files : [])
+      .filter((f) => now - Number(f?.at || 0) < 15 * 60 * 1000)
+      .map((f) => String(f?.path || ''))
+      .filter(Boolean)
+  } catch { /* 文件还没写出来是正常情况，不当错误 */ }
+  _keepCache = { at: now, paths }
+  return paths
+}
+
+// 2026-12-10 master 定：裁剪之前先接因果——因果边点到的内容别裁，别裁到失忆。
+// 边库 ~/.dsh/memory-index/causal.jsonl；取最近 300 条，cause/effect/quote 各留 8 字前缀当指纹。
+// 判据用「前缀滑窗」而不是整句比对：宁可多保护一条，也别把因果源裁掉。
+let _causalCache = { at: 0, prefixes: new Set() }
+
+function normalizeForMatch(s) {
+  return String(s || '')
+    .replace(/\s+/g, '')
+    .replace(/[，。；：、！？""''（）()\[\]【】…—\-·,.;:!?'"]/g, '')
+}
+
+export function loadCausalGuard() {
+  const now = Date.now()
+  if (now - _causalCache.at < 60 * 1000) return _causalCache.prefixes
+  const prefixes = new Set()
+  try {
+    const file = path.join(os.homedir(), '.dsh', 'memory-index', 'causal.jsonl')
+    const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
+    const lines = raw.split(/\r?\n/).filter(Boolean).slice(-300)
+    for (const line of lines) {
+      let e
+      try { e = JSON.parse(line) } catch { continue }
+      for (const key of ['cause', 'effect', 'quote']) {
+        const s = normalizeForMatch(e?.[key])
+        if (s.length >= 8) prefixes.add(s.slice(0, 8))
+      }
+    }
+  } catch { /* 边库还没有是正常情况，不当错误 */ }
+  _causalCache = { at: now, prefixes }
+  return prefixes
+}
+
+/** 这条消息是不是因果边点到过的内容（是就别裁）。 */
+export function causalProtected(text, prefixes) {
+  if (!prefixes || !prefixes.size) return false
+  const s = normalizeForMatch(text)
+  if (s.length < 8) return false
+  for (let i = 0; i + 8 <= s.length; i++) {
+    if (prefixes.has(s.slice(i, i + 8))) return true
+  }
+  return false
+}
+
+// 2026-12-11 接线（借 dsh-auto-memory 的信任态）：master 确认过的记忆（trust=verified）不裁。
+// 状态文件由 dsh-misa-soul 的 mem-state.mjs 维护，key 形如 "文件路径|文本前80字"。
+// 复用 causalProtected 的 8 字滑窗，所以这里也只存 8 字前缀。读不到就当没有，不影响裁剪。
+let _verifiedCache = { at: 0, prefixes: new Set() }
+
+export function loadVerifiedGuard() {
+  const now = Date.now()
+  if (now - _verifiedCache.at < 60 * 1000) return _verifiedCache.prefixes
+  const prefixes = new Set()
+  try {
+    const file = path.join(os.homedir(), '.dsh', 'im', 'state', 'mem-state.json')
+    const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+    for (const [k, v] of Object.entries(j?.items || {})) {
+      if (v?.trust !== 'verified') continue
+      const text = String(k).split('|').slice(1).join('|')
+      const s = normalizeForMatch(text)
+      if (s.length >= 8) prefixes.add(s.slice(0, 8))
+    }
+  } catch {
+    /* 状态文件还没有是正常情况 */
+  }
+  _verifiedCache = { at: now, prefixes }
+  return prefixes
+}
+
+/** 从消息里取纯文本（裁剪判断用）。 */
+function messagePlainText(msg) {
+  if (!msg) return ''
+  if (typeof msg.content === 'string') return msg.content
+  if (Array.isArray(msg.content)) {
+    return msg.content.map((c) => (typeof c === 'string' ? c : c?.text || '')).join('')
+  }
+  return String(msg.text || '')
+}
 import { countTokens } from './tokenizer.mjs'
+import { makeJit } from './jit.mjs'
 import { audit } from './audit.mjs'
 import { recordEstimate, settleEstimate, calibration } from './accuracy.mjs'
 import {
@@ -88,7 +191,7 @@ export { makePlaceholderMessage }
  */
 function causalClientUrl() {
   let here = null
-  try { here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')) } catch {}
+  try { here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/trim.mjs", e) }
   const cands = [
     process.env.DSH_CAUSAL_CLIENT_PATH,
     here && path.resolve(here, '../../../lib/causal-client.mjs'),
@@ -96,12 +199,25 @@ function causalClientUrl() {
     path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'lib', 'causal-client.mjs'),
   ].filter(Boolean)
   for (const c of cands) {
-    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch {}
+    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/trim.mjs", e) }
   }
   return null
 }
 
-export const TRIM_DEFAULTS = { ...PLAN_DEFAULTS }
+export const TRIM_DEFAULTS = {
+  ...PLAN_DEFAULTS,
+  // 2026-12-05 master 定：轮次边界提交（保缓存）/ 双口径门禁 / jit 预热
+  turnBoundaryOnly: false,
+  minSavePct: 0,
+  enableJit: false,
+  jitTriggerPct: 85,
+  jitMaxAgeMin: 30,
+  jitMaxTokens: 2000,
+  jitMaterialChars: 12000,
+  jitDraftChars: 4000,
+  // 窗口量不到时的兜底（0=关）；profile 配 200000
+  windowFallback: 0,
+}
 
 /** 裁剪配置归一化（只认自己那几个键，别的键原样保留给主装配用）。 */
 export function normalizeTrim(config = {}) {
@@ -136,6 +252,8 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
   const idle = deps.idle || null
   // 安全追加：预步骤时把占位条排队，等 step/start 再写（否则日志回放不过，2026-11-28 事故）
   const appender = deps.appender || null
+  // jit 预热（2026-12-05 master 定）：占用快到线时先用免费模型把检查点草稿写好，到线直接用
+  const jit = makeJit({ dir: cfg.archiveDir, cfg, log: (m) => logLine(`[jit] ${m}`) })
   const stats = {
     trims: 0, dropped: 0, queued: 0, archived: 0, errors: 0, prunes: 0, pruned: 0, skipped: 0, retries: 0,
     handoffs: 0, skippedHysteresis: 0, lastPct: null, lastAfterPct: null,
@@ -194,6 +312,14 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
    * 所以压完 45% 以下后续轮次不会再压，涨回 70% 才会压下一次。
    */
   function emergencyTrim(agent, step, entries) {
+    // 2026-12-06 诊断入口（master 定）：先记一行「进来了」，再看是不是在 meter 那一步就退了。
+    try {
+      const nowMs0 = Date.now()
+      if (!stats.lastEntryAt || nowMs0 - Number(stats.lastEntryAt) > 60_000) {
+        stats.lastEntryAt = nowMs0
+        logLine(`入口 ${String(agent?.session?.id ?? '').slice(-8)} meter=${meter ? '有' : '无'} entries=${Array.isArray(entries) ? entries.length : 0}`)
+      }
+    } catch { /* 诊断失败不影响 */ }
     const out = {
       trimmed: false, pruned: 0, savedChars: 0, pct: null,
       startPct: cfg.pressureStartPct, targetPct: cfg.pressureTargetPct,
@@ -210,8 +336,11 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     }
     const pct = Number(m?.pct)
     const pctBody = Number.isFinite(Number(m?.pctBody)) ? Number(m.pctBody) : pct
-    const window = Number(m?.windowBody ?? m?.window) || 0
-    const tokens = Number(m?.tokensBody ?? m?.tokens) || 0
+    let window = Number(m?.windowBody ?? m?.window) || 0
+    // 2026-12-05 master 定：窗口量不到时用 windowFallback 兜底（默认 0=关），别静默不裁
+    if (!window && Number(cfg.windowFallback) > 0) window = Number(cfg.windowFallback)
+    let tokens = Number(m?.tokensBody ?? m?.tokens) || 0
+    if (!tokens && window > 0 && Number.isFinite(pctBody)) tokens = Math.round((window * pctBody) / 100)
     if (!Number.isFinite(pctBody)) {
       stats.skipped += 1
       out.reason = '读不到真实占用'
@@ -221,6 +350,29 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     out.pctBody = pctBody
     stats.lastPct = pctBody
     stats.lastTotalPct = Number.isFinite(pct) ? pct : stats.lastTotalPct
+    // 2026-12-06 诊断（master 定：先看清为什么没在 70% 压）：每个会话最多每 60 秒记一行
+    // 「正文% / 总% / armed / 距上次压缩分钟」。只写日志，不改行为。
+    try {
+      const nowMs = Date.now()
+      if (!stats.lastTickAt || nowMs - Number(stats.lastTickAt) > 60_000) {
+        stats.lastTickAt = nowMs
+        const stx = stateFor(session.id)
+        const mins = stx?.lastTrimAt ? Math.round((nowMs - stx.lastTrimAt) / 60000) : -1
+        logLine(`巡检 ${String(session.id ?? '').slice(-8)} 正文 ${pctBody}% / 总 ${pct}% armed=${stx?.armed} 距上次压缩 ${mins} 分`)
+      }
+    } catch { /* 诊断写不进去不影响 */ }
+
+    // jit 预热（2026-12-05 master 定）：快过线（默认 85%）且还没草稿，就用免费模型先把
+    // 四节检查点写好存盘；不阻塞这一轮，失败静默退回规则卡片。
+    try {
+      jit.maybePrewarm({
+        sessionId: session.id,
+        pctBody,
+        messages: entries.map((e) => e.message),
+        // 水位：草稿覆盖到这条 seq；折叠时先核对，草稿没覆盖到被折叠的范围内就不用
+        watermark: Number(entries[entries.length - 1]?.seq) || 0,
+      })
+    } catch { /* 预热失败不影响压缩 */ }
 
     // 精度账本（2026-12-04 master 定）：先把上一刀的真实值结掉，再拿最近几条算校准倍数。
     // 只认「压缩之后」的真实读数（至少隔 4 秒），免得拿裁前的数当裁后。
@@ -359,7 +511,7 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     // 一次压到目标：70% → 45% 要腾出 25 个百分点的 token
     const needTokens = Math.max(0, (pct - cfg.pressureTargetPct) / 100 * window)
     const needChars = Math.round(needTokens * charsPerToken)
-    const plan = planToolPrune(messages, { ...cfg, needChars })
+    const plan = planToolPrune(messages, { ...cfg, needChars, protectedPaths: loadProtectedPaths() })
     // Fresh：最新那条超大的工具结果，不管阈值选没选中，也一起压掉
     if (freshIdx >= 0 && Array.isArray(plan.prune) && !plan.prune.includes(freshIdx)) {
       plan.prune.push(freshIdx)
@@ -373,6 +525,33 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
           const h = hitHashOfMessage(entries[i]?.message)
           return !h || !hitSet.has(h)
         })
+      }
+    }
+    // 2026-12-10 master 定：裁剪前先接因果——因果边点到过的内容不裁（fresh 除外）。
+    if (Array.isArray(plan.prune) && plan.prune.length) {
+      const causalPrefixes = loadCausalGuard()
+      if (causalPrefixes.size) {
+        const before = plan.prune.length
+        plan.prune = plan.prune.filter((i) => {
+          if (i === freshIdx) return true
+          return !causalProtected(messagePlainText(entries[i]?.message), causalPrefixes)
+        })
+        const kept = before - plan.prune.length
+        if (kept > 0) out.causalProtected = kept
+      }
+    }
+    // 2026-12-11 接线（借 dsh-auto-memory 的信任态）：master 确认过（verified）的记忆不裁。
+    // 数据由 misa-soul 的 mem-state.mjs 写，这里只读；读不到就当没有，不影响裁剪。
+    if (Array.isArray(plan.prune) && plan.prune.length) {
+      const verifiedPrefixes = loadVerifiedGuard()
+      if (verifiedPrefixes.size) {
+        const before = plan.prune.length
+        plan.prune = plan.prune.filter((i) => {
+          if (i === freshIdx) return true
+          return !causalProtected(messagePlainText(entries[i]?.message), verifiedPrefixes)
+        })
+        const kept = before - plan.prune.length
+        if (kept > 0) out.trustProtected = kept
       }
     }
     if (plan.prune.length === 0) {
@@ -430,6 +609,17 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
       }
       out.costGateSavedTokens = savedTokens
       out.costGateRecalcTokens = recalcTokens
+      // 2026-12-06 修：到了硬顶线就别再拿「省得太少」挡——到线了必须动，否则会一直空转、
+      // 上下文只涨不压。这条门禁只拦「fresh 大工具在 70% 以下提前压」那种情况。
+      if (Number(cfg.minSavePct) > 0 && Number(pctBody) < (Number(cfg.costGateForcePct) || 70)) {
+        const savedPct = tokens > 0 ? (savedTokens / tokens) * 100 : 0
+        if (savedPct < Number(cfg.minSavePct)) {
+          out.reason = `省得太少（${savedPct.toFixed(1)}% < ${cfg.minSavePct}%），先不动`
+          stats.skipped += 1
+          audit(cfg, { sessionId: session.id, stage: 'trim', action: 'skip', reason: out.reason, before: Math.round(pct) })
+          return out
+        }
+      }
     }
 
     // 被迫压（过了硬顶）时：别一刀回到目标，也别从最老的位置压——
@@ -438,16 +628,20 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
     const forcePct = Math.max(0, Number(cfg.costGateForcePct) || 85)
     if (pctBody >= forcePct && cfg.forcePreferLatest !== false) {
       try {
-        const all = planToolPrune(messages, { ...cfg, needChars: 0 })
+        const all = planToolPrune(messages, { ...cfg, needChars: 0, protectedPaths: loadProtectedPaths() })
         const rawCandidates = Array.isArray(all.prune) ? [...all.prune].sort((a, b) => b - a) : []
         // 2026-12-05：被搜到过的（recall-hits 里有）不裁，先跳过去找没被搜过的
         const hitSet = loadRecallHits()
-        const candidates = hitSet.size
-          ? rawCandidates.filter((i) => {
-              const h = hitHashOfMessage(entries[i]?.message)
-              return !h || !hitSet.has(h)
-            })
-          : rawCandidates
+        // 2026-12-10：因果边点到过的也不裁
+        const causalPrefixes = loadCausalGuard()
+        const candidates = rawCandidates.filter((i) => {
+          if (hitSet.size) {
+            const h = hitHashOfMessage(entries[i]?.message)
+            if (h && hitSet.has(h)) return false
+          }
+          if (causalPrefixes.size && causalProtected(messagePlainText(entries[i]?.message), causalPrefixes)) return false
+          return true
+        })
         const rawTarget = Number(cfg.forceTrimTargetPct) || 45
         // 12-05 修：原来 Math.max(pressureStartPct + 1, …) 在 forcePct=70 时会算出 71 > 当前占用，
         // needPct 塌成 0.5——等于只压 1 个点，到线压了还是超窗。以正常目标为下限，且保证比当前低至少 3 个点。
@@ -580,6 +774,8 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
       + (out.hitTarget ? '' : '（可压的老工具输出不够，压到没得压为止）')
       + (calib.samples > 0 ? `（校准 ×${factor}，${calib.samples} 样本${calib.lastErr != null ? `，上次差 ${calib.lastErr > 0 ? '+' : ''}${calib.lastErr} 点` : ''}）` : '（还没有真实值样本，先按原始估算）')
       + (cfg.dryRun ? '（dryRun，没真改）' : '')
+    // 2026-12-06 master 定（不许重启就清零）：每次压缩都记进落盘账本，按会话分开、也能加总。
+    try { bumpStats({ sid: String(session.id || ''), chars: savedChars, dropped: replaced }) } catch { /* 记账失败不影响压缩 */ }
     if (cfg.notify) {
       ctx.logger?.info?.(line)
       logLine(`${line} · 会话 ${String(session.id ?? '').slice(-8)} · 第 ${step} 步 · 模式 兜底${cfg.pressureStartPct}%`)
@@ -748,6 +944,20 @@ export function installTrim(ctx = {}, config = {}, deps = {}) {
         stats.errors += 1
         ctx.logger?.warn?.(`[slim-context] ${error?.message ?? error}`)
         return { trimmed: false, reason: String(error?.message ?? error) }
+      }
+    }
+
+    // 2026-12-05 master 定（缓存友好）：turnBoundaryOnly 打开时，只在轮次第一步压；
+    // 轮内 step>1 不动前缀，缓存整轮稳住——除非已经顶到 90% 硬线，那必须压。
+    if (cfg.turnBoundaryOnly === true && Number(step) > 1) {
+      let overHard = false
+      try {
+        const m = meter ? meter.measure(session) : null
+        overHard = Number(m?.pctBody ?? 0) >= (Number(cfg.costGateHardCeilPct) || 90)
+      } catch { /* 量不到就当没到线 */ }
+      if (!overHard) {
+        audit(cfg, { sessionId: session.id, stage: 'trim', action: 'skip', reason: '轮内不动（step>1，保缓存）' })
+        return { trimmed: false, reason: '轮内不动（保缓存）' }
       }
     }
 

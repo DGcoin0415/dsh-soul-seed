@@ -57,6 +57,31 @@ export function compressOldDropped(dir, { days = 7, minBytes = 1024, now = Date.
   return out
 }
 
+/** 归档前脱敏（2026-12-05 master 定）：密钥、令牌、口令不进归档文件。 */
+const SECRET_RULES = [
+  [/sk-[A-Za-z0-9]{16,}/g, 'sk-[已脱敏]'],
+  [/Bearer\s+[A-Za-z0-9._\-]{16,}/g, 'Bearer [已脱敏]'],
+  [/((?:密码|口令|api[_-]?key|token|secret|password|passwd)\s*[:=：]\s*)[^\s,，;；"']{6,}/gi, '$1[已脱敏]'],
+  [/gh[pousr]_[A-Za-z0-9]{20,}/g, '[已脱敏]'],
+]
+export function redactSecrets(text) {
+  let s = String(text ?? '')
+  for (const [re, to] of SECRET_RULES) s = s.replace(re, to)
+  return s
+}
+
+/** 递归脱敏（对象/数组/字符串都覆盖），给非 slim 归档路径用。 */
+export function redactDeep(value) {
+  if (typeof value === 'string') return redactSecrets(value)
+  if (Array.isArray(value)) return value.map(redactDeep)
+  if (value && typeof value === 'object') {
+    const out = {}
+    for (const k of Object.keys(value)) out[k] = redactDeep(value[k])
+    return out
+  }
+  return value
+}
+
 export function slimMessage(message, cfg = {}) {
   const argLimit = Number(cfg.argLimit) || 200
   const resultLimit = Number(cfg.resultLimit) || 200
@@ -89,7 +114,7 @@ export function slimMessage(message, cfg = {}) {
     if (typeof message.content === 'string' && message.tool_calls) {
       // OpenAI 风格：正文在 content，调用在 tool_calls
     }
-    return { role, content: [{ type: 'text', text: texts.join('\n').slice(0, 4000) }], tools }
+    return { role, content: [{ type: 'text', text: redactSecrets(texts.join('\n')).slice(0, 4000) }], tools: tools.map((t) => ({ ...t, args: redactSecrets(t.args), result: redactSecrets(t.result) })) }
   } catch {
     return { role: 'unknown', text: '[无法解析]', tools: [] }
   }
@@ -106,7 +131,7 @@ export function appendDropped({ dir, sessionId, entries, slim = true }) {
     sessionId: String(sessionId ?? 'unknown'),
     seq: entry.seq,
     reason: entry.reason || '',
-    message: slim ? slimMessage(entry.message) : entry.message,
+    message: slim ? slimMessage(entry.message) : redactDeep(entry.message),
   }) + '\n').join('')
   let lastError
   for (let attempt = 0; attempt < 2; attempt++) {

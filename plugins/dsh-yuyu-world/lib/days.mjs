@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 鱼世界 · 一天的三件事（2026-12-03 master 定：journal + itinerary + review 合成一个）
  *   - 日记：把世界日志解析成当天行程表（parseDay/buildTable/renderMarkdown/saveJournal）
@@ -371,7 +375,7 @@ export function itineraryTick(now, deps = {}) {
   const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
   const runsFile = path.join(imDir, 'state', 'itinerary-runs.json')
   let runs = {}
-  try { runs = JSON.parse(fs.readFileSync(runsFile, 'utf8')) } catch {}
+  try { runs = JSON.parse(fs.readFileSync(runsFile, 'utf8')) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/days.mjs", e) }
   if (runs[day]) return
   let result
   try {
@@ -384,7 +388,7 @@ export function itineraryTick(now, deps = {}) {
   try {
     fs.mkdirSync(path.dirname(runsFile), { recursive: true })
     fs.writeFileSync(runsFile, JSON.stringify(runs, null, 2), 'utf8')
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/days.mjs", e) }
   if (!result.ok) { log(result.message); return }
   try {
     const wake = readWake()
@@ -394,12 +398,12 @@ export function itineraryTick(now, deps = {}) {
       wake.lastWakeAt = 0
       saveWake(wake)
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/days.mjs", e) }
   log(result.message)
 }
 
 // ===================== 原 lib/review.mjs =====================
-export function buildDailyReview({ date, logLines = [], wake = {}, nowText = '', ledger = [] } = {}) {
+export function buildDailyReview({ date, logLines = [], wake = {}, nowText = '', ledger = [], dayStats = null } = {}) {
   const text = Array.isArray(logLines) ? logLines.join('\n') : String(logLines || '')
   const now = String(nowText || '')
 
@@ -409,9 +413,9 @@ export function buildDailyReview({ date, logLines = [], wake = {}, nowText = '',
     deducts: (text.match(/扣了?\s*\d+(?:\.\d+)?\s*贝/g) || []).length,
     noShow: (text.match(/白跑/g) || []).length,
     missed: (text.match(/没顾上\s*[1-9]/g) || []).length,
-    deliveries: Number(wake.deliveryCount || 0),
-    deliveryDone: Number(wake.deliveryDone || 0),
-    fish: Number(wake.fishCount || 0),
+    deliveries: dayStats ? Number(dayStats.order || 0) : Number(wake.deliveryCount || 0),
+    deliveryDone: dayStats ? Number(dayStats.delivered || 0) : Number(wake.deliveryDone || 0),
+    fish: dayStats ? Number(dayStats.fish || 0) : Number(wake.fishCount || 0),
   }
 
   // ② 固定点：从 world_now 的「今天做过」里看有没有漏

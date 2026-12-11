@@ -1,3 +1,10 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../_shared/silent.mjs'
+// 2026-12-11 边权（借 dsh-forget-me-not 的强化思路）：因果边被查到一次就加固一次，
+// 长期没人用的自然变淡。状态存在 misa-soul 的 mem-state.json，跟记忆片段共用一套。
+import { keyOf as memKeyOf, strengthOf as memStrength, trustOf as memTrust, reinforce as memReinforce } from '../dsh-misa-soul/lib/mem-state.mjs'
+
 // dsh-memory-index — 给记忆加「标签 + 同义扩词 + 因果线 + 词团/相似层」的联想检索。
 //
 // 六个工具：
@@ -23,8 +30,11 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
+import { execFile } from 'node:child_process'
 import { assocFromLines } from './lib/assoc.mjs'
 import { buildVectorIndex, searchVector, vectorIndexStatus } from './lib/vector-index.mjs'
+import { bm25Rank, rrfFuse, textKey, stitchContext, pruneFused } from './lib/hybrid.mjs'
 import { sleepConsolidate, readSleepReport } from './lib/sleep-consolidate.mjs'
 import { runNightJob, nightJobDoneToday } from './lib/night-job.mjs'
 import { loadTune } from './lib/eval-tune.mjs'
@@ -33,6 +43,13 @@ import { droppedRecall } from './lib/dropped-recall.mjs'
 import { recordHit } from './lib/recall-hits.mjs'
 import { runSelfAudit } from './lib/self-audit.mjs'
 import { sessionRecall } from './lib/session-recall.mjs'
+import { currentFacts, allFacts, factStats, annotateHits, upsertFact } from './lib/fact-slots.mjs'
+import { upsertObject, locateObject, noteObjectEvent, objectsInText, listObjects, objectStats } from './lib/objects.mjs'
+import { deriveAll } from './lib/derive.mjs'
+import { findConflicts, applyInvalidation } from './lib/supersede.mjs'
+import { buildAliasIndex, peopleInText, attachWhoIds } from './lib/people-link.mjs'
+import { graphStats, findPath } from './lib/normalize.mjs'
+import { rerank, denyGuard } from './lib/rerank.mjs'
 
 export const name = 'dsh-memory-index'
 export const inject = ['tools']
@@ -413,6 +430,25 @@ export function timeTerms(query, nowISO) {
 
 // ---------- 检索 ----------
 
+// 压缩过的记忆页（.md.enc.zst）在检索时透明解码，调用方不用手工解压（2026-12-07）
+export function readSharedText(file) {
+  if (/\.enc\.md$/i.test(file)) { try { const raw=fs.readFileSync(file,'utf8'); const ls=raw.split('\n'); if(ls[0]!=='#ENC-READABLE v1') return ''; const dict=[]; let i=2; for(;i<ls.length;i++){ if(ls[i]==='#BODY'){i++;break} const m=/^(\d+)\t(.*)$/.exec(ls[i]); if(m) dict[Number(m[1])-1]=m[2] } const re=new RegExp('\u0001(\\d+)\u0001','g'); return ls.slice(i).join('\n').replace(re,(_,n)=>dict[Number(n)-1]??'') } catch { return '' } }
+  if (/\.enc\.zst$/i.test(file)) {
+    try {
+      const obj = JSON.parse(zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8'))
+      const re = new RegExp('\u0001(\\d+)\u0001', 'g')
+      return (obj.lines || [])
+        .map((l) => (typeof l === 'string' ? l.replace(re, (_, n) => (obj.dict && obj.dict[Number(n) - 1]) ?? '') : l))
+        .join('\n')
+        .replace(/^\uFEFF/, '')
+    } catch (err) {
+      pluginLog(`压缩页解不开，跳过：${file}（${err?.message || err}）`)
+      return ''
+    }
+  }
+  return fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
+}
+
 function walkMd(root, cfg) {
   const out = []
   const maxFiles = Number(cfg.maxFiles) > 0 ? Number(cfg.maxFiles) : 4000
@@ -433,7 +469,7 @@ function walkMd(root, cfg) {
       if (entry.isDirectory()) {
         if (entry.name === 'node_modules' || entry.name === '.git') continue
         walk(full)
-      } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
+      } else if (entry.isFile() && /(\.md|\.enc\.zst|\.enc\.md)$/i.test(entry.name)) {
         out.push(full)
       }
     }
@@ -521,7 +557,7 @@ export function memorySearch(args = {}) {
           continue
         }
         // 按 UTF-8 整文件读，再按行切；不按字节切。
-        const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
+        const text = readSharedText(file)
         const lines = text.split(/\r?\n/)
         const lineHits = []
         for (let i = 0; i < lines.length; i++) {
@@ -733,7 +769,20 @@ function loadEdges() {
       // 互动三层（2026-12-02 master 定）：谁 · 对什么 · 在哪
       who: String(obj.who == null ? '' : obj.who).trim(),
       what: String(obj.what == null ? '' : obj.what).trim(),
-      place: String(obj.place == null ? '' : obj.place).trim()
+      place: String(obj.place == null ? '' : obj.place).trim(),
+      // 2026-12-08：推理要用的字段也得读出来，否则库里存了也白存——
+      // whoId 就因为这处白名单漏了，memory_net 里 withWho 一直是 0（实测）。
+      whoId: String(obj.whoId == null ? '' : obj.whoId).trim(),
+      rel: String(obj.rel == null ? '' : obj.rel).trim(),
+      connective: String(obj.connective == null ? '' : obj.connective).trim(),
+      quote: String(obj.quote == null ? '' : obj.quote).trim(),
+      objs: Array.isArray(obj.objs) ? obj.objs : [],
+      derived: obj.derived === true,
+      rule: String(obj.rule == null ? '' : obj.rule).trim(),
+      via: Array.isArray(obj.via) ? obj.via : [],
+      confidence: typeof obj.confidence === 'number' ? obj.confidence : null,
+      invalidReason: String(obj.invalidReason == null ? '' : obj.invalidReason).trim(),
+      supersededBy: String(obj.supersededBy == null ? '' : obj.supersededBy).trim()
     })
   }
   if (bad) pluginLog(`因果文件有 ${bad} 条坏行，已跳过：${file}`)
@@ -939,6 +988,11 @@ export function memoryEdge(args = {}) {
     if ((who || what) && !autoTags.includes('互动')) autoTags.push('互动')
 
     const nowIso = localIso()
+    // 2026-12-08：rel/quote/connective 是「判据」，从抽取时就带着，一起落盘。
+    // 没有它们，以后想重判类别只能靠边片段猜——1201 条 sequence 里 961 条就是这么废掉的。
+    const rel = String(args.rel == null ? '' : args.rel).trim()
+    const quote = String(args.quote == null ? '' : args.quote).trim()
+    const connective = String(args.connective == null ? '' : args.connective).trim()
     const record = {
       id: `e-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       ts: nowIso,
@@ -952,7 +1006,10 @@ export function memoryEdge(args = {}) {
       source: String(args.source == null ? '' : args.source).trim(),
       who,
       what,
-      place
+      place,
+      ...(rel ? { rel } : {}),
+      ...(connective ? { connective } : {}),
+      ...(quote ? { quote: quote.slice(0, 400) } : {})
     }
 
     // 读旧内容（含坏行）原样接着写，再原子替换整份文件。
@@ -1037,14 +1094,30 @@ export function memoryChain(args = {}) {
 
     const picked = [...chosen].sort((a, b) => a - b).map((i) => edges[i])
     const ordered = orderCausal(picked)
-    const chain = ordered.map((e) => ({
-      cause: e.cause,
-      effect: e.effect,
-      tags: e.tags || [],
-      source: e.source,
-      at: e.ts,
-      id: e.id
-    }))
+    // 2026-12-11 边权：每条边带 strength / trust（跟记忆片段同一套状态），
+    // 被查到的边后面会 reinforce，长期不用的自然变淡——但永远不删，只降权。
+    const chain = ordered.map((e) => {
+      const k = memKeyOf('causal.jsonl', `${e.cause}→${e.effect}`)
+      return {
+        cause: e.cause,
+        effect: e.effect,
+        tags: e.tags || [],
+        source: e.source,
+        at: e.ts,
+        id: e.id,
+        strength: Number(memStrength(k).toFixed(3)),
+        trust: memTrust(k),
+      }
+    })
+    // 被这次查询用到的前 5 条，算一次「复习」；有争议/已作废的不强化
+    try {
+      for (const c of chain.slice(0, 5)) {
+        if (c.trust === 'disputed' || c.trust === 'superseded') continue
+        memReinforce(memKeyOf('causal.jsonl', `${c.cause}→${c.effect}`))
+      }
+    } catch {
+      /* 强化失败不影响返回 */
+    }
 
     // ③ 节点视图：一个因可连多个果、一个果可挂多个因（多个因标「共同导致」）。
     // 顶层给出根因（没有上游）和末端果（没有下游），保证有因有果。
@@ -1254,7 +1327,7 @@ function similarSentences(query, limit, cfg) {
   for (const file of files) {
     let raw = ''
     try {
-      raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
+      raw = readSharedText(file)
     } catch { continue }
     const rel = path.relative(workspaceDir(), file).split(path.sep).join('/')
     const lines = raw.split(/\r?\n/)
@@ -1780,6 +1853,11 @@ export function apply(ctx) {
             if (!r.ok) return r
             // 2026-12-05 分层（master 定）：强命中给确定；中低只当线索；都不够就说没有，不硬凑
             // 阈值读 tune.json（夜间评测自动迭代会微调，范围 0.55–0.75）
+            // 2026-12-07：命中回写（wasRecalled 之前没人记，检索命中率没底）
+            try {
+              for (const h of [...strong, ...weak].slice(0, 3)) recordHit({ q, src: 'semantic', text: h.text })
+            } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-memory-index/index.js", e) }
+
             const tune = loadTune()
             const strongLine = tune.semanticStrict
             const strong = r.hits.filter((h) => h.score >= strongLine)
@@ -1875,7 +1953,11 @@ export function apply(ctx) {
             properties: {
               action: { type: 'string', enum: ['list', 'stats'], description: 'list 查边；stats 看统计' },
               q: { type: 'string', description: 'list 用：按词过滤 from/to/tags' },
+              direction: { type: 'string', enum: ['up', 'down', 'both'], description: 'list 用：up 反查因（to 命中）；down 正查果（from 命中）；缺省 both' },
               kind: { type: 'string', enum: ['causal', 'assoc'], description: 'list 用：只看某一类边' },
+              tag: { type: 'string', description: 'list 用：只要带这个标签的边（如 cause-effect）' },
+              excludeTag: { type: 'string', description: 'list 用：排掉带这个标签的边（逆推时填 sequence 可去掉「先A后B」的假因果）' },
+              obj: { type: 'string', description: 'list 用：只看跟这个东西有关的边（认物名和别名，物表见 memory_objects）' },
               limit: { type: 'integer', description: 'list 用：返回几条，缺省 20' }
             },
             required: []
@@ -1885,20 +1967,302 @@ export function apply(ctx) {
           },
           async execute(args) {
             if (String(args?.action || 'list') === 'stats') return edgeStats()
-            return listEdges({ q: args?.q, kind: args?.kind, limit: args?.limit })
+            return listEdges({ q: args?.q, kind: args?.kind, limit: args?.limit, direction: args?.direction, tag: args?.tag, excludeTag: args?.excludeTag, obj: args?.obj })
           }
         })
       } catch (err) {
         pluginLog(`注册 memory_edges 失败：${err?.stack || err}`)
       }
 
+      // 物表（2026-12-08）：给每个东西一个稳定 id，因果边/实体/事实槽位都挂它，
+      // 这样「这物什么时间、谁的、干什么用」三路能交汇。
+      try {
+        toolCtx.tools.register({
+          name: 'memory_objects',
+          description:
+            '【memory-index·物表】 一个东西：谁的、什么时候到手、干什么用、出现在哪些事上。' +
+            'add 登记/合并（同别名自动并一起）；locate 三路交汇（归属+用途+时间线）；' +
+            'event 记一次「它出现在某事上」；find 从一段话里认出提到了哪些物；stats 看规模。',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: { type: 'string', enum: ['add', 'locate', 'event', 'find', 'list', 'stats'], description: '要做什么' },
+              name: { type: 'string', description: 'add 用：东西的名字' },
+              aliases: { type: 'array', items: { type: 'string' }, description: 'add 用：别名（车/小电驴）' },
+              owner: { type: 'string', description: 'add 用：谁的' },
+              since: { type: 'string', description: 'add 用：什么时候到手' },
+              usedFor: { type: 'array', items: { type: 'string' }, description: 'add 用：干什么用的' },
+              props: { type: 'array', items: { type: 'string' }, description: 'add 用：独有属性（只有它有：「车筐」只有电动车）——判定靠这个，光登记名字等于没登记' },
+              neverWith: { type: 'array', items: { type: 'string' }, description: 'add 用：绝不可能有的（「班次」电动车绝不会有）——用来排除误判' },
+              note: { type: 'string', description: 'add 用：备注' },
+              idOrName: { type: 'string', description: 'locate/event 用：id 或名字或别名' },
+              t: { type: 'string', description: 'event 用：时间（YYYY-MM-DD 或原话里的时间）' },
+              what: { type: 'string', description: 'event 用：这件事' },
+              text: { type: 'string', description: 'find 用：要认物的那段话' },
+              q: { type: 'string', description: 'list 用：关键词' },
+              limit: { type: 'integer', description: 'list 用：返回几条' }
+            },
+            required: []
+          },
+          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          async execute(args) {
+            const action = String(args?.action || 'list')
+            if (action === 'stats') return objectStats()
+            if (action === 'add') {
+              return upsertObject({
+                name: args?.name,
+                aliases: Array.isArray(args?.aliases) ? args.aliases : [],
+                owner: args?.owner,
+                since: args?.since,
+                usedFor: Array.isArray(args?.usedFor) ? args.usedFor : [],
+                props: Array.isArray(args?.props) ? args.props : [],
+                neverWith: Array.isArray(args?.neverWith) ? args.neverWith : [],
+                note: args?.note,
+                src: 'tool'
+              })
+            }
+            if (action === 'locate') return locateObject(args?.idOrName)
+            if (action === 'event') return noteObjectEvent(args?.idOrName, { t: args?.t, what: args?.what })
+            if (action === 'find') return { ok: true, hits: objectsInText(args?.text) }
+            return { ok: true, objects: listObjects({ q: args?.q, limit: Number(args?.limit) || 50 }) }
+          }
+        })
+      } catch (err) {
+        pluginLog(`注册 memory_objects 失败：${err?.stack || err}`)
+      }
+
+      // 推断边（2026-12-08）：A 给 B、B 给 C ⇒ 东西在 C 手上。推出来的边带 derived/via，能回查。
+      try {
+        toolCtx.tools.register({
+          name: 'memory_derive',
+          description:
+            '【memory-index·推断边】 跑一遍推断，看能推出什么新边：物转移链、承诺没兑现、两跳因果传递。' +
+            '推断边带 derived=true 和 via（依据哪几条边），能回查是怎么推的。默认只预览，write=true 才写盘。',
+          parameters: {
+            type: 'object',
+            properties: {
+              write: { type: 'boolean', description: 'true 才写进库（默认只预览）' },
+              max: { type: 'integer', description: '两跳传递最多推几条（默认 200）' }
+            },
+            required: []
+          },
+          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          execute(args) {
+            // loadEdges 给的是 cause/effect，下游模块（derive/normalize）要 from/to，这里统一一下
+            const causal = loadEdges()
+              .edges.filter((e) => e && !e.invalidAt)
+              .map((e) => ({ ...e, from: e.cause, to: e.effect }))
+            const r = deriveAll(causal, { max: Number(args?.max) || 200 })
+            const summary = { ...r, all: r.all.slice(0, 20) }
+            if (args?.write === true && r.all.length) {
+              const when = localIso()
+              const rows = r.all.map((x) => ({
+                id: `d-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                ts: when,
+                validAt: when,
+                invalidAt: null,
+                ...x
+              }))
+              const file = loadEdges().file
+              let prev = ''
+              try {
+                prev = fs.readFileSync(file, 'utf8')
+              } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-memory-index/index.js", e) }
+              if (prev && !prev.endsWith('\n')) prev += '\n'
+              atomicWriteFile(file, prev + rows.map((r2) => JSON.stringify(r2)).join('\n') + '\n')
+              return { ok: true, counts: r.counts, written: rows.length, preview: r.all.slice(0, 10) }
+            }
+            return { ok: true, counts: r.counts, preview: r.all.slice(0, 10), hint: '加 write:true 才写盘' }
+          }
+        })
+      } catch (err) {
+        pluginLog(`注册 memory_derive 失败：${err?.stack || err}`)
+      }
+
+      // 边的有效期（2026-12-08）：同一件事前后矛盾时，旧边标失效不删
+      try {
+        toolCtx.tools.register({
+          name: 'memory_supersede',
+          description:
+            '【memory-index·有效期】 扫一遍边库，找出「同一件事前后矛盾」的记录（住址变了、状态相反），' +
+            '把旧的标 invalidAt 不删除。默认只预览，write=true 才写。',
+          parameters: {
+            type: 'object',
+            properties: {
+              write: { type: 'boolean', description: 'true 才真标失效（默认只预览）' }
+            },
+            required: []
+          },
+          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          execute(args) {
+            const loaded = loadEdges()
+            const rows = loaded.edges
+            const conflicts = findConflicts(rows)
+            if (!conflicts.length) return { ok: true, conflicts: 0, note: '没有冲突，不动' }
+            if (args?.write !== true) {
+              return {
+                ok: true,
+                conflicts: conflicts.length,
+                preview: conflicts.slice(0, 10).map((c) => ({ old: String(c.old.effect || c.old.cause).slice(0, 40), reason: c.reason })),
+                hint: '加 write:true 才真标'
+              }
+            }
+            // 真要写：按原文件重读、逐个改（保持其他行不变）
+            const want = new Set(conflicts.map((c) => c.old.id))
+            const reasonMap = new Map(conflicts.map((c) => [c.old.id, c]))
+            const when = localIso()
+            const lines = fs.readFileSync(loaded.file, 'utf8').split('\n')
+            let n = 0
+            for (let i = 0; i < lines.length; i += 1) {
+              const t = lines[i].trim()
+              if (!t) continue
+              try {
+                const obj = JSON.parse(t)
+                if (obj && want.has(obj.id) && !obj.invalidAt) {
+                  obj.invalidAt = when
+                  const c = reasonMap.get(obj.id)
+                  if (c?.reason) obj.invalidReason = c.reason
+                  if (c?.newer?.id) obj.supersededBy = c.newer.id
+                  lines[i] = JSON.stringify(obj)
+                  n += 1
+                }
+              } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-memory-index/index.js", e) }
+            }
+            atomicWriteFile(loaded.file, lines.join('\n'))
+            return { ok: true, conflicts: conflicts.length, invalidated: n }
+          }
+        })
+      } catch (err) {
+        pluginLog(`注册 memory_supersede 失败：${err?.stack || err}`)
+      }
+
+      // 人接边（2026-12-08）：把 who 文本解析成 people.json 的账号
+      try {
+        toolCtx.tools.register({
+          name: 'memory_people',
+          description:
+            '【memory-index·人】 把边里的「谁」接成账号：who 文本（master/米萨/老王）→ people.json 的 key。' +
+            'action=index 看叫法表；who 看一个人的所有边；link 给边补 whoId（write 才写盘）。',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: { type: 'string', enum: ['index', 'who', 'link', 'find'], description: '要做什么' },
+              name: { type: 'string', description: 'who 用：人名或账号' },
+              text: { type: 'string', description: 'find 用：一段话认人' },
+              write: { type: 'boolean', description: 'link 用：true 才写盘' }
+            },
+            required: []
+          },
+          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          execute(args) {
+            const action = String(args?.action || 'index')
+            const idx = buildAliasIndex()
+            if (action === 'index') {
+              return { ok: true, count: idx.size, alias: [...idx.entries()].map(([a, v]) => ({ alias: a, key: v.key, name: v.name })) }
+            }
+            if (action === 'find') return { ok: true, hits: peopleInText(args?.text, idx) }
+            if (action === 'who') {
+              const q = String(args?.name || '').trim()
+              const rows = loadEdges().edges.filter((e) => e && (e.who === q || e.whoId === q || (e.who || '').includes(q)))
+              return { ok: true, count: rows.length, edges: rows.slice(0, 20).map((e) => ({ from: String(e.cause || '').slice(0, 40), to: String(e.effect || '').slice(0, 40), who: e.who, whoId: e.whoId })) }
+            }
+            // link
+            const loaded2 = loadEdges()
+            const rows = loaded2.edges
+            const r = attachWhoIds(rows, idx)
+            if (args?.write === true) {
+              atomicWriteFile(loaded2.file, rows.map((e) => JSON.stringify(e)).join('\n') + '\n')
+              return { ok: true, ...r, written: true }
+            }
+            return { ok: true, ...r, hint: '加 write:true 才写盘' }
+          }
+        })
+      } catch (err) {
+        pluginLog(`注册 memory_people 失败：${err?.stack || err}`)
+      }
+
+      // 因果网体检 + 多跳路径（2026-12-08）
+      try {
+        toolCtx.tools.register({
+          name: 'memory_net',
+          description:
+            '【memory-index·因果网】 看网有多大连多密（节点/连通块/最大块）；给 from 和 to 就查两点怎么连上的（多跳，走归一图）。',
+          parameters: {
+            type: 'object',
+            properties: {
+              from: { type: 'string', description: '查路径用：起点' },
+              to: { type: 'string', description: '查路径用：终点' },
+              maxHops: { type: 'integer', description: '最多几跳（默认 6）' }
+            },
+            required: []
+          },
+          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          execute(args) {
+            const rows = loadEdges().edges
+            // 统一字段：loadEdges 用 cause/effect，normalize 用 from/to
+            const causal = rows
+              .filter((e) => e && !e.invalidAt && !(e.tags || []).includes('sequence'))
+              .map((e) => ({ ...e, from: e.cause, to: e.effect }))
+            const stats = graphStats(causal)
+            const extra = {
+              total: rows.length,
+              causal: causal.length,
+              derived: rows.filter((e) => e.derived).length,
+              withWho: rows.filter((e) => e.whoId).length,
+              withObj: rows.filter((e) => (e.objs || []).length).length
+            }
+            const from = String(args?.from || '').trim()
+            const to = String(args?.to || '').trim()
+            if (!from || !to) return { ok: true, ...stats, ...extra }
+            const r = findPath(causal, from, to, { maxHops: Number(args?.maxHops) || 6 })
+            return { ok: true, ...stats, ...extra, path: r }
+          }
+        })
+      } catch (err) {
+        pluginLog(`注册 memory_net 失败：${err?.stack || err}`)
+      }
+
+      // 事实槽位（2026-12-08 新，借鉴棱镜 P2）：同一事实多次更新时只回当前值，旧值可追溯
+      try {
+        toolCtx.tools.register({
+          name: 'memory_facts',
+          description:
+            '【memory-index·事实槽位】 查/记「会变的事实」：住址、手机、模型、端口、称呼、偏好…' +
+            '同一槽位新值写入时旧值自动标 superseded（保留 validTo/supersededBy 可追溯），current 只回当前值。',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: { type: 'string', enum: ['current', 'history', 'stats', 'set'], description: 'current 当前值；history 含已被取代的；stats 统计；set 写一条' },
+              slot: { type: 'string', description: 'current/history/set 用：槽位名，如 住址 / 手机号 / 模型' },
+              who: { type: 'string', description: 'set 用：谁的（缺省空 = 通用）' },
+              value: { type: 'string', description: 'set 用：新值' },
+              q: { type: 'string', description: 'current 用：按关键词过滤' },
+              limit: { type: 'integer', description: '返回几条，缺省 50' }
+            },
+            required: []
+          },
+          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          async execute(args) {
+            const action = String(args?.action || 'current')
+            if (action === 'stats') return factStats()
+            if (action === 'set') {
+              const r = upsertFact({ who: args?.who, slot: args?.slot, value: args?.value, source: 'tool' })
+              return r
+            }
+            if (action === 'history') return { ok: true, facts: allFacts({ slot: args?.slot, who: args?.who, limit: Number(args?.limit) || 100 }) }
+            return { ok: true, facts: currentFacts({ slot: args?.slot, who: args?.who, q: args?.q, limit: Number(args?.limit) || 50 }) }
+          }
+        })
+      } catch (err) {
+        pluginLog(`注册 memory_facts 失败：${err?.stack || err}`)
+      }
       // 记忆统一检索（2026-12-05 master 定）：先摘要向量，没强命中再摘要关键词；两层都空就明说，并给下一步
       try {
         toolCtx.tools.register({
           name: 'memory_lookup',
           description:
-            '【memory-index·统一检索】 先按意思查摘要向量，没强命中再按词查摘要索引；两层都空就明说没查到，' +
-            '并提示下一步（长文语义用 soul rag-recall、原始会话用 memory_sessions）。',
+            '【memory-index·统一检索】 混合检索：语义向量 + 关键词两路并发，RRF 融合后做旧状态降权、去重、相邻行拼接和轻量重排；' +
+            '两层都没命中就明说，并提示下一步（长文语义用 soul rag-recall、原始会话用 memory_sessions）。',
           parameters: {
             type: 'object',
             properties: {
@@ -1913,20 +2277,59 @@ export function apply(ctx) {
             if (!q) return { ok: false, error: 'query 不能为空' }
             const k = Math.min(20, Math.max(1, Number(args?.limit) || 6))
             const strict = loadTune().semanticStrict
-            const vec = await searchVector(q, k)
-            const strong = vec.ok ? vec.hits.filter((h) => h.score >= strict) : []
-            if (strong.length) {
-              return { ok: true, mode: '语义', query: q, hits: strong, note: `摘要向量命中（相似度≥${strict}）` }
+            // 2026-12-05 master 定：混合检索——语义 + 关键词两路并发，RRF 融合后做确定性后处理
+            const [vec, kw] = await Promise.all([
+              searchVector(q, Math.max(k * 2, 12)).catch((e) => ({ ok: false, error: String(e?.message || e) })),
+              Promise.resolve(memorySearch({ query: q, limit: Math.max(k * 2, 12) })),
+            ])
+            const semHits = vec && vec.ok ? vec.hits : []
+            const kwHits = (kw && (kw.results || kw.hits)) || []
+            const semList = semHits.map((h) => ({ key: textKey(h.text), text: h.text, meta: { ...h, source: '语义' } }))
+            const kwList = kwHits.map((h) => ({ key: textKey(h.text), text: h.text, meta: { ...h, source: '关键词' } }))
+            const fused = rrfFuse([{ source: '语义', hits: semList }, { source: '关键词', hits: kwList }])
+            if (!fused.length) {
+              return {
+                ok: true,
+                mode: '无命中',
+                query: q,
+                hits: [],
+                note: '混合两层（语义+关键词）都没命中；长文可试 soul rag-recall，原会话可试 memory_sessions',
+              }
             }
-            const kw = memorySearch({ query: q, limit: k })
-            const top = (kw.results || []).slice(0, k)
-            if (top.length) return { ok: true, mode: '关键词', query: q, hits: top, note: '向量没强命中，退关键词' }
+            // 轻量重排：在融合结果上算 BM25，和 RRF 分混合（本地、不调模型）
+            const bm = bm25Rank(q, fused.map((f) => f.text))
+            const maxBm = bm.length ? bm[0].score : 1
+            for (const b of bm) fused[b.index].rerank = b.score / maxBm
+            fused.sort((a, b) => (b.rrf + 0.3 * (b.rerank || 0)) - (a.rrf + 0.3 * (a.rerank || 0)))
+            // 多轮拼接：前 3 条关键词命中补相邻行上下文
+            for (const f of fused.slice(0, 3)) {
+              if (f.meta && f.meta.file && f.meta.line) Object.assign(f, stitchContext(f, { base: searchRoot() }))
+            }
+            let picked = pruneFused(fused, { limit: k })
+            // 2026-12-08：精排（Ollama 优先、失败退启发式）+ 旧值打标 + 弱证据弃答
+            try {
+              const reranked = await rerank(q, picked.map((f) => ({ text: f.text, meta: f.meta, rrf: f.rrf, sources: f.sources, key: f.key })))
+              if (reranked.length) picked = reranked
+            } catch { /* 精排失败用原序 */ }
+            try { picked = annotateHits(picked) } catch { /* 打标失败不影响结果 */ }
+            const guard = denyGuard(picked)
+            const strongSem = semHits.filter((h) => h.score >= strict).length
             return {
               ok: true,
-              mode: '无命中',
+              mode: '混合',
               query: q,
-              hits: [],
-              note: '摘要两层都空；长文可试 soul rag-recall，原会话可试 memory_sessions'
+              hits: picked.map((f) => ({
+                ...f.meta,
+                score: round2((f.rrf + 0.3 * (f.rerank || 0)) * 100),
+                sources: [...(f.sources || [])],
+                ...(f.context ? { context: f.context } : {}),
+                // 2026-12-08：旧值打标（命中里含已被取代的值时给现状，别让人用旧值当答案）
+                ...(f.status ? { status: f.status, currentValue: f.currentValue || '', slotNote: f.slotNote || '' } : {}),
+                ...(Number.isFinite(f.rerank) ? { rerank: round2(f.rerank * 100) / 100, rerankSource: f.rerankSource || '' } : {}),
+              })),
+              note: `RRF 融合：语义 ${semHits.length} 条（强命中 ${strongSem}）、关键词 ${kwHits.length} 条；已做旧状态降权、去重、精排与旧值打标`,
+              answerable: guard.answerable,
+              ...(guard.answerable ? {} : { guardNote: `证据偏弱：${guard.reason}。宁可说没把握，也别拿一句「没记清」盖过去` }),
             }
           }
         })
@@ -2280,6 +2683,38 @@ export function apply(ctx) {
         }
       }
     }, 60_000)
+    // 摘要索引每 6 小时重建一次（2026-12-07 master 定）：白天写的归档页不用等次日 4:10 才能搜
+    // 状态写 index-rebuild.json；错过时段下次 tick 补跑（按「距上次 > 6 小时」判，不依赖整点）
+    const REBUILD_GAP = 6 * 3600_000
+    const idxDir = process.env.DSH_MEMORY_INDEX || path.join(os.homedir(), '.dsh', 'memory-index')
+    const rebuildStateFile = path.join(idxDir, 'index-rebuild.json')
+    const readRebuildAt = () => { try { return Number(JSON.parse(fs.readFileSync(rebuildStateFile, 'utf8')).at) || 0 } catch { return 0 } }
+    let rebuilding = false
+    const rebuildIndex = () => {
+      if (rebuilding) return
+      const at = readRebuildAt()
+      if (Date.now() - at < REBUILD_GAP) return
+      rebuilding = true
+      const script = path.join(os.homedir(), '.dsh', 'im', 'memory-index.mjs')
+      const nodeBin = process.execPath
+      pluginLog(`摘要索引：开始重建（上次 ${at ? new Date(at).toLocaleString('zh-CN') : '没记过'}）`)
+      try {
+        execFile(nodeBin, [script], { cwd: path.dirname(script), timeout: 20 * 60_000, windowsHide: true }, (err, stdout) => {
+          rebuilding = false
+          if (err) { pluginLog(`摘要索引重建失败：${String(err.message || err).split('\n')[0]}`); return }
+          const line = String(stdout || '').trim().split('\n').pop() || ''
+          try { fs.writeFileSync(rebuildStateFile, JSON.stringify({ at: Date.now(), note: line }), 'utf8') } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-memory-index/index.js", e) }
+          pluginLog(`摘要索引：重建完成 ${line}`)
+        })
+      } catch (e) {
+        rebuilding = false
+        pluginLog(`摘要索引重建起不来：${e?.message || e}`)
+      }
+    }
+    const rebuildTimer = setInterval(rebuildIndex, 10 * 60_000)
+    if (rebuildTimer && typeof rebuildTimer.unref === 'function') rebuildTimer.unref()
+    const rebuildBoot = setTimeout(rebuildIndex, 90_000)
+    if (rebuildBoot && typeof rebuildBoot.unref === 'function') rebuildBoot.unref()
     if (timer && typeof timer.unref === 'function') timer.unref()
   } catch (e) {
     pluginLog(`词团同步定时器挂不上：${e?.message || e}`)

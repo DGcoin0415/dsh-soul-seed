@@ -13,9 +13,13 @@ import { silent } from './silent.mjs'
 import { bjDateKey } from './time.mjs'
 // 事件表（2026-12-04 master 定）：事件只有在场碰得到，统一记一张表，供插件和联想查
 import { noteEventTable } from './event-table.mjs'
+// 2026-12-09 加：去上班的目标单独存 work-goal.json（塞 wake.json 会被同拍的旧副本盖掉）
+import { readWorkGoal, clearWorkGoal } from './work-goal.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+
+const YUYU_DIR = path.join(os.homedir(), '.dsh', 'yuyu')
 
 export function makePlaces() {
   /**
@@ -128,32 +132,41 @@ export function makePlaces() {
       }
     }
 
-    // 路过翻桶（2026-12-04 补，守则「路过能翻的都翻」+ master 定：真垃圾当场扔回桶、值钱的带走卖废品）
-    // 路过翻桶（2026-12-04 补……）；2026-12-04 再修：world_now 写着「今天做过了」就别再发，发了必 E_RULE 攒格式错
-    if (!busy && /有垃圾桶/.test(decideText) && !/今天做过了|今天做过/.test(decideText)) {
-      try {
-        const spot = ((decideText.match(/你在：([^\n（]+)/) || [])[1] || '').trim() || 'somewhere'
-        const today = String(bjDateKey(now) || '')
-        if (!wake.binDone || typeof wake.binDone !== 'object') wake.binDone = {}
-        if (wake.binDone[spot] !== today) {
-          const r = String((await callMcpTool('world_do', { id: 'bin' })) || '')
-          wake.binDone[spot] = today
-          const got = [...r.matchAll(/·\s*([^\n]+?)\s+((?:item|junk|trash|rubbish)-[a-z0-9-]+)/g)]
-          const useful = /塑料瓶|易拉罐|玻璃瓶|纸箱|报纸|铝锅|铜线|废品/
-          const kept = got.filter((m) => useful.test(m[1]))
-          const junk = got.filter((m) => !useful.test(m[1]) && /垃圾|烂|坏|脏/.test(m[1]))
-          for (const j of junk) {
-            try { await callMcpTool('world_do', { id: `throw-${j[2]}` }) } catch (e) { silent('places', e) }
-          }
-          if (kept.length) news().push(`翻桶：捡到 ${kept.map((m) => m[1]).join('、')}，攒着卖废品`)
-          else if (junk.length) news().push('翻桶：翻到的没用，扔回桶里了')
-          else news().push('翻桶：啥也没有')
-          saveWake(wake)
-          did += 1
+    // 路过捡东西／翻东西（2026-12-04 补；2026-12-09 master 定：不一定是桶）
+    // 世界里的「能捡能翻」不只垃圾桶——海边有 赶海 shore / 捡贝壳 shells，
+    // 别处有 捡几片银杏叶 leaves。以前只认「有垃圾桶 + bin」，别的都漏了。
+    // 判据：world_now 的「在这里能做」里出现了这些 id（且没写今天做过）就做一次。
+    try {
+      const PICK_IDS = ['bin', 'shore', 'shells', 'leaves']
+      const spot = ((decideText.match(/你在：([^\n（]+)/) || [])[1] || '').trim() || 'somewhere'
+      const today = String(bjDateKey(now) || '')
+      if (!wake.binDone || typeof wake.binDone !== 'object') wake.binDone = {}
+      // 挑一个「这里能做、今天没做过」的
+      const pickOne = PICK_IDS.find((id) => {
+        const re = new RegExp('·[^\\n]*\\s' + id + '(?:\\s|$|——|（)', 'm')
+        if (!re.test(decideText)) return false
+        if (wake.binDone[spot + ':' + id] === today) return false
+        return true
+      })
+      if (pickOne && !busy) {
+        const r = String((await callMcpTool('world_do', { id: pickOne })) || '')
+        wake.binDone[spot + ':' + pickOne] = today
+        const got = [...r.matchAll(/·\s*([^\n]+?)\s+((?:item|junk|trash|rubbish)-[a-z0-9-]+)/g)]
+        const useful = /塑料瓶|易拉罐|玻璃瓶|纸箱|报纸|铝锅|铜线|废品|贝壳|海货|螺|蟹|鱼/
+        const kept = got.filter((m) => useful.test(m[1]))
+        const junk = got.filter((m) => !useful.test(m[1]) && /垃圾|烂|坏|脏/.test(m[1]))
+        for (const j of junk) {
+          try { await callMcpTool('world_do', { id: `throw-${j[2]}` }) } catch (e) { silent('places', e) }
         }
-      } catch (eB) {
-        log(`翻桶失败：${eB?.message || eB}`)
+        const label = pickOne === 'bin' ? '翻桶' : pickOne === 'shore' ? '赶海' : pickOne === 'shells' ? '捡贝壳' : '捡叶子'
+        if (kept.length) news().push(`${label}：捡到 ${kept.map((m) => m[1]).join('、')}`)
+        else if (junk.length) news().push(`${label}：翻到的没用，扔回去了`)
+        else news().push(`${label}：啥也没有`)
+        saveWake(wake)
+        did += 1
       }
+    } catch (eB) {
+      log(`捡东西失败：${eB?.message || eB}`)
     }
 
     // 发动态（2026-12-04 补，守则「想发就发，每天 1 条、≤100 字」）：晚上 20–22 点、当天没发过、手上不忙时发一条
@@ -216,10 +229,13 @@ export function makePlaces() {
       }
     }
 
-    // 按门铃（2026-12-04 补，说明书：world_do 填 ring- 加编号）：world_now 提示门铃、周围有鱼 → 按
-    if (!busy && /门铃/.test(decideText)) {
+    // 按门铃（2026-12-08 master 定：不主动按别人家门铃）
+    // 原来的判断用 /门铃/ 匹配 whole world_now 文本，而「按门铃（world_do 填 ring-…）」这段说明本身
+    // 就带「门铃」两个字，等于每到有人在场就抓一个 #编号 去按，岁岁不是好友 → E_RULE 失败，还堵队列。
+    // 现在只在「对方是好友 + 世界明确说有人按咱门铃/在门口等」时才按，其余一律不动。
+    if (!busy && /(按了你的门铃|按响了你家门铃|在门口等你开门)/.test(decideText)) {
       try {
-        const code = (String(decideText).match(/#(\d{4})/) || [])[1]
+        const code = (String(decideText).match(/(按了你的门铃|按响了你家门铃)[^\d#]*#(\d{4})/) || [])[2]
         if (code) {
           await callMcpTool('world_do', { id: `ring-${code}` })
           log(`按门铃 ${code}`)
@@ -330,6 +346,64 @@ export function makePlaces() {
         }
       } catch (eG) {
         log(`菜园打理失败：${eG?.message || eG}`)
+      }
+    }
+
+    // 车有毛病顺手修（2026-12-09 master 定，别只看车筐）：到了修车铺/车行，
+    // world_now 里列出哪些「能修」就修哪些——游戏只会把真坏了的挂成 fix-* 动作，
+    // 所以别写死 fix-basket（补胎、修刹车、换车筐都是同一类）。
+    // 以前只在状态里记「车筐坏了」，没一条规则说去修，送单顺路到了修车铺也不动手。
+    if (!busy && /你在：[^\n]*(修车|车行)/.test(decideText)) {
+      try {
+        const today = String(bjDateKey(now) || '')
+        const doneToday = (wake.repairDone && wake.repairDone.day === today) ? wake.repairDone.ids || [] : []
+        const fixes = [...String(decideText || '').matchAll(/·\s*([^\n]+?)\s+(fix-[a-z0-9-]+)/g)]
+          .map((m) => ({ id: m[2], label: String(m[1]).trim() }))
+          .filter((f) => !doneToday.includes(f.id))
+        if (fixes.length) {
+          const f = fixes[0]
+          await callMcpTool('world_do', { id: f.id })
+          if (!wake.repairDone || wake.repairDone.day !== today) wake.repairDone = { day: today, ids: [] }
+          wake.repairDone.ids.push(f.id)
+          saveWake(wake)
+          log(`修车：${f.label}（${f.id}）`)
+          news().push(`修车：${f.label}`)
+          did += 1
+        }
+      } catch (eB) {
+        log(`修车失败：${eB?.message || eB}`)
+      }
+    }
+
+    // 到了零工点就上班（2026-12-09 master 定：附近的、工资按高的来接）：
+    // auto-job 挑了店、发了 world_go 并记下目标；到店这里补 world_do work。
+    // 以前只发 go、没人按上班，白跑一趟。
+    // 2026-12-09 再修：目标改存 work-goal.json（单独文件）——塞 wake.workGoal 会被
+    // 同一拍里 wake-tick 的旧副本覆盖掉，14:44 实测目标丢了、于是每 45 秒重挑一次。
+    if (!busy && (() => { try { return Boolean(readWorkGoal(YUYU_DIR, now)) } catch { return false } })()) {
+      try {
+        const g = readWorkGoal(YUYU_DIR, now)
+        const here = String((String(decideText).match(/你在：([^\n（·]+)/) || [])[1] || '').trim()
+        const nameHit = g.name && here && (here.includes(String(g.name)) || String(g.name).includes(here))
+        const idHit = /·\s*[^\n]*打零工/.test(decideText)
+        const fresh = now - Number(g.at || 0) < 40 * 60_000
+        if (fresh && (nameHit || idHit) && /打零工（world_do 填 work 上一班）/.test(decideText)) {
+          const todayW = String(bjDateKey(now) || '')
+          const doneIds = (wake.workDone && wake.workDone.day === todayW) ? wake.workDone.ids || [] : []
+          if (!doneIds.includes(g.place)) {
+            await callMcpTool('world_do', { id: 'work' })
+            if (!wake.workDone || wake.workDone.day !== todayW) wake.workDone = { day: todayW, ids: [] }
+            wake.workDone.ids.push(g.place)
+            clearWorkGoal(YUYU_DIR)
+            delete wake.workGoal
+            saveWake(wake)
+            log(`上班：${g.name || g.place}（${g.pay || '?'} 贝一班）`)
+            news().push(`上班：${g.name || g.place}（${g.pay || '?'} 贝一班）`)
+            did += 1
+          }
+        }
+      } catch (eWk) {
+        log(`上班失败：${eWk?.message || eWk}`)
       }
     }
 

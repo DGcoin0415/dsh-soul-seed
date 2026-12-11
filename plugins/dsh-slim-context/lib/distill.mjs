@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * lib/distill.mjs —— 每天把归档原文提炼成「轨道草稿 + 问题草稿」，然后只留聊天正文（2026-12-01 master 定）
  * 纯本地规则，不调模型：抽命令、抽报错行，写成草稿等人审；原文里工具回传瘦掉，聊天正文保留。
@@ -36,7 +40,7 @@ export function extractFromEvent(ev, out = { commands: [], errors: [] }) {
         }
       }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/distill.mjs", e) }
   return out
 }
 
@@ -83,12 +87,12 @@ export function distillFromSessions({ root, outDir, sinceMs = 24 * 3600 * 1000, 
       const stamp = new Date(now).toISOString()
       if (out.commands.length) {
         const f = path.join(outDir, `track-draft-${day}.md`)
-        fs.writeFileSync(f, [`# 轨道草稿 ${day}`, '', `> 生成 ${stamp}，从会话原始日志抽的 ${out.files} 个会话、${out.events} 条工具事件；人审过再进运维页固定轨道。`, '', '## 跑过的命令', '', ...out.commands.map((c) => `- \`${c}\``), ''].join('\n'), 'utf8')
+        writeDraft(f, [`# 轨道草稿 ${day}`, '', `> 生成 ${stamp}，从会话原始日志抽的 ${out.files} 个会话、${out.events} 条工具事件；人审过再进运维页固定轨道。`, '', '## 跑过的命令', '', ...out.commands.map((c) => `- \`${c}\``), ''])
         out.wrote.push(f)
       }
       if (out.errors.length) {
         const f = path.join(outDir, `issue-draft-${day}.md`)
-        fs.writeFileSync(f, [`# 问题草稿 ${day}`, '', `> 生成 ${stamp}，从会话原始日志抽的报错行；人审过再进问题集。`, '', ...out.errors.map((e) => `- ${e}`), ''].join('\n'), 'utf8')
+        writeDraft(f, [`# 问题草稿 ${day}`, '', `> 生成 ${stamp}，从会话原始日志抽的报错行；人审过再进问题集。`, '', ...out.errors.map((e) => `- ${e}`), ''])
         out.wrote.push(f)
       }
     }
@@ -176,7 +180,9 @@ export function appendTracks({ commands = [], date, trackFile, now = Date.now() 
       `- 自动轨道·${head}（${day}，机器抽的，可直接照跑）：${list.map((x) => `\`${x}\``).join('　→　')}`)
     if (!lines.length) return 0
     const block = `\n<!-- AUTO-TRACKS:${day} BEGIN -->\n${lines.join('\n')}\n<!-- AUTO-TRACKS:${day} END -->\n`
-    const cur = fs.existsSync(trackFile) ? fs.readFileSync(trackFile, 'utf8') : ''
+    const cur0 = fs.existsSync(trackFile) ? fs.readFileSync(trackFile, 'utf8') : ''
+    // 运维页只留最新一天的自动区：旧日期的自动区清掉，别让同一批命令一天天堆上去
+    const cur = cur0.replace(/\n?<!-- AUTO-TRACKS:\d{4}-\d{2}-\d{2} BEGIN -->[\s\S]*?<!-- AUTO-TRACKS:\d{4}-\d{2}-\d{2} END -->\n?/g, '\n')
     const marker = `<!-- AUTO-TRACKS:${day} BEGIN -->`
     let next
     if (cur.includes(marker)) {
@@ -200,12 +206,17 @@ export function appendIssues({ errors = [], date, issueFile, now = Date.now() } 
     const block = `\n<!-- AUTO-ISSUES:${day} BEGIN -->\n## 自动错题 ${day}（机器从报错行抽的，等人工归并）\n\n${uniq.map((e) => `- ${e}`).join('\n')}\n<!-- AUTO-ISSUES:${day} END -->\n`
     const cur = fs.existsSync(issueFile) ? fs.readFileSync(issueFile, 'utf8') : ''
     const marker = `<!-- AUTO-ISSUES:${day} BEGIN -->`
-    let next
-    if (cur.includes(marker)) {
-      next = cur.replace(new RegExp(`\\n?${marker}[\\s\\S]*?<!-- AUTO-ISSUES:${day} END -->\\n?`), block)
-    } else {
-      next = `${cur.trimEnd()}\n${block}`
+    let next = cur.includes(marker)
+      ? cur.replace(new RegExp(`\\n?${marker}[\\s\\S]*?<!-- AUTO-ISSUES:${day} END -->\\n?`), block)
+      : `${cur.trimEnd()}\n${block}`
+    // 自动错题只留最近 4 天，早了的不再堆在问题集里（先写再裁，条数才卡得住）
+    const days = [...new Set([...next.matchAll(/<!-- AUTO-ISSUES:(\d{4}-\d{2}-\d{2}) BEGIN -->/g)].map((m) => m[1]))].sort()
+    const keepDays = days.slice(-4)
+    for (const d of days) {
+      if (keepDays.includes(d)) continue
+      next = next.replace(new RegExp(`\\n?<!-- AUTO-ISSUES:${d} BEGIN -->[\\s\\S]*?<!-- AUTO-ISSUES:${d} END -->\\n?`), '\n')
     }
+    next = next.replace(/\n{3,}/g, '\n\n')
     fs.writeFileSync(issueFile, next, 'utf8')
     return uniq.length
   } catch {
@@ -244,12 +255,12 @@ export function distillDay({ dir, outDir, date, now = Date.now() } = {}) {
       fs.mkdirSync(outDir, { recursive: true })
       if (acc.commands.length) {
         const f = path.join(outDir, `track-draft-${day}.md`)
-        fs.writeFileSync(f, [`# 轨道草稿 ${day}`, '', `> 生成 ${stamp}，本地规则抽的，人审过再进运维页固定轨道。`, '', '## 跑过的命令', '', ...acc.commands.map((c) => `- \`${c}\``), ''].join('\n'), 'utf8')
+        writeDraft(f, [`# 轨道草稿 ${day}`, '', `> 生成 ${stamp}，本地规则抽的，人审过再进运维页固定轨道。`, '', '## 跑过的命令', '', ...acc.commands.map((c) => `- \`${c}\``), ''])
         out.wrote.push(f)
       }
       if (acc.errors.length) {
         const f = path.join(outDir, `issue-draft-${day}.md`)
-        fs.writeFileSync(f, [`# 问题草稿 ${day}`, '', `> 生成 ${stamp}，本地规则抽的报错行，人审过再进问题集。`, '', ...acc.errors.map((e) => `- ${e}`), ''].join('\n'), 'utf8')
+        writeDraft(f, [`# 问题草稿 ${day}`, '', `> 生成 ${stamp}，本地规则抽的报错行，人审过再进问题集。`, '', ...acc.errors.map((e) => `- ${e}`), ''])
         out.wrote.push(f)
       }
     }
@@ -309,12 +320,12 @@ export function distillSessions({ sessionsDir, outDir, sinceMs = 24 * 3600 * 100
       const stamp = new Date(now).toISOString()
       if (out.commands.length) {
         const f = path.join(outDir, `track-draft-${day}.md`)
-        fs.writeFileSync(f, [`# 轨道草稿 ${day}`, '', `> 从会话原始日志抽的（${out.files} 个会话），${stamp}，人审过再进运维页固定轨道。`, '', '## 跑过的命令', '', ...out.commands.map((c) => `- \`${c}\``), ''].join('\n'), 'utf8')
+        writeDraft(f, [`# 轨道草稿 ${day}`, '', `> 从会话原始日志抽的（${out.files} 个会话），${stamp}，人审过再进运维页固定轨道。`, '', '## 跑过的命令', '', ...out.commands.map((c) => `- \`${c}\``), ''])
         out.wrote.push(f)
       }
       if (out.errors.length) {
         const f = path.join(outDir, `issue-draft-${day}.md`)
-        fs.writeFileSync(f, [`# 问题草稿 ${day}`, '', `> 从会话原始日志抽的报错行，${stamp}，人审过再进问题集。`, '', ...out.errors.map((e) => `- ${e}`), ''].join('\n'), 'utf8')
+        writeDraft(f, [`# 问题草稿 ${day}`, '', `> 从会话原始日志抽的报错行，${stamp}，人审过再进问题集。`, '', ...out.errors.map((e) => `- ${e}`), ''])
         out.wrote.push(f)
       }
     }
@@ -379,12 +390,12 @@ export function distillSessionsRun({ sessionsDir, outDir, days = 2, now = Date.n
       fs.mkdirSync(outDir, { recursive: true })
       if (out.commands.length) {
         const f = path.join(outDir, `track-draft-${day}.md`)
-        fs.writeFileSync(f, [`# 轨道草稿 ${day}`, '', `> 生成 ${stamp}，从会话原始日志抽的，人审过再进运维页固定轨道。`, '', '## 跑过的命令', '', ...out.commands.map((c) => `- \`${c}\``), ''].join('\n'), 'utf8')
+        writeDraft(f, [`# 轨道草稿 ${day}`, '', `> 生成 ${stamp}，从会话原始日志抽的，人审过再进运维页固定轨道。`, '', '## 跑过的命令', '', ...out.commands.map((c) => `- \`${c}\``), ''])
         out.wrote.push(f)
       }
       if (out.errors.length) {
         const f = path.join(outDir, `issue-draft-${day}.md`)
-        fs.writeFileSync(f, [`# 问题草稿 ${day}`, '', `> 生成 ${stamp}，从会话原始日志抽的报错行，人审过再进问题集。`, '', ...out.errors.map((e) => `- ${e}`), ''].join('\n'), 'utf8')
+        writeDraft(f, [`# 问题草稿 ${day}`, '', `> 生成 ${stamp}，从会话原始日志抽的报错行，人审过再进问题集。`, '', ...out.errors.map((e) => `- ${e}`), ''])
         out.wrote.push(f)
       }
     }
@@ -394,14 +405,24 @@ export function distillSessionsRun({ sessionsDir, outDir, days = 2, now = Date.n
   return out
 }
 
+// 2026-12-07：轨道草稿/问题草稿默认不写（跟提炼 v2 重叠）；要写把配置 writeDrafts 设 true。
+// 正文清理、归档、裁剪不经过这里，照旧。
+let DRAFTS_ENABLED = false
+function writeDraft(f, lines) {
+  if (!DRAFTS_ENABLED) return ''
+  fs.writeFileSync(f, lines.join('\n'), 'utf8')
+  return f
+}
+
 /** 挂定时器：每 24 小时跑一次「昨天」的提炼 */
 export function installDailyDistill(ctx, cfg = {}) {
   const stateFile = cfg.stateFile || ''
+  DRAFTS_ENABLED = cfg.writeDrafts === true
   const run = () => {
     try {
       const today = new Date().toISOString().slice(0, 10)
       if (stateFile && fs.existsSync(stateFile)) {
-        try { if (JSON.parse(fs.readFileSync(stateFile, 'utf8')).lastDay === today) return null } catch {}
+        try { if (JSON.parse(fs.readFileSync(stateFile, 'utf8')).lastDay === today) return null } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/distill.mjs", e) }
       }
       let r = { kept: 0, dropped: 0, commands: [], errors: [], wrote: [] }
       if (cfg.sessionsRoot) {
@@ -411,7 +432,7 @@ export function installDailyDistill(ctx, cfg = {}) {
       }
       // dropped 里只有聊天，命令和报错得从 sessions 原始日志抽
       if (cfg.sessionsDir) {
-        try { r.sessions = distillSessions({ sessionsDir: cfg.sessionsDir, outDir: cfg.outDir }) } catch {}
+        try { r.sessions = distillSessions({ sessionsDir: cfg.sessionsDir, outDir: cfg.outDir }) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/distill.mjs", e) }
       }
       // 全自动：命令直接进运维页固定轨道区，报错直接进问题集自动错题区（2026-12-01 master 定）
       const cmds = r.commands || r.sessions?.commands || []
@@ -419,7 +440,7 @@ export function installDailyDistill(ctx, cfg = {}) {
       if (cfg.trackFile) r.tracksAdded = appendTracks({ commands: cmds, trackFile: cfg.trackFile })
       if (cfg.issueFile) r.issuesAdded = appendIssues({ errors: errs, issueFile: cfg.issueFile })
       if (stateFile && !r.error) {
-        try { fs.mkdirSync(path.dirname(stateFile), { recursive: true }); fs.writeFileSync(stateFile, JSON.stringify({ lastDay: today, at: new Date().toISOString(), kept: r.kept, dropped: r.dropped })) } catch {}
+        try { fs.mkdirSync(path.dirname(stateFile), { recursive: true }); fs.writeFileSync(stateFile, JSON.stringify({ lastDay: today, at: new Date().toISOString(), kept: r.kept, dropped: r.dropped })) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/distill.mjs", e) }
       }
       return r
     } catch { return null }

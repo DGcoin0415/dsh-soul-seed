@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-slim-context — 会话面板宿主半边
  *
@@ -18,6 +22,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { decodeZstdFrames } from './meter.mjs'
 import { calibration } from './accuracy.mjs'
+import { searchDropped } from './archive-search.mjs'
 
 export const PANEL_DEFAULTS = {
   charsPerToken: 1.6,
@@ -151,7 +156,7 @@ export function findSessionFileBySuffix(sessionsRoot, suffix) {
       const file = path.join(gdir, s.name, 'session.v4.jsonl.zstd')
       try {
         if (fs.statSync(file).isFile()) return file
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/panel.mjs", e) }
     }
   }
   return ''
@@ -165,7 +170,7 @@ export function extractUsages(jsonlText) {
     try {
       const o = JSON.parse(line)
       if (o && o.type === 'assistant/message' && o.data && o.data.usage) out.push(o.data.usage)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/panel.mjs", e) }
   }
   return out
 }
@@ -200,7 +205,7 @@ export function latestSessionFile(sessionsRoot) {
           bestMtime = st.mtimeMs
           best = file
         }
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/panel.mjs", e) }
     }
   }
   return best || ''
@@ -374,7 +379,7 @@ function sendJson(res, status, payload) {
   try {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
     res.end(JSON.stringify(payload))
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/panel.mjs", e) }
 }
 
 /**
@@ -397,7 +402,7 @@ export function installPanel(ctx, cfg = {}) {
       try {
         const u = new URL(String((req && req.url) || '/'), 'http://127.0.0.1')
         want = u.searchParams.get('session') || ''
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/panel.mjs", e) }
       sendJson(res, 200, collectStats(cfg, want))
     } catch (error) {
       sendJson(res, 500, { ok: false, error: String(error && error.message ? error.message : error) })
@@ -413,10 +418,10 @@ export function installPanel(ctx, cfg = {}) {
           const reg = () => web.register({ kind: 'exact', path: panel.route, handler })
           if (typeof webCtx.effect === 'function') webCtx.effect(reg, 'slim-context: panel stats')
           else reg()
-        } catch {}
+        } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/panel.mjs", e) }
       })
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/panel.mjs", e) }
   // 原文恢复工具
   try {
     if (typeof ctx.inject === 'function') {
@@ -457,10 +462,45 @@ export function installPanel(ctx, cfg = {}) {
             },
           }
           c.effect(() => tools.register(definition), 'slim-context: slim_retrieve tool')
-        } catch {}
+
+          // 全文回查（2026-12-05 master 定）：按关键词在归档里找，不用先知道 seq
+          const searchDef = {
+            name: 'slim_search',
+            description: '按关键词在 slim-context 归档（dropped-*.jsonl / .zst）里全文检索被裁掉的原文，返回命中片段、seq 和文件名；找到后再用 slim_retrieve 取全文。',
+            parameters: {
+              type: 'object',
+              properties: {
+                query: { type: 'string', description: '要找的关键词（大小写不敏感）' },
+                limit: { type: 'number', description: '最多返回几条，默认 5，最多 20' },
+              },
+              required: ['query'],
+              additionalProperties: false,
+            },
+            output: {
+              schema: { type: 'object', additionalProperties: true },
+              render: (_args, value) => [{
+                type: 'text',
+                text: String((value && (value.text || value.error)) || ''),
+              }],
+            },
+            execute: async (args) => {
+              const q = String((args && args.query) || '').trim()
+              if (!q) return { ok: false, error: 'query 不能为空', text: 'query 不能为空' }
+              try {
+                const r = searchDropped({ dir: cfg.archiveDir || '', query: q, limit: Number(args && args.limit) || 5 })
+                if (!r.hits.length) return { ok: true, text: `没找到「${q}」：扫了 ${r.scanned} 条归档。`, hits: [] }
+                const lines = r.hits.map((h, i) => `${i + 1}. [${h.file} seq ${h.seq}${Number.isFinite(h.score) ? ` 分 ${h.score}` : ''}] ${h.snippet}`)
+                return { ok: true, hits: r.hits, text: `找到 ${r.hits.length} 条（扫了 ${r.scanned} 条归档）：\n${lines.join('\n')}` }
+              } catch (error) {
+                return { ok: false, error: String(error && error.message ? error.message : error), text: '检索出错：' + String(error && error.message ? error.message : error) }
+              }
+            },
+          }
+          c.effect(() => tools.register(searchDef), 'slim-context: slim_search tool')
+        } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/panel.mjs", e) }
       })
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/panel.mjs", e) }
   return panel
 }
 

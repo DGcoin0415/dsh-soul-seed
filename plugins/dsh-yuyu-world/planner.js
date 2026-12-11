@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../_shared/silent.mjs'
+
 /**
  * dsh-yuyu-world / planner.js — 当日自动排日程（纯本地，不调模型）
  *
@@ -81,10 +85,10 @@ export const DEFAULT_PLANNER_CONFIG = {
   // 空档填「跑外卖 / 打零工」的上限
   maxFillers: 3,
   fillers: [
-    // windows：只有落在这个时段里才排（分钟）。跑外卖只在上下午两个饭点贴单（2026-12-01 master 定）。
-    // 2026-12-04 master 定：prefer 不再写死地名（那都是从现实猜的），一律按 world_now 现场认
-    { id: 'delivery', text: '跑外卖', durationMin: 50, prefer: '', windows: [[660, 810], [1020, 1230]] },
-    { id: 'part-time', text: '打零工', durationMin: 60, prefer: '' },
+    // windows：只有落在这个时段里才排（分钟）。
+    // 2026-12-09 master 定：零工排最后，空档只填外卖（原来这里还塞「打零工」，把零工排到外卖前面了）。
+    // 窗口照实际贴单时间：早餐店 06:00–10:30、午饭 11:00–13:30、晚饭到夜宵 17:00–23:30（渔火 19:00–23:30）。
+    { id: 'delivery', text: '跑外卖', durationMin: 50, prefer: '', windows: [[360, 630], [660, 810], [1020, 1410]] },
   ],
 }
 
@@ -162,6 +166,8 @@ export function normalizeTask(raw, index = 0, cfg = DEFAULT_PLANNER_CONFIG) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const text = String(raw.text == null ? raw.title == null ? '' : raw.title : raw.text).replace(/\s+/g, ' ').trim()
   if (!text) return null
+  // 2026-12-09 修：tasks.json 里的开发/规则条目也不排（跟 任务.md 同一套判据）
+  if (isDevTask(text)) return null
   const place = String(raw.place == null ? '' : raw.place).trim()
   const area = String(raw.area == null ? '' : raw.area).trim() || guessArea(`${place} ${text}`)
   return {
@@ -232,7 +238,14 @@ export function parseTaskMarkdown(md, todayKey, cfg = DEFAULT_PLANNER_CONFIG) {
     const todayUtc = Date.UTC(ty, tmo - 1, td)
     const lines = text.split(/\r?\n/)
     let n = 0
+    let inPausedSection = false // 2026-12-09 修：## 暂停 下面的条目不排（MC 米萨城这种「先不管」的也在里面）
     for (const line of lines) {
+      const head = /^\s*#{2,3}\s*(.+)$/.exec(line)
+      if (head) {
+        inPausedSection = /暂停/.test(head[1])
+        continue
+      }
+      if (inPausedSection) continue
       const m = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line)
       if (!m) continue
       let body = m[1].trim()
@@ -264,6 +277,24 @@ export function parseTaskMarkdown(md, todayKey, cfg = DEFAULT_PLANNER_CONFIG) {
       } else if (/昨天|前天|逾期|过期/.test(body)) {
         dayKind = 'overdue'
       }
+      // 2026-12-09 修：撤掉/作废/不用了的条目不排
+      if (/撤掉|撤了|作废|取消了|不用管|别管了/.test(body)) {
+        out.skipped = out.skipped || []
+        out.skipped.push({ text: body.slice(0, 60), reason: '已撤/作废，不排' })
+        continue
+      }
+      // 2026-12-09 修：暂停区的条目不排（〔暂停〕/暂停/暂且不动）
+      if (/^〔?暂停|^暂停[:：]|先不动|暂不排/.test(body)) {
+        out.skipped = out.skipped || []
+        out.skipped.push({ text: body.slice(0, 60), reason: '暂停条目，不排' })
+        continue
+      }
+      // 2026-12-09 修：开发/规则类条目不进游戏日程（它们不是「去哪做什么」的活）
+      if (isDevTask(body)) {
+        out.skipped = out.skipped || []
+        out.skipped.push({ text: body.slice(0, 60), reason: '开发/规则条目，不按游戏活排' })
+        continue
+      }
       const place = extractPlace(body)
       const area = guessArea(`${place} ${body}`)
       const priority = dayKind === 'overdue' ? 1 : dayKind === 'today' ? 2 : 3
@@ -289,14 +320,51 @@ export function parseTaskMarkdown(md, todayKey, cfg = DEFAULT_PLANNER_CONFIG) {
 }
 
 /** 尽量从一句话里抽出地点名。 */
+// 2026-12-09 修（假地名）：只认台账里真有的地点名。开发条目的正文里出现「医院/理发/网吧」
+// 这种词，以前会被当成地名排进日程（12-08 排出「去医院」，今天 09:22 又提醒「打车 7 分钟 30 贝」）。
+let __knownPlaces = null
+function knownPlaces() {
+  if (__knownPlaces) return __knownPlaces
+  const s = new Set()
+  const add = (v) => { if (v && v.name) s.add(String(v.name)) }
+  try { for (const v of Object.values(JSON.parse(fs.readFileSync(path.join(os.homedir(), '.dsh', 'yuyu', 'place-ids.json'), 'utf8')) || {})) add(v) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/planner.js", e) }
+  try {
+    const db = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.dsh', 'yuyu', 'state', 'place-actions.json'), 'utf8'))
+    for (const v of Object.values((db && db.nearby) || {})) add(v)
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/planner.js", e) }
+  __knownPlaces = s
+  return s
+}
+function isKnownPlace(name) {
+  const known = knownPlaces()
+  const n = String(name || '').trim()
+  if (!n) return false
+  if (!known.size) return true // 台账还没有，别一刀切
+  // 2026-12-09 修（窄判据）：原来用双向子串匹配，搜「北坡」会同时命中
+  // 「北坡菜园」和「北坡包子铺」，派活可能落错地方。改成先精确、再唯一前缀。
+  for (const k of known) if (k === n) return true
+  const prefixed = [...known].filter((k) => k.startsWith(n) || n.startsWith(k))
+  return prefixed.length === 1
+}
 export function extractPlace(text) {
   const s = String(text || '')
   const at = /@([^\s，,。；;、]{2,20})/.exec(s)
-  if (at) return at[1]
+  if (at && isKnownPlace(at[1])) return at[1]
   const verb = /(?:去|到|在|往)\s*([\u4e00-\u9fa5A-Za-z0-9]{2,12}?)(?=[问看买吃拿找办取送学做练逛聊剪修换寄交报]|$|，|,|。|；|;|、)/.exec(s)
-  if (verb) return verb[1].trim()
-  const named = /(?:车行|修车铺|图书馆|菜地|医院|超市|商场|夜市|食堂|码头|海边|公园|健身房|理发店|药房|银行|邮局|公司|网吧|电影院|咖啡|饭店|小卖部)/.exec(s)
-  return named ? named[0] : ''
+  if (verb) {
+    // 「去北坡菜园浇水」这种，把尾巴上的动作词剥掉再认（2026-12-09）
+    const cand = verb[1].replace(/(浇水|除草|捉虫|施肥|收菜|卖菜|吃饭|买菜|上班|打工|钓鱼|看书|挑水|播种|盖膜)$/u, '').trim()
+    if (cand && isKnownPlace(cand)) return cand
+  }
+  const named = /(?:车行|修车铺|图书馆|菜地|超市|商场|夜市|食堂|码头|海边|公园|健身房|理发店|药房|银行|邮局|公司|网吧|电影院|咖啡|饭店|小卖部)/.exec(s)
+  if (named && isKnownPlace(named[0])) return named[0]
+  return ''
+}
+
+/** 开发/规则类条目：不按游戏里的活排（2026-12-09 修）。 */
+export function isDevTask(text) {
+  const s = String(text || '')
+  return /插件|代码|执行器|接口|自测|重构|规则|任务\.md|任务表|\.mjs\b|\.js\b|\.md\b|lib[\\/]|grep|因果|注入|轨道|planner|wake-|world_|判据|字段|脚本|sql|api|mock|dsh-|根页|细则|接续|审批|配置|部署|编译/u.test(s)
 }
 
 // ------------------------------------------------------------------ 营业时间 / 路程抽取
@@ -705,7 +773,7 @@ export function atomicWrite(file, value) {
   } finally {
     try {
       if (fs.existsSync(temp)) fs.unlinkSync(temp)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/planner.js", e) }
   }
 }
 
@@ -774,6 +842,21 @@ export async function planToday({ callTool = null, nowMs = Date.now(), force = f
   const key = makePlanKey({ dateKey: todayKey, tasksMtimeMs: loaded.mtimeMs, tasksText: `${loaded.source}:${loaded.text}`, config: cfg })
 
   const existing = readJsonSafe(paths.todayPlan, null)
+  // 2026-12-10 master 定（排程闸）：计划归会话——插件只读，不覆盖会话锁定的当天计划。
+  // 会话在 plan.json 里写 "locked": true 表示「这天按我定的跑」；插件想改只能往 wake.news 写建议，
+  // 由会话下一拍拍板。硬点闹钟（起床/睡觉）、班活、限时急事不在此列，仍可直接触发。
+  if (!force && existing && existing.date === todayKey && existing.locked === true) {
+    try {
+      const wakeFile = path.join(paths.dir, 'wake.json')
+      const wake = readJsonSafe(wakeFile, {})
+      if (!Array.isArray(wake.news)) wake.news = []
+      const advice = '建议：任务表变了，今天的计划要不要重排？（计划是会话定的，插件不覆盖）'
+      if (!wake.news.some((x) => String(x || '').includes('计划要不要重排'))) wake.news.push(advice)
+      atomicWrite(wakeFile, wake)
+    } catch (e) { log(`planner：写建议失败（${e?.message || e}）`) }
+    log('planner：今天的计划是会话定的（locked），插件不覆盖，只记建议')
+    return { ok: true, skipped: 'locked-by-session', plan: existing, planText: existing.planText || buildPlanText(existing), key }
+  }
   if (!force && existing && existing.date === todayKey && existing.key === key && Array.isArray(existing.items)) {
     return { ok: true, cached: true, plan: existing, planText: existing.planText || buildPlanText(existing), key }
   }

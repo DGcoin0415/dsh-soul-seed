@@ -1,0 +1,34 @@
+{
+  "name": "dsh-guards",
+  "version": "0.1.0",
+  "private": true,
+  "description": "三道闸：指代（带「上次/之前/那个」先捞原话）、例行状态（照 schedule.json/wake.json 念）、定时校验（HH:MM / every N）。防止凭记忆答话、报状态、拼时间。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "Guards",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-guards",
+    "deepseek-harness"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

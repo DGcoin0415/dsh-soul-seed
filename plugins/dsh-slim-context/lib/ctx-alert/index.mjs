@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../../_shared/silent.mjs'
+
 /**
  * dsh-slim-context · 上下文占用告警（原 dsh-ctx-alert，2026-12-03 并入）
  * 真实占用（tokenMeter/会话文件）、压缩轮次、阈值分级推送；跟 slim-context 自己的 meter
@@ -81,8 +85,8 @@ export function registerCtxAlert(ctx = {}) {
     appendLog(P.log, `探针：工作区 ${workspace}，状态 ${P.state}，写入正常`)
   } catch (e) {
     const msg = `探针失败：${e?.message || e}（工作区 ${workspace}，状态 ${P.state}）`
-    try { appendLog(P.log, msg) } catch {}
-    try { fs.writeFileSync(path.join(os.tmpdir(), 'dsh-ctx-alert-probe-error.log'), msg + '\n', 'utf8') } catch {}
+    try { appendLog(P.log, msg) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
+    try { fs.writeFileSync(path.join(os.tmpdir(), 'dsh-ctx-alert-probe-error.log'), msg + '\n', 'utf8') } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
   }
 
 
@@ -96,7 +100,7 @@ export function registerCtxAlert(ctx = {}) {
         cfg = loadConfig(workspace)
         cfg._sessionsRoot = P.sessionsRoot
         cfgAt = Date.now()
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
     }
     return cfg
   }
@@ -106,9 +110,9 @@ export function registerCtxAlert(ctx = {}) {
     ctx.inject(['agents'], (c) => {
       try {
         agentsRef = c.get('agents') || null
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
     })
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
 
   const engine = createEngine({
     P,
@@ -129,7 +133,7 @@ export function registerCtxAlert(ctx = {}) {
   function warn(msg) {
     try {
       ctx.logger?.warn?.(`dsh-ctx-alert: ${msg}`)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
   }
 
   /** 算一次并交给引擎；返回引擎结果（selftest / 调试可以 await）。 */
@@ -235,7 +239,7 @@ export function registerCtxAlert(ctx = {}) {
         outputTokens: Number(u.completionTokens ?? u.outputTokens ?? 0),
         reason: 'round',
       })
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
 
     // 按小时累计：一小时内这会话一共花多少（跨轮累加，跨小时清零）
     let hour = costHour.get(sid)
@@ -250,7 +254,7 @@ export function registerCtxAlert(ctx = {}) {
       const samples = Array.isArray(rec?.samples) ? rec.samples : []
       const s = samples[samples.length - 1]
       pct = s && s.pct != null ? s.pct : (rec?.pct ?? null)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
 
     const picked = pickMainRounds(arr, cc)
     if (picked.reverted && picked.note && now - lastRevertLogAt > 3_600_000) {
@@ -283,7 +287,7 @@ export function registerCtxAlert(ctx = {}) {
         costHealth.lastAlertCny = costHealth.avgCny
         costHealth.lastAlertLevel = costHealth.level
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
     // 按小时这道闸（2026-11-30 master 定）：一小时累计没到线先不报，只记内部状态。
     // capHour = 0 时关掉这道闸，退回原来按轮报。
     const capHour = Number(cc.hourlyCapCny) || 0
@@ -291,7 +295,7 @@ export function registerCtxAlert(ctx = {}) {
     const hourSum = hourRec?.sum || 0
     const hourOk = capHour <= 0 || hourSum >= capHour
     if (v.alert && !hourOk) {
-      try { appendLog(P.log, `费用到线但按小时还没到（本小时 ${fmtCny(hourSum)} / 线 ${fmtCny(capHour)}），不推`) } catch {}
+      try { appendLog(P.log, `费用到线但按小时还没到（本小时 ${fmtCny(hourSum)} / 线 ${fmtCny(capHour)}），不推`) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
     }
     // 2026-12-03 master 定：成本警告删掉，只记账不推送。想看告警把 costAlert.push 设成 true。
     if (v.alert && hourOk && cc.push === true) {
@@ -318,7 +322,7 @@ export function registerCtxAlert(ctx = {}) {
               title: `最近 ${v.sampled} 轮平均 ${fmtCny(v.avgCny)}/轮`,
               source: `ctx-alert:${sid}`,
             })
-          } catch {}
+          } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
         })()
       }
     }
@@ -338,7 +342,7 @@ export function registerCtxAlert(ctx = {}) {
           chain: v.chain,
         }, null, 2), 'utf8')
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
   }
 
   // ---------------------------------------------------------------- 每轮
@@ -388,7 +392,7 @@ export function registerCtxAlert(ctx = {}) {
               let session = null
               try {
                 session = sessions.get(id)
-              } catch {}
+              } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
               if (session) void evaluate(session, undefined)
             }
           } finally {
@@ -454,7 +458,7 @@ export function registerCtxAlert(ctx = {}) {
           try {
             const state = readState(P.state)
             ids = Object.keys(state.sessions || {})
-          } catch {}
+          } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
           try {
             if (!ids.length && typeof sessions.list === 'function') {
               const list = sessions.list()
@@ -462,16 +466,16 @@ export function registerCtxAlert(ctx = {}) {
                 .map((s) => String(s?.id || ''))
                 .filter(Boolean)
             }
-          } catch {}
+          } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
           for (const id of ids.slice(0, 12)) {
             let session = null
             try {
               session = sessions.get(id)
-            } catch {}
+            } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
             if (!session) continue
             try {
               if (session?.updatedAt && now - Number(session.updatedAt) > 6 * 3600_000) continue
-            } catch {}
+            } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/index.mjs", e) }
             void evaluate(session, undefined)
           }
         } catch (e) {

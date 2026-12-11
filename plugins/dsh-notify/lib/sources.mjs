@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-notify · 来源
  *
@@ -22,7 +26,7 @@ export function readFwKey(envFiles = []) {
       const m = /(?:^|\n)\s*FW_KEY\s*=\s*(.+?)\s*(?:\r?\n|$)/.exec(text)
       const val = m ? m[1].trim().replace(/^["']|["']$/g, '') : ''
       if (val) return val
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/sources.mjs", e) }
   }
   return ''
 }
@@ -82,7 +86,7 @@ export function drainInbox(outbox) {
     try {
       fs.mkdirSync(done, { recursive: true })
       fs.renameSync(file, path.join(done, name))
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/sources.mjs", e) }
     if (!text) continue
     out.push({
       key: `inbox:${name}`,

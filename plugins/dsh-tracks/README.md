@@ -33,6 +33,21 @@
 - 轨道文件沿用 `DSH_TRACK_FILE` → 配置 `trackFile` → 工作区 `shared/资料/运维.md`。
 - 读不到 / 小节为空 / 没有「- 」行：静默跳过，只记 `state/dsh-tracks.log`，不注入空标题、不抛。
 
+## 跑前查轨道（2026-12-10 master 定）
+
+「做以前做过的事，先看轨道」——不靠记性，拦在命令发出去之前。
+
+挂 `tools/pre-execute`：shell 命令（bash / pwsh / shell / exec）进来时，先拿命令文本比对全部轨道，命中就 `deny`，把那条轨道全文当 model-facing reason 交回模型。
+
+- **指纹**：轨道正文里出现的脚本/命令文件名（`xxx.ps1`/`.cmd`/`.bat`/`.mjs`/`.js`/`.sh`/`.py`/`.exe`，取 basename）+ 轨道名本身。
+- **各功能各轨道（2026-12-10 master 定）**：建倒排索引 `脚本名 → 轨道`，命令里出现哪个文件名就直接查表，不遍历全部轨道；文件没变（mtime+size）就复用索引，不重读。同一个脚本名横跨多条轨道时，只归「正文里它出现位置最靠前」的那条——那是这条轨道的主命令，跨功能不互相抢。
+- **通用工具不当判据**：`GENERIC_FP` 里的运行时/检查工具（`node.exe`、`python.exe`、`explorer.exe`、`index.js`、`check-loaded.mjs`、`bom-check.mjs` 等）不参与匹配，否则天天误拦。
+- **只拦一次**：同一会话、同一条轨道，看过就放行（`guardSeen`）。
+- **不拦的**：只读命令（`Get-Content`/`grep` 等）、本来就在查轨道的命令（`运维.md`、`track show`）、非 shell 工具。
+- 开关：配置 `guardBeforeRun: false` 关掉；命中会往 `state/dsh-tracks.log` 记一行。
+
+判据靠的是「脚本名」，所以新补轨道时把实际要跑的命令写进正文，才拦得住。
+
 ## 兜底
 
 - 主流程全包 `try/catch`：出错只记 `<workspace>/state/dsh-tracks.log`，返回 `{ok:false}`，不把宿主搞崩。

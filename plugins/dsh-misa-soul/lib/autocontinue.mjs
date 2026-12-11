@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 自动续跑（从 dsh-auto-continue 0.4.7 搬过来，按咱自己的规矩收紧）。
  *
@@ -46,7 +50,7 @@ export function readAutoContinueConfig() {
 function log(line) {
   try {
     fsx.appendFileSync(LOG_PATH, new Date().toISOString() + ' ' + line + '\n')
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/autocontinue.mjs", e) }
 }
 
 function continueMessage(text) {
@@ -126,7 +130,7 @@ export function startAutoContinue(ctx) {
     c.effect(() => () => {
       try {
         dispose?.()
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/autocontinue.mjs", e) }
       for (const s of state.values()) if (s?.timer) clearTimeout(s.timer)
       state.clear()
     }, 'dsh-misa-soul: auto continue')

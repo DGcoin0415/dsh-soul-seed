@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 子代理起止台账 + 中断检查（master 2026-11-29 定）。
  *
@@ -27,6 +31,9 @@ export const LEDGER_DEFAULTS = Object.freeze({
 export const REASON_TYPES = Object.freeze(['loop', 'error', 'timeout', 'unknown'])
 
 const MINUTE = 60_000
+// 通知内容去重（2026-12-10 加）：同一条内容 6 小时内只发一次
+const NOTICE_SEEN = new Map()
+const NOTICE_DEDUPE_MS = 6 * 60 * MINUTE
 
 /** 台账默认路径；可用环境变量 DSH_AGENT_WATCH_LEDGER 覆盖。 */
 export function defaultLedgerPath() {
@@ -233,8 +240,22 @@ export function createLedger({
   async function announce(record) {
     if (!cfg.notify || record.notifiedAt) return false
     let sent = false
+    let text = ''
     try {
-      const text = buildNotice(record, cfg)
+      text = buildNotice(record, cfg)
+      // 2026-12-10 修：同一条内容（数字归一化后）6 小时内只发一次，防止同一件事连发好几遍
+      const key = String(text).replace(/\d+/g, '#')
+      const seenAt = NOTICE_SEEN.get(key)
+      if (seenAt && now() - seenAt < NOTICE_DEDUPE_MS) {
+        record.notifiedAt = iso(now())
+        append(record)
+        return false
+      }
+      NOTICE_SEEN.set(key, now())
+      if (NOTICE_SEEN.size > 500) {
+        const oldest = NOTICE_SEEN.keys().next().value
+        NOTICE_SEEN.delete(oldest)
+      }
       sent = (await notify(record, text)) !== false
     } catch (error) {
       lastError = error?.message ?? String(error)
@@ -381,7 +402,7 @@ export function createLedger({
               const { recordEvent } = await import('../../../lib/causal-client.mjs')
               const what = type === 'loop' ? '循环' : type === 'timeout' ? '超时没结束' : '失联'
               await recordEvent({ kind: 'watch.kill', title: `子代理${what}「${record.name || record.id}」`, source: `agent-watch:${record.id || ''}` })
-            } catch {}
+            } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-agent-watch/lib/ledger.mjs", e) }
           })()
           await announce(record)
         }

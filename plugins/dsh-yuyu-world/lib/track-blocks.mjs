@@ -8,6 +8,7 @@
  * 数据：~/.dsh/yuyu/track-blocks.json（不存在就用内置默认，不报错）
  */
 import fs from 'node:fs'
+import { DELIVERY_WINDOW_TEXT } from './delivery-window.mjs'
 
 const EAT_NEXT = ['work', 'delivery', 'fish', 'home']
 export const DEFAULT_BLOCKS = [
@@ -16,11 +17,12 @@ export const DEFAULT_BLOCKS = [
   { id: 'eat-hongtang', kind: 'eat', label: '红汤记', place: '', action: '', window: '10:00-21:00', optional: true, priority: 3, note: '米粉，饭点窗口', next: EAT_NEXT },
   { id: 'eat-fengling', kind: 'eat', label: '榕下米粉', place: '', action: '', window: '06:30-21:00', optional: true, priority: 3, note: '早饭/午饭都行', next: EAT_NEXT },
   { id: 'eat-bbq', kind: 'eat', label: '渔火烧烤', place: '', action: '', window: '17:00-02:00', optional: true, priority: 2, note: '晚上开得晚', next: EAT_NEXT },
+  { id: 'order-check', kind: 'order-check', label: '饭点看外卖单', place: '', action: '', window: '06:00-10:30,11:00-13:30,17:00-23:30', optional: false, priority: 5, note: '八家贴单店挨着看，有单就接；吃不吃看饿不饿', next: ['delivery', 'eat', 'work', 'fish'] },
   { id: 'garden', kind: 'garden', label: '菜地打理', place: '', action: '', window: '08:00-10:00', optional: true, priority: 3, note: '缺水浇水 / 有草除草 / 有虫捉虫 / 熟了收' },
   { id: 'recycle', kind: 'sell', label: '卖废品', place: '', action: '', window: '08:00-18:00', optional: true, priority: 2, note: '攒够废品顺路卖' },
-  { id: 'seafood', kind: 'sell', label: '卖鱼', place: '', action: '', window: '10:00-22:00', optional: true, priority: 2, note: 'profile 里有鲜鱼才去' },
+  { id: 'seafood', kind: 'sell', label: '卖鱼', place: '', action: '', window: '11:00-21:30', optional: true, priority: 2, note: 'profile 里有鲜鱼才去（海排档 11:00 才开）' },
   { id: 'work', kind: 'work', label: '打工', place: '', action: '', window: '09:00-21:00', optional: true, priority: 2, note: '零工，按贝/小时挑店' },
-  { id: 'delivery', kind: 'delivery', label: '送外卖', place: '', action: '', window: '11:00-13:00,17:00-19:00,22:00-01:00', optional: true, priority: 3, note: '饭点窗口、没满 6 单先跑' },
+  { id: 'delivery', kind: 'delivery', label: '送外卖', place: '', action: '', window: DELIVERY_WINDOW_TEXT, optional: true, priority: 3, note: '饭点窗口、没满 6 单先跑' },
   { id: 'fish', kind: 'fish', label: '钓鱼', place: '', action: '', window: '05:00-22:00', optional: true, priority: 1, note: '水边挂竿，一天最多 20 竿' },
   { id: 'lottery', kind: 'fun', label: '彩票站抄价', place: '', action: '', window: '10:00-21:00', optional: true, priority: 1, note: '路过抄价，买不买看心情' },
   { id: 'flea', kind: 'fun', label: '旧货市集', place: '', action: '', window: '18:00-23:00', optional: true, priority: 1, note: '逛旧货 / 租摊卖东西' },
@@ -87,15 +89,33 @@ export function loadBlocks(file) {
 /**
  * 拼今天的站：只留时段内的、没做过的；顺序按 优先级高 → 窗口结束早 → 原顺序。
  * 返回的每项带 why，说明为什么排它。
+ *
+ * 2026-12-09 加 context：车况会改顺序——
+ *   charging=true（车在充电/在修）时，fish 降到最后、work 提到前面。
+ *   起因：13:31 车在修车铺充电，轨道却按写死的 priority 把钓鱼排第一，
+ *   人饿着被拉到海堤站了一小时。priority 是数据，车况是现场，现场压过数据。
  */
-export function composeBlocks(blocks, { nowMin, doneToday = [] } = {}) {
+export function composeBlocks(blocks, { nowMin, doneToday = [], context = null } = {}) {
+  const ctx = context && typeof context === 'object' ? context : {}
+  const charging = ctx.charging === true
+  // 2026-12-09 加：这一趟去看过、确认没单 → 看单/外卖让位给零工（Y57 是「有单时优先」，不是全天优先）
+  const noOrderNow = ctx.noOrderNow === true
   const done = new Set((Array.isArray(doneToday) ? doneToday : []).map(String))
   const list = (Array.isArray(blocks) ? blocks : [])
     .filter((b) => b && b.id && b.enabled !== false && !done.has(String(b.id)) && inWindow(b, nowMin))
     .map((b, i) => {
       const wins = parseWindows(b.window)
       const end = wins.length ? Math.max(...wins.map((w) => w.end)) : 24 * 60
-      return { ...b, _i: i, _end: end }
+      // 现场修正：车骑不了时，钓鱼（要车去海边）不占先，零工（就近）往上提
+      let prio = Number(b.priority) || 0
+      const kind = String(b.kind || b.id)
+      if (charging) {
+        if (kind === 'fish') prio = Math.min(prio, -1)
+        else if (kind === 'work') prio = Math.max(prio, 5)
+      }
+      // 2026-12-09：确认没单时，看单/送单降到零工之下（否则零工永远排不上）
+      if (noOrderNow && (kind === 'delivery' || kind === 'order-check')) prio = Math.min(prio, 1)
+      return { ...b, priority: prio, _i: i, _end: end }
     })
     .sort((a, b) => {
       if (b.priority !== a.priority) return b.priority - a.priority
@@ -110,10 +130,20 @@ export function composeBlocks(blocks, { nowMin, doneToday = [] } = {}) {
           b.window ? `时段 ${b.window}` : '不限时段',
           `优先级 ${b.priority}`,
           b.optional ? '可选' : '必去',
-        ].join(' · '),
+          charging && /fish|work/.test(String(b.kind || '')) ? '（车骑不了，按车况调过）' : '',
+        ].filter(Boolean).join(' · '),
       }
     })
-  return list
+  // 2026-12-06 master 定：同一类只留一站——不然「食堂/小吃街/红汤记/榕下米粉」会排成三顿吃。
+  const seenKind = new Set()
+  const out = []
+  for (const b of list) {
+    const k = String(b.kind || b.id)
+    if (seenKind.has(k)) continue
+    seenKind.add(k)
+    out.push(b)
+  }
+  return out
 }
 
 /**

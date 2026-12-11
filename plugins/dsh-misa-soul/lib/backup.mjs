@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 灵魂备份：每天 03:30 把 ~/.dsh/im 压到 D:\AI\soul-backup，只留最新 7 份。
 //
 // 2026-11-29 master 定：从「定时任务起新会话让 agent 跑脚本」改成插件内计时器——
@@ -39,7 +43,7 @@ export function ensureBackupConfig(home = backupHome()) {
   try {
     fs.mkdirSync(home, { recursive: true })
     atomicWrite(file, { enabled: true, hour: DEFAULT_HOUR, minute: DEFAULT_MINUTE })
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/backup.mjs", e) }
   return file
 }
 
@@ -54,7 +58,7 @@ export function readBackupConfig(home = backupHome()) {
       if (Number.isInteger(h) && h >= 0 && h <= 23) cfg.hour = h
       if (Number.isInteger(m) && m >= 0 && m <= 59) cfg.minute = m
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/backup.mjs", e) }
   return cfg
 }
 
@@ -62,7 +66,7 @@ export function readBackupState(home = backupHome()) {
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(home, 'backup-state.json'), 'utf8'))
     if (raw && typeof raw === 'object') return raw
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/backup.mjs", e) }
   return {}
 }
 
@@ -70,7 +74,7 @@ function writeBackupState(home, value) {
   try {
     fs.mkdirSync(home, { recursive: true })
     atomicWrite(path.join(home, 'backup-state.json'), value)
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/backup.mjs", e) }
 }
 
 /**
@@ -154,7 +158,7 @@ export function runBackup({ script = backupScript(), log = () => {} } = {}) {
     guard = setTimeout(() => {
       try {
         child.kill()
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/backup.mjs", e) }
       log(`灵魂备份超时（${Math.round(RUN_TIMEOUT / 60000)} 分钟），已掐掉`)
       finish({ ok: false, archive: null, code: null, error: 'timeout' })
     }, RUN_TIMEOUT)

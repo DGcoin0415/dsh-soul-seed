@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../_shared/silent.mjs'
+
 /**
  * 工作区解析验证：模拟「cwd 不是 im」的会话，确认任务账 / 首轮 / 交接 / 闲置状态都落到
  * 这个会话自己的工作区，不读也不写 im。
@@ -45,7 +49,7 @@ function makeCtx() {
         get: (n) => services[n] ?? null,
         effect: (fn) => { const d = fn(); return () => { if (typeof d === 'function') d() } },
       }
-      try { cb(guard) } catch {}
+      try { cb(guard) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/_verify-workspace.mjs", e) }
     },
   }
   return { ctx, sections }
@@ -115,5 +119,5 @@ const idleIm = idle._workspaceStateFor(sessionNoCwd)
 eq('没有 cwd 时闲置 state 才回退 im', idleIm.file, path.join(FALLBACK_WORKSPACE, 'state', 'idle-archive.json'))
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`)
-try { fs.rmSync(tmp, { recursive: true, force: true }) } catch {}
+try { fs.rmSync(tmp, { recursive: true, force: true }) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/_verify-workspace.mjs", e) }
 process.exit(fail ? 1 : 0)

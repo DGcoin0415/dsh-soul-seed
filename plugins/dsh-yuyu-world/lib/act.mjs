@@ -7,14 +7,27 @@
  */
 import { silent } from './silent.mjs'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { parsePlaces } from './decide.mjs'
+import { makePlaceHours } from './place-hours.mjs'
+import { shouldStartEating, eatOrGo } from './meal-urgent.mjs'
 import { pickOutfit, loadWardrobe } from './wardrobe.mjs'
 import { loadForecast, forecastIsStale } from './weather.mjs'
-import { shouldTreat, recordITreat, recordTheyTreat, getFish, touchFish } from './social-ledger.mjs'
-import { ensureBike } from './chain.mjs'
+import { shouldTreat, recordITreat, recordTheyTreat, getFish, touchFish, isTalkLine } from './social-ledger.mjs'
+// 2026-12-06 清理：取车统一走 index.js 的 world_go（travel-plan 判定），这里的 ensureBike 已不用，连 import 一起删。
 
 const DEFAULT_TTL = 10 * 60_000
+
+// 营业时间台账（2026-12-09 master 定）：挑吃饭地方先查这个，别只看一行字
+const PLACE_HOURS = makePlaceHours({
+  YUYU_DIR: path.join(os.homedir(), '.dsh', 'yuyu'),
+  log: () => {},
+})
+function nowMinBJ() {
+  const d = new Date(Date.now() + 8 * 3600e3)
+  return d.getUTCHours() * 60 + d.getUTCMinutes()
+}
 
 export function markDoing(wake, kind, now, ttl = DEFAULT_TTL) {
   wake.doing = { kind, at: now, until: now + ttl }
@@ -26,21 +39,43 @@ export function doingBusy(wake, now) {
   return now < d.until ? d : null
 }
 
-/** 从 world_find 结果里挑一家「现在开着的」，优先骑车 5 分钟内。 */
-export function pickOpenEatingPlace(findText) {
+/** 从 world_find 结果里挑一家「现在开着的」，优先骑车 5 分钟内。
+ *  2026-12-09 修（master：看窄了）：原来只认「营业到/24 小时」两句话，
+ *  看不出开没开就回落成「全部地点」，于是把人带去关门的店。现在：
+ *  ①先查营业时间台账（place-hours，world_find 行尾记下来的）；台账说没开 → 排除
+ *  ②行尾明确写「现在关着/还没开门/已打烊」→ 排除
+ *  ③台账说开着、或行尾写「营业到/全天」→ 候选
+ *  ④三样都没有（不知道开没开）→ 仍进候选，但排在「确定开着」的后面；全都没确定就返回 null，让调用方回家吃。
+ */
+export function pickOpenEatingPlace(findText, opts = {}) {
   const lines = String(findText || '').split(/\r?\n/)
   const places = parsePlaces(findText)
+  const hours = opts.hours || null
+  const nowMin = Number.isFinite(Number(opts.nowMin)) ? Number(opts.nowMin) : null
   const openLine = (id) => lines.find((l) => l.includes(id)) || ''
-  const isOpen = (id) => {
+  const stateOf = (id) => {
     const l = openLine(id)
-    if (/暂停营业|关着门/.test(l)) {
-      // 关着门的，看营业时间能不能覆盖此刻——覆盖不了才排除
-      return false
+    let h = null
+    try { if (hours && typeof hours.isOpen === 'function') h = hours.isOpen(id, nowMin) } catch {}
+    if (h === false) return 'closed'
+    if (h === true) return 'open'
+    if (!/到的时候[^。；;]*关着门|到了[^。；;]*关着门/.test(l) && /暂停营业|关着门|还没开门|已打烊/.test(l)) return 'closed'
+    if (/24 小时|全天/.test(l)) return 'open'
+    // 2026-12-09 修：行尾「营业到 10:30」原来一律当开着——14 点也把包子铺当候选，
+    // 结果挑了家早关门的。现在拿营业时间和现在比。
+    const closeM = l.match(/营业到\s*(\d{1,2}):(\d{2})/)
+    if (closeM) {
+      const close = Number(closeM[1]) * 60 + Number(closeM[2])
+      if (nowMin == null) return 'open'
+      // 营业到 02:00 这种跨零点的：只有凌晨那段算开着，别拿它套白天
+      return nowMin < close ? 'open' : 'closed'
     }
-    return /营业到|24 小时/.test(l)
+    if (/营业中|开门/.test(l)) return 'open'
+    return 'unknown'
   }
-  const opened = places.filter((p) => isOpen(p.id))
-  const list = opened.length ? opened : places
+  const opened = places.filter((p) => stateOf(p.id) === 'open')
+  const unknown = places.filter((p) => stateOf(p.id) === 'unknown')
+  const list = (opened.length ? opened : unknown).slice()
   return list.sort((a, b) => a.minutes - b.minutes)[0] || null
 }
 
@@ -50,7 +85,9 @@ export function pickOpenEatingPlace(findText) {
  */
 export function pickTransport(place, urgent = 1, wallet = null, ebikePct = null) {
   const list = Array.isArray(place?.transports) ? place.transports : []
-  if (!list.length) return { by: 'ebike' }
+  // 2026-12-09 修（扫同类）：拿不到交通信息时原来默认骑车，车在修/在充电就直接撞
+  // （世界回「顾师傅还在修车筐」）。走路永远走得通，不知道就给走路。
+  if (!list.length) return { by: 'walk' }
   const by = (k) => list.find((x) => x.by === k)
   const poor = Number.isFinite(wallet) && wallet < 100
   const ebike = by('ebike')
@@ -71,6 +108,20 @@ export function pickTransport(place, urgent = 1, wallet = null, ebikePct = null)
 }
 
 /**
+ * 从 world_now 里挑一个「现在就能吃的」动作（2026-12-09 提出成独立函数，auto-job 也要用）。
+ * 各店吃饭动作不都叫 eat-*：海鲜排档是 seafood-meal / bbq / soda。
+ * 药（eat-*-med）不算；真吃（40/20 分钟）排在只喝一口前面。
+ */
+export function pickEatAction(nowText) {
+  const menu = [...String(nowText || '').matchAll(/·\s*([^\n]+?)\s+([a-z][a-z0-9-]+)(?:\s|——|$)/g)]
+    .map((m) => ({ name: m[1].trim(), id: m[2] }))
+    .filter((m) => /^(吃|喝|点一份|点一桌|尝|来一份|来一碗)/.test(m.name) && !/med$|-med/.test(m.id) && !/药/.test(m.name))
+    .map((m) => ({ ...m, rank: /^喝|汽水|饮料|茶|咖啡/.test(m.name) ? 2 : /^尝/.test(m.name) ? 3 : 1 }))
+    .sort((a, b) => a.rank - b.rank)
+  return menu[0] || null
+}
+
+/**
  * 执行一条决策。返回执行说明；没执行返回 null。
  * deps: { callMcpTool, log, now }
  */
@@ -86,7 +137,22 @@ export async function actOnDecision(dec, deps = {}) {
     //    2026-12-05 修：原来只认「在做：吃|在做：喝」，碰上「在做：自己夹一碗麻辣烫」没挡住，
     //    15:19 插件自己又开 world_go 去榕下米粉，把人从饭桌上拽走（master 定）。
     const doingM = nowText.match(/在做：([^\n（(]+)/)
-    if (doingM && !/^(发呆|待着|闲着|等)/.test(doingM[1].trim())) return null
+    if (doingM && !/^(发呆|待着|闲着|等)/.test(doingM[1].trim())) {
+      // 2026-12-09 master 定（吃过饭动都动不了）：吃饭要看吃到哪一步，不能一概不动。
+      //   刚开始（吃了不到三成）→ 放行，该走就走（1/40 那种走了不亏）
+      //   快吃完（剩不到三成或 ≤5 分钟）→ 拦，吃完再说
+      //   中间 → 看急不急
+      const isMealDoing = /吃|喝|点一份|点一桌|尝|夹一碗/.test(doingM[1])
+      if (isMealDoing) {
+        const menuMin = Number((nowText.match(/——\s*\d+\s*贝，\s*(\d+)\s*分钟/) || [])[1]) || 20
+        const chk = eatOrGo({ nowText, totalMin: menuMin, urgent: dec?.decide?.urgent >= 2 ? '很急' : '一般' })
+        if (chk.wait) return null
+        // stop=true：别吃了，往下走去办急事
+        log(`吃饭让路：${chk.why}`)
+      } else {
+        return null
+      }
+    }
     // 2) 正在去饭馆的路上 → 等到达，不重新选店
     if (/你在：去[^\n]*的路上/.test(nowText)) return null
     // 3) 已经到店 → 直接点餐（world_do 菜单里的 eat- 项；药不算）
@@ -94,11 +160,25 @@ export async function actOnDecision(dec, deps = {}) {
     const placeName = placeMatch ? String(placeMatch[1]).trim() : ''
     const inShop = placeName && !/家|卧室|客厅|厨房|路上|车里/.test(placeName)
     if (inShop) {
-      const menu = [...nowText.matchAll(/·\s*([^\n]+?)\s+(eat-[a-z0-9-]+)/g)]
-        .filter((m) => !/药/.test(m[1]) && !/med/.test(m[2]))
-        .map((m) => ({ name: m[1].trim(), id: m[2] }))
-      if (menu.length) {
-        const pick = menu[0]
+      // 2026-12-09 修（人站在海鲜排档却走去 13 分钟外）：原来只认 eat- 开头的动作，
+      // 可各店的吃饭动作不都叫 eat-*——海鲜排档是「吃一顿海鲜 seafood-meal」「点一份烧烤 bbq」，
+      // 于是菜单判成空、转去「换下一家」。挑法收进 pickEatAction，auto-job 也用同一份。
+      const pick = pickEatAction(nowText)
+      if (pick) {
+        // 2026-12-09 master 定（提前知道就别吃）：这顿要吃的分钟数，和手上急事比一比。
+        // 手上带着外卖单、饭又吃不完，就别开这顿（开了一准被拉走，钱白花）。
+        try {
+          const mealMin = Number((String(pick.name || '').match(/——\s*\d+\s*贝，\s*(\d+)\s*分钟/) || [])[1])
+            || Number((nowText.match(new RegExp(pick.id + '[^\n]*?(\d+)\s*分钟')) || [])[1])
+            || 20
+          const onDeliv = /手上的外卖/.test(nowText)
+          const rush = /马上|急着|限时|快超时/.test(nowText)
+          const chk = shouldStartEating({ knownUrgent: onDeliv || rush, minutesToUrgent: onDeliv ? 20 : 30, mealMin })
+          if (!chk.eat) {
+            log(`先不吃：${chk.why}`)
+            return null
+          }
+        } catch {}
         try {
           await callMcpTool('world_do', { id: pick.id })
           return `点餐：${pick.name}（${placeName}）`
@@ -106,8 +186,21 @@ export async function actOnDecision(dec, deps = {}) {
           log(`点餐失败：${e?.message || e}`)
         }
       } else {
-        // 已经在店里但没有能吃的项：别再 world_go（会来回跑），等下一轮
-        log(`在 ${placeName}，菜单里没抓到能吃的，先不动`)
+        // 2026-12-08 master 定：店里没能吃的别干等——换下一家开着的；都没有就先回家吃。
+        log(`在 ${placeName}，菜单里没能吃的，换下一家`)
+        try {
+          const ft2 = String((await callMcpTool('world_find', { query: '吃饭' })) || '')
+          const next2 = pickOpenEatingPlace(ft2, { hours: PLACE_HOURS, nowMin: nowMinBJ() })
+          if (next2 && next2.id && String(next2.name || '') !== placeName) {
+            const t2 = pickTransport(next2, dec.decide?.urgent || 1, dec.wallet, dec.ebikePct)
+            await callMcpTool('world_go', { place: next2.id, by: t2?.by })
+            return `这家没吃的，换 ${next2.name}`
+          }
+        } catch (e2) { log(`换饭点失败：${e2?.message || e2}`) }
+        try {
+          await callMcpTool('world_go', { place: 'home', by: 'ebike' })
+          return '到处没吃的，先回家吃'
+        } catch (e3) { log(`回家吃失败：${e3?.message || e3}`) }
         return null
       }
     }
@@ -136,7 +229,9 @@ export async function actOnDecision(dec, deps = {}) {
       if (dec.atHome) {
         try {
           await callMcpTool('world_do', { id: 'hot-water' })
-          return '早上饿：在家弄点热的，8 点后再出门吃'
+          // 2026-12-08 master 定：说在家吃就得真吃——家里只有热水、没现成饭，
+          // 就别报「吃了」，明说只垫了口热的，8 点后还得正经吃一顿。
+          return '早上饿：家里只有热水，只垫了口，没正经吃；8 点后出门吃'
         } catch (e) {
           log(`早上在家弄吃的失败：${e?.message || e}`)
         }
@@ -151,10 +246,12 @@ export async function actOnDecision(dec, deps = {}) {
       return null
     }
     const findText = String((await callMcpTool('world_find', { query: '吃饭' })) || '')
-    const place = pickOpenEatingPlace(findText)
+    const place = pickOpenEatingPlace(findText, { hours: PLACE_HOURS, nowMin: nowMinBJ() })
     if (!place) {
-      log('自主执行：找不到开着的吃饭地方，只提醒')
-      return null
+      // 2026-12-08 master 定：找不到开着的别光提醒——先回家吃，别饿着干等。
+      log('自主执行：找不到开着的吃饭地方，先回家吃')
+      try { await callMcpTool('world_go', { place: 'home', by: 'ebike' }) } catch (e) { log(`回家吃失败：${e?.message || e}`) }
+      return '找不到开着的饭馆，先回家吃'
     }
     const t = pickTransport(place, dec.decide.urgent || 1, dec.wallet, dec.ebikePct)
     // 深夜不跑远：超过 10 分钟的路就不去了；已经在家就回去吃，不在家就先回家
@@ -174,11 +271,8 @@ export async function actOnDecision(dec, deps = {}) {
       }
     }
     try {
-      // 2026-12-05 出门链：要骑车就先把车找回来——车不在身边，先去停车点取车，别步行几十分钟
-      if (t.by === 'ebike') {
-        const got = await ensureBike({ callMcpTool, worldNow, log })
-        if (got) return got
-      }
+      // 2026-12-06 合并：取不取车统一由 index.js 的 world_go 走 travel-plan 判（10 分钟/省时间/电/充电），
+      // 这里不再自己调 ensureBike，避免两套取车逻辑打架。
       await callMcpTool('world_go', { place: place.id, by: t.by })
     } catch (e) {
       // 失败恢复：换另一种交通再试一次（骑车不行换打车/公交，打车不行换走路）
@@ -361,9 +455,40 @@ export async function actOnDecision(dec, deps = {}) {
       }
       const fish = (fr.match(/([\u4e00-\u9fa5A-Za-z0-9]{1,16}#\d{4})/) || [])[1]
       if (fish) {
+        // 2026-12-07 master 定：别人没跟咱说话，别主动搭话。
+        // 2026-12-08 修：原来只看「有没有提到名字」，world_now 里侧栏的旧消息也算「有人找」，
+        // 09:17 就对着雨婷主动发了一句。现在必须同时满足：行里带对方名字 + 有时间 +
+        // 时间是最近 90 分钟 + 是「找咱」的措辞。
+        const nowTxtS = String(worldNow || '')
+        const fishEsc = fish.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const bjS = new Date(Date.now() + 8 * 3600e3)
+        const nowMinS = bjS.getUTCHours() * 60 + bjS.getUTCMinutes()
+        let hasMsg = false
+        for (const line of nowTxtS.split('\n')) {
+          if (!new RegExp(fishEsc).test(line)) continue
+          const tm = line.match(/(\d{1,2}):(\d{2})/)
+          if (!tm) continue
+          const mm = Number(tm[1]) * 60 + Number(tm[2])
+          if (Math.abs(nowMinS - mm) > 90) continue
+          // 2026-12-09 修：判据收进 social-ledger 的 isTalkLine——原来这里自己写一套，
+          // 「和鱼鱼#8088说话」这种没空格的写法认不出（14:09 就没回）。
+          if (isTalkLine(line)) { hasMsg = true; break }
+        }
+        if (!hasMsg) {
+          log(`没人找 ${fish}，不主动打招呼`)
+          return null
+        }
         try { touchFish(imDir, fish) } catch (e) { silent('act', e) }
-        await callMcpTool('world_say', { fish, text: '你好呀，咱这会儿有点忙，晚点再聊哈' })
-        return `应人：回了 ${fish}`
+        // 2026-12-08 修：原来不管什么场合都回一句「你好呀，咱这会儿有点忙，晚点再聊哈」，
+        // 人家找咱、咱先说忙，读着别扭。改成跟 wake-tick 的应人同一口径：
+        // 真在干就说在干（在做饭、在读书），走路/发呆这种就不提，只说「在呢，咋啦？」
+        const doingTxt = ((nowTxtS.match(/在做：([^\n]+)/) || [])[1] || '').trim()
+          .replace(/（[^）]*）/g, '').slice(0, 10)
+        const sayTxt = doingTxt && !/走路|路上|骑车|发呆|闲着/.test(doingTxt)
+          ? `在${doingTxt}呢，咋啦？`
+          : '在呢，咋啦？'
+        await callMcpTool('world_say', { fish, text: sayTxt })
+        return `应人：回了 ${fish}（${sayTxt}）`
       }
     } catch (e) {
       log(`应人失败：${e?.message || e}`)
@@ -428,6 +553,11 @@ export async function actOnDecision(dec, deps = {}) {
   // 游戏规则（说明书 self 节）：衣服一套一套换，只能在家/酒店/试衣间/更衣室；雨衣在哪都能套；
   // 围巾/手套/帽子各一件、在哪都能戴摘，戴着的再填一次 id 就摘下，要带在身上。
   if (kind === 'clothes' && imDir) {
+    // 2026-12-07 master 定：到地方再看温度决定穿脱——半道上（在路上）不动，路上也戴不了摘不了。
+    if (/你在：去[^\n]*的路上/.test(String(worldNow || ''))) {
+      log('在路上，穿脱等到了再说')
+      return null
+    }
     const body = dec.body || ''
     // 「体感有点热」这种也认：含「热」且不是「正合适」
     const hot = /热/.test(body) && !/正合适/.test(body)

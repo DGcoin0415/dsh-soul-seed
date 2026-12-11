@@ -39,6 +39,8 @@ const files = [path.join(__dirname, 'index.js')]
 for (const f of fs.readdirSync(path.join(__dirname, 'lib')).filter((x) => x.endsWith('.mjs'))) files.push(path.join(__dirname, 'lib', f))
 
 const GLOBALS = new Set([
+  // 2026-12-09 加：import.meta.url 的 meta 不是变量
+  'meta',
   'console', 'JSON', 'Math', 'Object', 'Array', 'String', 'Number', 'Boolean', 'Symbol', 'BigInt', 'Date', 'RegExp',
   'Error', 'TypeError', 'RangeError', 'SyntaxError', 'Promise', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Proxy', 'Reflect',
   'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI',

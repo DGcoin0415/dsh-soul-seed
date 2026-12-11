@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-notify · 核心
  *
@@ -10,6 +14,7 @@
  * 投不进就进 pending，下一轮重试；重试用完就丢并记日志，绝不崩。
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { paths, loadConfig } from './config.mjs'
@@ -86,7 +91,7 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
     appendLog(P.log, line)
     try {
       logger?.(redact(line))
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/core.mjs", e) }
   }
 
   function readState() {
@@ -94,16 +99,33 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
   }
 
   function saveState(state) {
+    // 2026-12-09 修（同一条总结每 10 分钟重推一次）：源步骤和重试步骤各自 read-modify-write 整份状态，
+    // 谁后写谁赢——先读的旧快照会把刚成功的 key 从 sentKeys 里抹掉，又把已经清空的 pending 塞回来。
+    // 所以在写之前跟磁盘合并：sentKeys 取并集，pending 里 key 已在 sentKeys 的一律丢掉（不许复活）。
+    try {
+      const disk = normalizeState(readJson(P.state, {}))
+      const mergedSet = new Set([
+        ...(Array.isArray(disk.sentKeys) ? disk.sentKeys : []),
+        ...(Array.isArray(state.sentKeys) ? state.sentKeys : []),
+      ])
+      state = {
+        ...state,
+        sentKeys: [...mergedSet].slice(-500),
+        pending: (Array.isArray(state.pending) ? state.pending : []).filter(
+          (p) => p && p.key && !mergedSet.has(p.key),
+        ),
+      }
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/core.mjs", e) }
     // 原子写失败（Windows 上 rename 偶尔被占用）就直接覆盖写兜底，别让状态丢、别让同一条重复推
     for (let i = 0; i < 3; i++) {
       try {
         atomicWriteJson(P.state, state)
         return
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/core.mjs", e) }
     }
     try {
       fs.writeFileSync(P.state, JSON.stringify(state, null, 2), 'utf8')
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/core.mjs", e) }
   }
 
   function setAgents(service) {
@@ -115,12 +137,12 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
     try {
       const a = typeof agentsRef.get === 'function' ? agentsRef.get(id) : null
       if (a) return a
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/core.mjs", e) }
     try {
       const list = typeof agentsRef.list === 'function' ? agentsRef.list() : []
       const hit = (Array.isArray(list) ? list : []).find((a) => a && a.id === id)
       if (hit) return hit
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/core.mjs", e) }
     return null
   }
 
@@ -134,7 +156,7 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
       const ids = Object.keys(state.sessions).sort((a, b) => (state.sessions[b]?.at || 0) - (state.sessions[a]?.at || 0))
       for (const dead of ids.slice(12)) delete state.sessions[dead]
       saveState(state)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/core.mjs", e) }
   }
 
   function latestSession(state, withinMs = 6 * 3600_000) {
@@ -181,6 +203,26 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
   }
 
   /**
+   * 推送成功回流一条因果边（2026-12-06 master 定：推送不只写日志，也要能被联想翻到）。
+   * 写失败就算了，绝不因为记联想把推送搞挂。
+   */
+  function recordCausal(text, channel) {
+    try {
+      const dir = path.join(os.homedir(), '.dsh', 'memory-index')
+      fs.mkdirSync(dir, { recursive: true })
+      const row = {
+        id: 'e-push-' + crypto.randomBytes(4).toString('hex'),
+        ts: new Date().toISOString(),
+        cause: `推送成功（${channel}）`,
+        effect: String(text).slice(0, 200),
+        tags: ['推送', 'notify', String(channel || '')],
+        source: 'dsh-notify:push',
+      }
+      fs.appendFileSync(path.join(dir, 'causal.jsonl'), JSON.stringify(row) + '\n', 'utf8')
+    } catch { /* 记联想失败不影响推送 */ }
+  }
+
+  /**
    * 推一条。成功返回 {ok:true}；失败进 pending（不抛）。
    */
   async function push(event) {
@@ -204,6 +246,8 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
       state.stats.lastPushAt = Date.now()
       saveState(state)
       log(`已推送到${sent.channel}：${clip(text, 80)}`)
+      // 2026-12-06 master 定：推送成功也回流一条联想，别只留日志
+      recordCausal(text, sent.channel)
       return { ok: true, channel: sent.channel }
     } catch (e) {
       const reason = redact(e?.message || e)
@@ -317,6 +361,70 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
     return out
   }
 
+  /** 读今天还没精简的新闻草稿（没有就 null）。 */
+  function readNewsDraft() {
+    try {
+      const f = path.join(ws, 'state', 'news-draft.json')
+      const raw = JSON.parse(fs.readFileSync(f, 'utf8'))
+      if (!raw || !raw.text) return null
+      return raw
+    } catch {
+      return null
+    }
+  }
+
+  /** 喂给会话的草稿提示：只给素材，让模型挑人话。 */
+  function renderDraftPrompt(day, news) {
+    const list = Array.isArray(news.items) && news.items.length
+      ? news.items.map((it, i) => `${i + 1}. [${it.site}] ${it.title}
+   摘要：${it.summary || '（无）'}
+   链接：${it.link}`).join('\n')
+      : news.text
+    return [
+      `【今日新闻 · ${day}】素材到了，等你精简。`,
+      '',
+      '下面是脚本抓到的原始条目（标题/完整摘要/站点/链接；摘要多半是 RSS 模板话或导语，别照抄）：',
+      '',
+      list,
+      '',
+      '要求（2026-12-08 master 定）：',
+      '1. 从里面挑 3–5 条要闻 + 3 条 AI/科技，去掉广告、导语套话、半句话。',
+      '2. 每条一行：`• 标题｜一句人话说清发生了什么（15–30 字，你得自己看懂再写，不许复述导语）｜站名`。',
+      '3. 正文不放链接（链接在 state/last-news.json）。',
+      '4. 写好后调 `notify action=news_final`，把整段正文放进 text 传进来；咱会自动补「今天接着干的」和「插件体检」两节再推给 master。',
+      '5. 素材实在没料就调 `notify action=news_final` 传一句「今天没看到值得说的」，别硬凑。',
+    ].join('\n')
+  }
+
+  /** 把精简好的正文推出去（补附录、去重、记状态）。 */
+  async function pushNewsFinal(text, sessionIdHint) {
+    const cfg = loadConfig(ws)
+    const body = await appendDigest(String(text || '').trim(), cfg, log)
+    if (!body) return { ok: false, reason: '正文是空的' }
+    const state = readState()
+    let sessionId = String(sessionIdHint || '').trim()
+    if (!sessionId && cfg.newsChannel !== 'wechat') {
+      sessionId = String(cfg.fallbackSession || '').trim() || latestSession(state)
+    }
+    let r = await push({ source: 'news', text: body, sessionId, maxChars: cfg.newsMaxChars })
+    if (!r.ok && sessionId && r.reason && r.reason.includes('不在')) {
+      r = await push({ source: 'news', text: body, sessionId: '', maxChars: cfg.newsMaxChars })
+    }
+    if (r.ok) {
+      const fresh = readState()
+      fresh.lastNewsDay = bjDay(Date.now())
+      fresh.lastNewsAt = Date.now()
+      fresh.newsFinalAt = Date.now()
+      saveState(fresh)
+      // 推完就把草稿清掉，免得第二天又被人当成新素材
+      try { fs.unlinkSync(path.join(ws, 'state', 'news-draft.json')) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/core.mjs", e) }
+      log(`今日新闻已推（模型精简版）：${r.channel}`)
+    } else {
+      log(`今日新闻（精简版）没推出去：${r.reason}`)
+    }
+    return r
+  }
+
   /** 该推新闻就推，返回一句状态；不推返回 ''。 */
   async function maybePushNews(cfg, state) {
     const now = Date.now()
@@ -332,6 +440,37 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
       log(`今日新闻没拉到内容：${news.errors.join('；') || '源全挂'}`)
       return ''
     }
+    // 2026-12-08 master 定：原文先送进会话给咱看，咱精简成「每行一句人话」再推；
+    // 脚本只当抓取器，不再直接把人话推出去（推出来就是 RSS 导语切片）。
+    if (cfg.newsDraft) {
+      const draftFile = path.join(ws, 'state', 'news-draft.json')
+      try {
+        fs.mkdirSync(path.dirname(draftFile), { recursive: true })
+        fs.writeFileSync(
+          draftFile,
+          JSON.stringify({ day, at: Date.now(), text: news.text, links: news.links || [] }, null, 2),
+          'utf8',
+        )
+      } catch (e) {
+        log(`新闻草稿落盘失败：${redact(e?.message || e)}`)
+      }
+      const sid = String(cfg.fallbackSession || '').trim() || latestSession(state)
+      const agent = sid ? resolveAgent(sid) : null
+      if (!agent || typeof agent.followup !== 'function') {
+        log('今日新闻：没有可投的会话，这次不生成草稿（下次 tick 再试）')
+        return ''
+      }
+      agent.followup(sessionMessage(renderDraftPrompt(day, news)))
+      const fresh = readState()
+      fresh.lastNewsDay = day
+      fresh.lastNewsAt = now
+      fresh.newsDraftDay = day
+      fresh.newsDraftAt = now
+      saveState(fresh)
+      log(`今日新闻：草稿已送进会话（要闻 ${news.general} 条、AI ${news.ai} 条），等精简后推送`)
+      return 'news:draft'
+    }
+
     // 推回原会话：newsChannel=session 就投最近活跃会话，投不进再兜底微信
     let sessionId = ''
     if (cfg.newsChannel !== 'wechat') {
@@ -454,7 +593,7 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
                 const title = syncLines.length > 1 ? `【鱼的世界·同步】${syncLines.length} 条` : '【鱼的世界·同步】'
                 agent.followup(sessionMessage(`${title}\n${head}${more}`))
               }
-            } catch {}
+            } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/core.mjs", e) }
           }
         } catch (e) {
           log(`拉鱼世界通知失败：${redact(e?.message || e)}`)
@@ -564,6 +703,8 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
     stop: () => stop(),
     status,
     setAgents,
+    pushNewsFinal,
+    readNewsDraft,
     noteSession,
     readState,
     maybePushNews,

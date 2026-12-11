@@ -7,6 +7,7 @@
 // 挂一个 systemPrompt section 把清单给模型。拿不到会话就安静返回空串。
 import { extractAsks, renderAsks, renderManner, pickMemories, findTruncated, renderIntegrity, detectReversal, extractTodos, renderTodos } from './ask.mjs'
 import { recordHeartbeat } from '../../_shared/inject-heartbeat.mjs'
+import { isYuyuWakeSession } from '../../_shared/yuyu-session.mjs'
 
 
 const ENABLED = String(process.env.DSH_ASK_WARDEN || '').toLowerCase() !== 'off'
@@ -161,6 +162,8 @@ export function installAskWarden(ctx, cfg = {}) {
               try {
                 recordHeartbeat('ask-warden', context?.agent?.session?.id)
                 const session = context?.agent?.session
+                // 2026-12-07 master 定：鱼世界会话不注问点清单
+                if (isYuyuWakeSession(session)) return ''
                 const text = latestUnansweredUserText(session)
                 const asks = text ? extractAsks(text) : []
                 const todos = text ? extractTodos(text) : []

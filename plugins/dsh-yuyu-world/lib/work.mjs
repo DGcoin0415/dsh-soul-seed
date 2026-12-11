@@ -9,7 +9,9 @@ export function classifyWorkEvent(text) {
   if (/班上来活了|task-\d+/.test(t)) return 'task'
   if (/上班了|上工了|开始上班/.test(t)) return 'shift-start'
   if (/下班了|收工了|班次结束/.test(t)) return 'shift-end'
-  if (/接到单|接单成功|订单到手|来单了/.test(t)) return 'order'
+  // 接单（2026-12-06 放宽）：回执写法不一定是「接到单」——「接下了 xx 的单」「你接了这单」都算，
+  // 不然 deliveryCount 不动，额度永远显示还有 6 单（今天 wake.json 就是 deliveryCount=0、deliveryDone=2）。
+  if (/接到单|接单成功|订单到手|来单了|接下[了着]?|接了.{0,6}单|接到.{0,4}单|单已接/.test(t)) return 'order'
   if (/送到|送达|交付|交给客人/.test(t)) return 'delivery-done'
   return null
 }

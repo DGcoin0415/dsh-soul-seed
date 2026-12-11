@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-notify · 每日新闻
  *
@@ -210,7 +214,7 @@ async function loadAi() {
           ai: true,
         })
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/news.mjs", e) }
   }
   // 2) Hacker News 近 5 天关于 DeepSeek / AI 的帖子（按时间倒序，别拿老热门）
   for (const q of ['DeepSeek', 'DeepSeek Harness', 'AI model', 'LLM']) {
@@ -230,7 +234,7 @@ async function loadAi() {
           ai: true,
         })
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/news.mjs", e) }
   }
   return rows
 }
@@ -306,7 +310,16 @@ export async function buildDailyNews({ day, maxGeneral = 5, maxAi = 5, budget = 
       /* 存不下不影响推送 */
     }
   }
+  // 2026-12-08：草稿要「能看懂的素材」，不是 22 字切片——把条目原样带出去
+  const items = [...general, ...ai].map((r) => ({
+    title: textOf(r.title || ''),
+    summary: clip(textOf(r.summary || ''), 160),
+    site: siteOf(r),
+    link: r.link || '',
+  }))
+
   return {
+    items,
     text: rendered.text,
     general: rendered.generalCount,
     ai: rendered.aiCount,

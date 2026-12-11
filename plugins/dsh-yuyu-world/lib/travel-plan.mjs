@@ -58,10 +58,19 @@ export function pickBestTravel({
   deadlineMin = DEFAULT_DEADLINE_MIN,
   wallet = null,
   bike = {},
+  bikeWhere = '',
   fetch = null,
+  fetchLegMinutes = null,
   chargePerMinPct = null,
+  tired = false,
+  urgent = false,
 } = {}) {
   const dropped = []
+  // 2026-12-08 master 定（行程留缓冲）：判断「来不来得及」一律多留几分钟——
+  // 卡着点上路，路上稍有耽搁就超时（昨晚炒饭那单拖成一个多小时就是这么来的）。
+  // 外卖这种有硬时限的收紧到 5 分钟：留 10 分钟太保守，会白丢能赶上的单。
+  const BUFFER_MIN = 5
+  if (Number.isFinite(Number(deadlineMin))) deadlineMin = Number(deadlineMin) - BUFFER_MIN
   const list = (Array.isArray(options) ? options : []).filter(
     (o) => o && typeof o.by === 'string' && Number.isFinite(Number(o.minutes)),
   )
@@ -69,8 +78,16 @@ export function pickBestTravel({
 
   const bikeHere = bike.here === true
   const bikePct = Number.isFinite(bike.battery) ? Number(bike.battery) : null
-  const bikeUsable = bikeHere && !bike.charging && (bikePct === null || bikePct >= BIKE_MIN_PCT)
   const rideOpt = list.find((o) => o.by === 'ebike')
+  // 2026-12-07 master 定：不按固定 40% 卡，看「电够不够这一趟 + 回程」——极限状态也要留：
+  // 跑完这趟剩下的电，得够骑回家、或者够骑到最近的充电点，到了充电点再按充电守则插上。
+  // 估算 1% 约骑 2 分钟；拿不到回程时间就按同一趟程保守算（一来一回）。
+  const rideMin = rideOpt ? Number(rideOpt.minutes) : 0
+  const backMin = rideMin
+  const needMin = rideMin + backMin
+  const enoughForThisRun = bikePct != null && rideMin > 0 && bikePct >= 10 && needMin <= (bikePct - 10) * 2
+  const chargingBlock = bike.charging && !enoughForThisRun
+  const bikeUsable = bikeHere && !chargingBlock && (bikePct === null || bikePct >= BIKE_MIN_PCT)
 
   const alive = []
   const push = (c, why) => alive.push({ ...c, why })
@@ -95,7 +112,7 @@ export function pickBestTravel({
   }
 
   // D) 车不在身边：走去取车再骑（拿得到分钟才算）
-  if (!bikeHere && fetch && Number.isFinite(Number(fetch.legMinutes)) && Number.isFinite(Number(fetch.rideMinutes))) {
+  if (!bikeHere && fetch && fetch.legMinutes != null && fetch.rideMinutes != null && Number.isFinite(Number(fetch.legMinutes)) && Number.isFinite(Number(fetch.rideMinutes))) {
     const bat = Number.isFinite(fetch.battery) ? Number(fetch.battery) : bikePct
     const total = Number(fetch.legMinutes) + Number(fetch.rideMinutes)
     if (bat != null && bat < BIKE_MIN_PCT) dropped.push(`取车再骑：车只剩 ${bat}% 电`)
@@ -105,11 +122,32 @@ export function pickBestTravel({
     dropped.push('车不在身边，且拿不到「去取车 + 骑过去」的分钟，不猜')
   }
 
+  // 2026-12-06 master 定：走到车那儿不超过 10 分钟 → 优先回去取车（别打车、别硬走路）
+  // 2026-12-07 修：fetchLegMinutes 为 null 时 Number(null)=0 会被当成「0 分钟」，误判成「先去取车」再补 ebike（10:13 去家就是这么失败的）——必须先判非空。
+  if (!bikeHere && String(bikeWhere || '').trim() && fetchLegMinutes != null && Number.isFinite(Number(fetchLegMinutes)) && Number(fetchLegMinutes) <= 10) {
+    return {
+      by: 'ebike',
+      needFetch: true,
+      fetchPlace: bikeWhere,
+      minutes: Number(fetchLegMinutes) + Number((fetch && fetch.rideMinutes) || 0),
+      cost: 0,
+      why: `车停在${bikeWhere}，走过去只要 ${fetchLegMinutes} 分钟（不超 10 分钟）：先取车再骑过去，不打车`,
+      dropped,
+    }
+  }
+
   // A) 直接走
+  // 2026-12-06 master 定：车停在别处、还骑得上，就先回去取车——别打车（打车只留给没车、或有死线且取车来不及）
+  const bikeElsewhere = !bikeHere && String(bikeWhere || '').trim() !== ''
+  const hasNonTaxi = list.some((o) => o.by !== 'taxi')
   for (const o of list) {
     const min = Number(o.minutes)
     const cost = Number(o.cost) || 0
     if (o.by === 'ebike' && !bikeUsable) continue // 上面的 B 已处理
+    if (o.by === 'taxi' && bikeElsewhere && hasNonTaxi) {
+      dropped.push(`车停在${bikeWhere}：先回去取车再骑，不打车`)
+      continue
+    }
     if (nowMin + min > deadlineMin) {
       dropped.push(`${o.by} ${min} 分：赶不上 ${hm(deadlineMin)} 前`)
       continue
@@ -124,11 +162,13 @@ export function pickBestTravel({
   if (!alive.length) {
     return { by: null, minutes: 0, cost: 0, why: '所有走法都来不及或不让走', dropped }
   }
-  // 2026-12-05 master 定：能源有限，优先级 = 电动车 > 公交/地铁 > 走路 > 打车（打车是累到不行或有死线才用）。
-  // 同一档里再按分钟、再按花钱排。
-  const RANK = { ebike: 0, bus: 1, subway: 1, walk: 2, taxi: 3 }
+  // 2026-12-06 master 定（交通优先级）：电动车 > 公交/地铁 > 走路 > 打车；
+  // 很累、或者赶不及的时候，打车直接升到第二（排在电动车后面，公交走路都退一格）。
+  const RANK = tired || urgent
+    ? { ebike: 0, taxi: 1, bus: 2, subway: 2, walk: 3 }
+    : { ebike: 0, bus: 1, subway: 1, walk: 2, taxi: 3 }
   const rank = (o) => (RANK[o.by] == null ? 2 : RANK[o.by])
   alive.sort((a, b) => rank(a) - rank(b) || a.minutes - b.minutes || a.cost - b.cost)
   const best = alive[0]
-  return { ...best, why: best.why || `按优先级选：${best.by}，${best.minutes} 分钟、${best.cost} 贝`, dropped }
+  return { ...best, why: best.why || `按优先级选：${best.by}，${best.minutes} 分钟、${best.cost} 贝${tired ? '（累了，打车升第二）' : urgent ? '（赶时间，打车升第二）' : ''}`, dropped }
 }

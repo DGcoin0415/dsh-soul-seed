@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../_shared/silent.mjs'
+
 /**
  * dsh-slim-context — 上下文管家（裁剪 / 真实占用 / 交接 / 首轮注入 / 告警）
  *
@@ -21,6 +25,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { isYuyuWakeSession } from '../_shared/yuyu-session.mjs'
 import { DEFAULTS as PLAN_DEFAULTS, planTrim, buildPlaceholder, dropFileName, isPlaceholder, classify, messageChars } from './lib/plan.mjs'
 import { TRIM_DEFAULTS, installTrim, makePlaceholderMessage } from './lib/trim.mjs'
 import { installSafeAppend } from './lib/safe-append.mjs'
@@ -136,6 +141,8 @@ export function resolveConfig(config = {}) {
     idleStateFile: has('idleStateFile'),
   }
   cfg.enabled = cfg.enabled !== false
+  // 2026-12-07：每日提炼的轨道/问题草稿默认不写（与提炼 v2 重叠）；要写配 writeDrafts: true
+  cfg.writeDrafts = cfg.writeDrafts === true
   for (const key of TOGGLES) {
     cfg[key] = ON_BY_DEFAULT.has(key) ? cfg[key] !== false : cfg[key] === true
   }
@@ -205,7 +212,7 @@ export function health(config = {}) {
  */
 export function apply(ctx = {}, config = {}) {
   // 上下文占用告警（2026-12-03 由 dsh-ctx-alert 并入）
-  try { registerCtxAlert(ctx) } catch {}
+  try { registerCtxAlert(ctx) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/index.js", e) }
   const cfg = resolveConfig(config)
   const modules = {}
 
@@ -263,11 +270,11 @@ export function apply(ctx = {}, config = {}) {
               const line = `- ${day} · 今天开始写交接（此前累计 ${total - 1} 次）；原文在 shared\\交接\\<会话id>.md${tail}\n`
               fs.appendFileSync(memoryPage, line, 'utf8')
             }
-          } catch {}
+          } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/index.js", e) }
           return out
         }
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/index.js", e) }
     modules.handoff = handoff
   }
 
@@ -372,9 +379,12 @@ export function apply(ctx = {}, config = {}) {
               text: (context) => {
                 try {
                   const sid = String(context?.agent?.session?.id ?? '')
-                  recordHeartbeat('slim-context', sid)
                   if (!sid) return ''
-                  return buildFingerprintCard(cfg.workspace, sid, { maxChars: cfg.fingerprintMaxChars })
+                  // 2026-12-07 master 定：鱼世界会话不注指纹卡
+                  if (isYuyuWakeSession(context?.agent?.session)) return ''
+                  const __card = buildFingerprintCard(cfg.workspace, sid, { maxChars: cfg.fingerprintMaxChars })
+                  recordHeartbeat('slim-context', sid, String(__card || '').length)
+                  return __card
                 } catch {
                   return ''
                 }
@@ -399,7 +409,7 @@ export function apply(ctx = {}, config = {}) {
 
   // 原文归档瘦身（2026-12-01 master 定）：落盘只留聊天，超过 7 天的 dropped-*.jsonl 自动压成 .zst
   void import('./lib/archive.mjs')
-    .then(({ compressOldDropped }) => { try { compressOldDropped(cfg.archiveDir, { days: 7 }) } catch {} })
+    .then(({ compressOldDropped }) => { try { compressOldDropped(cfg.archiveDir, { days: 7 }) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/index.js", e) } })
     .catch(() => {})
 
   // 每日提炼（2026-12-01 master 定）：攒满一天的归档 → 抽成轨道草稿/问题草稿，原文只留聊天
@@ -411,12 +421,14 @@ export function apply(ctx = {}, config = {}) {
             droppedDir: cfg.archiveDir,
             sessionsRoot: path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'sessions'),
             outDir: path.join(cfg.workspace, 'shared', 'tracks-drafts'),
+            // 2026-12-07：轨道草稿/问题草稿默认不写（与提炼 v2 重叠）；配 writeDrafts: true 才写
+            writeDrafts: cfg.writeDrafts === true,
             // 全自动：命令进运维页固定轨道，报错进问题集（2026-12-01 master 定）
             trackFile: path.join(cfg.workspace, 'shared', '资料', '运维.md'),
             issueFile: path.join(cfg.workspace, '问题集.md'),
             stateFile: path.join(path.dirname(cfg.stateFile || path.join(cfg.workspace, 'state', 'x')), 'distill.json'),
           })
-        } catch {}
+        } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/index.js", e) }
       })
       .catch(() => {})
   }

@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 鱼世界 · 排程唤醒（今天排的活 → 唤醒到点项 / 社交提示）2026-12-03 从 index.js 拆出
  * 依赖排程模块和唤醒读写，由 index.js 注入。
@@ -44,7 +48,7 @@ export function makePlannerWake({
         const b = Number(it?.endMin)
         if (Number.isFinite(a) && Number.isFinite(b) && nowMin >= a && nowMin < b) return it
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/planner-wake.mjs", e) }
     return null
   }
   

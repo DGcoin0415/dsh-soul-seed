@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * lib/memguard.mjs —— 记忆页守卫生（2026-11-30 master 定）
  *
@@ -106,7 +110,7 @@ export function installMemGuard(ctx, cfg = {}) {
 
   const log = (line) => {
     if (!logFile) return
-    try { fs.appendFileSync(logFile, `${new Date().toISOString()} [memguard] ${line}\n`, 'utf8') } catch {}
+    try { fs.appendFileSync(logFile, `${new Date().toISOString()} [memguard] ${line}\n`, 'utf8') } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/memguard.mjs", e) }
   }
 
   const tick = () => {
@@ -148,7 +152,7 @@ export function installMemGuard(ctx, cfg = {}) {
 
   return {
     tick,
-    stop: () => { try { if (timer) clearInterval(timer) } catch {} },
+    stop: () => { try { if (timer) clearInterval(timer) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/memguard.mjs", e) } },
     health: () => ({ ok: state.errors === 0, lastRunAt: state.lastRunAt, lastReport: state.lastReport, errors: state.errors }),
   }
 }

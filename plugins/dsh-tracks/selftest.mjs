@@ -23,6 +23,18 @@ function check(name, fn) {
   }
 }
 
+// 异步用例（pre-execute 钩子是 Promise）单独走这个，调用处要 await
+async function checkAsync(name, fn) {
+  try {
+    await fn()
+    results.push({ name, ok: true })
+    console.log(`PASS ${name}`)
+  } catch (err) {
+    results.push({ name, ok: false, error: String((err && err.stack) || err) })
+    console.log(`FAIL ${name}\n  ${String((err && err.message) || err)}`)
+  }
+}
+
 const FAKE = `# 运维与细节
 
 ## 固定轨道（2026-11-06，站点式）
@@ -213,6 +225,65 @@ check('run()：统一入口按 action 分发，未知 action 不抛', () => {
   assert.equal(r.ok, true, r.error)
   const bad = tracks.run({ action: 'nope' })
   assert.equal(bad.ok, false)
+})
+
+// ---------- 跑前查轨道（2026-12-10） ----------
+check('跑前查轨道：指纹里有脚本名和轨道名', () => {
+  const item = { name: '重启 DSH', text: '跑 fanshen.ps1 → 先起 keepalive' }
+  const fps = tracks.guardFingerprints(item)
+  assert.ok(fps.includes('fanshen.ps1'), `要有 fanshen.ps1，实际 ${fps.join(',')}`)
+  assert.ok(fps.includes('重启 dsh'), '要有轨道名')
+})
+
+check('跑前查轨道：命中命令能匹配到轨道', () => {
+  const hit = tracks.matchTrack('powershell -File C:\\x\\fanshen.ps1')
+  assert.ok(hit, 'fanshen.ps1 应该命中')
+  assert.equal(hit.name, '重启 DSH')
+})
+
+check('跑前查轨道：无关命令不命中', () => {
+  assert.equal(tracks.matchTrack('npm run build'), null)
+  assert.equal(tracks.matchTrack('git status'), null)
+})
+
+await checkAsync('跑前查轨道：第一次 deny 带轨道全文，第二次放行', async () => {
+  const exec = {
+    name: 'pwsh',
+    args: { command: 'powershell -File C:\\x\\fanshen.ps1' },
+    session: { id: 'selftest-session-guard' }
+  }
+  let nextCalled = 0
+  const next = async () => {
+    nextCalled++
+    return { kind: 'allow' }
+  }
+  const d1 = await tracks.handlePreExecute(exec, next)
+  assert.equal(d1.kind, 'deny', '第一次要拦')
+  assert.ok(d1.reason.includes('固定轨道'), 'reason 要说明命中轨道')
+  assert.ok(d1.reason.includes('fanshen.ps1'), 'reason 要带轨道全文')
+  assert.equal(nextCalled, 0, '拦下时不该调 next')
+
+  const d2 = await tracks.handlePreExecute(exec, next)
+  assert.equal(d2.kind, 'allow', '同会话第二次放行')
+  assert.equal(nextCalled, 1)
+})
+
+await checkAsync('跑前查轨道：只读命令不拦', async () => {
+  const exec = { name: 'pwsh', args: { command: 'Get-Content fanshen.ps1' }, session: { id: 's2' } }
+  const d = await tracks.handlePreExecute(exec, async () => ({ kind: 'allow' }))
+  assert.equal(d.kind, 'allow')
+})
+
+await checkAsync('跑前查轨道：非 shell 工具不拦', async () => {
+  const exec = { name: 'read', args: { file_path: 'fanshen.ps1' }, session: { id: 's3' } }
+  const d = await tracks.handlePreExecute(exec, async () => ({ kind: 'allow' }))
+  assert.equal(d.kind, 'allow')
+})
+
+await checkAsync('跑前查轨道：查轨道本身的命令不拦', async () => {
+  const exec = { name: 'pwsh', args: { command: 'node track.mjs show 翻身' }, session: { id: 's4' } }
+  const d = await tracks.handlePreExecute(exec, async () => ({ kind: 'allow' }))
+  assert.equal(d.kind, 'allow')
 })
 
 // 清理：只删自己造的临时目录，确认真在系统临时目录下

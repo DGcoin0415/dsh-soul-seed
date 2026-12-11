@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-slim-context · fold-rounds —— 对话轮次折叠归档
  *
@@ -22,6 +26,7 @@ import crypto from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { classify, messageChars, PLUGIN_SOURCE_KIND } from './plan.mjs'
 import { recordEstimate, calibration } from './accuracy.mjs'
+import { readDraft } from './jit.mjs'
 
 // ===== 召回记录（2026-12-05 master 定：按召回记录决定裁谁）=====
 // memory-index 的 memory_sessions 搜到过的文本，指纹记在 recall-hits.jsonl；
@@ -39,9 +44,9 @@ function loadHitHashes() {
       try {
         const e = JSON.parse(line)
         if (e.hash) set.add(e.hash)
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/fold-rounds.mjs", e) }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/fold-rounds.mjs", e) }
   hitCache = { at: now, set }
   return set
 }
@@ -70,7 +75,7 @@ function roundRecalled(round, list) {
  */
 function causalClientUrl() {
   let here = null
-  try { here = path.dirname(fileURLToPath(import.meta.url)) } catch {}
+  try { here = path.dirname(fileURLToPath(import.meta.url)) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/fold-rounds.mjs", e) }
   const cands = [
     process.env.DSH_CAUSAL_CLIENT_PATH,
     // 源码副本：~/.dsh/plugins/<name>/lib → ~/.dsh/lib
@@ -81,7 +86,7 @@ function causalClientUrl() {
     path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'lib', 'causal-client.mjs'),
   ].filter(Boolean)
   for (const c of cands) {
-    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch {}
+    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/fold-rounds.mjs", e) }
   }
   return null
 }
@@ -552,7 +557,7 @@ export function renderRawDoc({ plan, sessionId = '', at = Date.now(), entries = 
 }
 
 /** 渲染主会话里的折叠卡片（短，3–5 条结论 + 文件位置）。 */
-export function renderCard({ plan, file = '', rawFile = '', config = {}, causalPairs = [], cardReasons = [] } = {}) {
+export function renderCard({ plan, file = '', rawFile = '', config = {}, causalPairs = [], cardReasons = [], modelDraft = '' } = {}) {
   const cfg = normalizeFoldRounds(config)
   const selected = plan.selected || []
   const first = selected[0]
@@ -562,6 +567,14 @@ export function renderCard({ plan, file = '', rawFile = '', config = {}, causalP
   lines.push(`[折叠卡片·不是用户原话] 已折叠第 ${first ? first.index : 0}–${last ? last.index : 0} 轮（${selected.length} 轮，seq ${first ? first.seqStart : 0}–${last ? last.seqEnd : 0}）。`)
   lines.push(`归档：${file || '（未落盘）'}`)
   if (rawFile) lines.push(`原文全量：${rawFile}`)
+  // jit 预热草稿（2026-12-05）：占用快到线时用免费模型写好的四节检查点，到线直接用
+  if (modelDraft) {
+    lines.push('模型摘要（jit 预热）：')
+    for (const line of String(modelDraft).split('\n')) {
+      const t = line.trim()
+      if (t) lines.push(t)
+    }
+  }
   // 混合卡（2026-12-02 master 定）：先放因果链，再放关键结论；因果抽不出的细节靠这两样兜
   if (Array.isArray(causalPairs) && causalPairs.length) {
     // 理由里已经讲到的因果对不再重复放（只比长度 ≥6 的部分，短词容易误杀）
@@ -601,7 +614,8 @@ export function renderCard({ plan, file = '', rawFile = '', config = {}, causalP
   }
   lines.push(`最近 ${cfg.keepRecentRounds} 轮和最后一条 user 未动。`)
   let text = lines.join('\n')
-  if (text.length > cfg.foldCardMaxChars) text = `${text.slice(0, cfg.foldCardMaxChars - 1)}…`
+  const cardCap = Number(cfg.foldCardMaxChars) + (modelDraft ? Math.min(4000, String(modelDraft).length) : 0)
+  if (text.length > cardCap) text = `${text.slice(0, cardCap - 1)}…`
   return text
 }
 
@@ -702,7 +716,7 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
   }
 
   function log(text) {
-    try { deps.log?.(text) } catch {}
+    try { deps.log?.(text) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/fold-rounds.mjs", e) }
     try {
       if (!logFile) return
       fs.mkdirSync(path.dirname(logFile), { recursive: true })
@@ -722,7 +736,7 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
     try {
       const entries = readSurface(session)
       let m = { pct: null, pctBody: null, tokens: 0, window: 0, templateRatio: 0 }
-      try { m = (meter && meter.measure(session)) || m } catch {}
+      try { m = (meter && meter.measure(session)) || m } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/fold-rounds.mjs", e) }
       const pct = Number(m.pct)
       const pctBody = Number.isFinite(Number(m.pctBody)) ? Number(m.pctBody) : pct
       const st = stateFor(session?.id)
@@ -857,7 +871,19 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
         log(`因果边库没接上（不影响归档）：${error?.message || error}`)
       }
     })()
-    const cardText = renderCard({ plan, file: written.file, rawFile: written.rawFile, config: cfg, causalPairs: cardPairs, cardReasons })
+    // jit 预热草稿（2026-12-05 master 定）：到线时优先把预热好的四节检查点放进卡片；
+    // 先核对水位：草稿必须覆盖到要被折叠的最后一条，否则算旧了，不用。
+    let modelDraft = ''
+    try {
+      const d = readDraft(cfg.archiveDir || config.archiveDir || '', session.id)
+      const lastSeq = Number(last.seqEnd) || 0
+      if (d?.text && (Number(d.watermark) || 0) >= lastSeq) {
+        modelDraft = d.text
+      } else if (d?.text) {
+        log(`jit 草稿水位不够（${Number(d.watermark) || 0} < ${lastSeq}），这轮不用草稿`)
+      }
+    } catch { /* 没草稿就按规则卡片走 */ }
+    const cardText = renderCard({ plan, file: written.file, rawFile: written.rawFile, config: cfg, causalPairs: cardPairs, cardReasons, modelDraft })
     const card = makePlaceholderMessage(cardText)
     const first = plan.selected[0]
     const last = plan.selected[plan.selected.length - 1]
@@ -958,7 +984,7 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
         if (!config.onlyOnTurnStart || payload?.step === 1) run(payload?.agent)
       } catch (error) {
         stats.errors += 1
-        try { log(`折叠失败（不影响这一轮）：${error?.message || error}`) } catch {}
+        try { log(`折叠失败（不影响这一轮）：${error?.message || error}`) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/fold-rounds.mjs", e) }
       }
       return next()
     })

@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 鱼世界 · 事件表（2026-12-04 master 定）
  *
@@ -34,7 +38,7 @@ export function noteEventTable(place = '', worldNowText = '') {
     let cur = ''
     try {
       cur = fs.readFileSync(FILE, 'utf8')
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/event-table.mjs", e) }
     if (!cur) {
       fs.mkdirSync(path.dirname(FILE), { recursive: true })
       fs.writeFileSync(FILE, HEADER)

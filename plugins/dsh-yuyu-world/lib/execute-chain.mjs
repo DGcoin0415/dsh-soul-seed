@@ -7,6 +7,8 @@
  * 这里只做「链上检查」：给任务类型 + 当前状态，返回这条链和缺的步骤，由调用方发命令。
  */
 
+import { bikeIsHere } from './travel-by.mjs'
+
 /** 从 world_now 文本里取「你在」，取不到返回 ''。 */
 export function placeOf(text) {
   const m = String(text || '').match(/你在：([^\n·]+)/)
@@ -17,7 +19,8 @@ export function placeOf(text) {
 export function bikeStateOf(text) {
   const line = (String(text || '').match(/电动车：([^\n]+)/) || [])[1] || ''
   if (!line) return null
-  const here = /停在你身边|停在这|就在旁边|停在这里/.test(line)
+  // 2026-12-08 修（全库统一）：车在不在身边用 bikeIsHere，别只认几种写法
+  const here = bikeIsHere(text)
   const where = (line.match(/停在([^（(，,\s]+)/) || [])[1] || ''
   const battery = Number((line.match(/电还有\s*(\d+)%/) || [])[1] || NaN)
   return { raw: line.trim(), here, where, battery: Number.isFinite(battery) ? battery : null }
@@ -39,7 +42,9 @@ export function parseTravelOptions(text) {
   const re = /·\s*[^\n]*?\s(walk|taxi|ebike|bike|bus|metro|subway)\s*——[^\n]*?约\s*(\d+)\s*分钟([^\n]*)/g
   let m
   while ((m = re.exec(s))) {
-    const by = m[1] === 'subway' ? 'metro' : m[1]
+    // 2026-12-07 修：世界只认 subway，不认 metro——把 subway 改写成 metro 会让出发直接被
+    // E_FORMAT 拒（11:21 接外卖单后就是卡在这，人一直停在面馆）。
+    const by = m[1] === 'metro' ? 'subway' : m[1]
     const minutes = Number(m[2])
     const cost = Number((m[3].match(/(\d+)\s*贝/) || [])[1] || 0)
     if (Number.isFinite(minutes)) out.push({ by, minutes, cost })

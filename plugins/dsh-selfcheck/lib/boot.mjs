@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 启动（翻身）自检：DSH 起来后过一会儿跑一次，把翻身相关的关键项验一遍，
 // 写 boot-report.md，再推一条短结论。任何出错只写日志，绝不往上抛。
 import fs from 'node:fs'
@@ -109,7 +113,7 @@ function checkPermission(dir) {
       fs.writeFileSync(probe, 'probe ' + new Date().toISOString(), 'utf8')
       wrote = fs.readFileSync(probe, 'utf8').includes('probe')
     } finally {
-      try { fs.unlinkSync(probe) } catch {}
+      try { fs.unlinkSync(probe) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/boot.mjs", e) }
     }
     const writeOk = wrote
     if (!writeOk) resultText += '；写文件实测失败'
@@ -162,7 +166,7 @@ function checkSlimArchive() {
   try {
     const f = path.join(ARCH, `dropped-${dayKey}.jsonl`)
     if (fs.existsSync(f)) todayKB = Math.round(fs.statSync(f).size / 1024)
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/boot.mjs", e) }
   if (todayKB > 0) out.push(`今天归档 ${todayKB} KB`)
 
   let foldCount = 0
@@ -181,7 +185,7 @@ function checkSlimArchive() {
       }
     }
     walk(path.join(ARCH, 'folds'))
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/boot.mjs", e) }
   if (foldCount > 0) {
     const hours = Math.round((Date.now() - lastFoldAt) / 3_600_000)
     out.push(`折叠 ${foldCount} 组（最近 ${hours} 小时前）`)
@@ -242,7 +246,7 @@ function checkBasics() {
     try {
       const logLine = `[${new Date().toISOString()}] exit=${res.status}\n${out}\n`
       fs.appendFileSync(BOM_RUN_LOG, logLine, 'utf8')
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/boot.mjs", e) }
     const tailOut = out.split(/\r?\n/).filter((l) => l.trim()).slice(-1)[0] || ''
     if (res.status === 0 && !/BOM|问题|异常/.test(out)) {
       parts.push('bom 体检过')
@@ -282,7 +286,7 @@ async function pushViaNotify(text, log) {
         const st = fs.lstatSync(base)
         if (st.isSymbolicLink()) dir = fs.realpathSync(base)
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/boot.mjs", e) }
     const corePath = path.join(dir, 'lib', 'core.mjs')
     if (!fs.existsSync(corePath)) {
       log('notify 不在（' + corePath + '），只写文件')
@@ -321,7 +325,7 @@ async function pushViaNotify(text, log) {
  */
 export async function runBootCheck({ dir, cfg, log = () => {}, agents = null, notify = null, force = false } = {}) {
   const dataDir = dir || path.join(os.homedir(), '.dsh', 'selfcheck')
-  try { fs.mkdirSync(dataDir, { recursive: true }) } catch {}
+  try { fs.mkdirSync(dataDir, { recursive: true }) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/boot.mjs", e) }
   const config = cfg || readConfig(dataDir)
   const boot = (config && config.bootCheck) || {}
   const reportFile = path.join(dataDir, 'boot-report.md')
@@ -393,13 +397,13 @@ export async function runBootCheck({ dir, cfg, log = () => {}, agents = null, no
   }
   try {
     writeAtomic(stateFile, JSON.stringify({ lastRun: startedAt, pass, fail, ok: fail === 0 }) + '\n')
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/boot.mjs", e) }
   try {
     appendLine(dataDir, 'history.jsonl', JSON.stringify({
       kind: 'boot', ts: startedAt, pass, fail,
       checks: checks.map((c) => ({ name: c.name, ok: c.ok, text: c.text })),
     }))
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/boot.mjs", e) }
 
   log(`启动自检 ${pass}/${checks.length}，${title}${notifyUsed ? '（已推 ' + notifyUsed + '）' : '（没推，只写了文件）'}`)
 
@@ -433,9 +437,9 @@ export function scheduleBootCheck({ dir, cfg, log = () => {}, getAgents = () => 
     timer = null
     if (stopped) return
     let agents = null
-    try { agents = getAgents() } catch {}
+    try { agents = getAgents() } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/boot.mjs", e) }
     runBootCheck({ dir: dataDir, cfg: config, log, agents }).catch((err) => {
-      try { log('启动自检失败：' + (err && err.stack ? err.stack : err)) } catch {}
+      try { log('启动自检失败：' + (err && err.stack ? err.stack : err)) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/boot.mjs", e) }
     })
   }, delay)
   if (timer && typeof timer.unref === 'function') timer.unref()
@@ -443,7 +447,7 @@ export function scheduleBootCheck({ dir, cfg, log = () => {}, getAgents = () => 
   return () => {
     stopped = true
     if (timer) {
-      try { clearTimeout(timer) } catch {}
+      try { clearTimeout(timer) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/boot.mjs", e) }
       timer = null
     }
   }

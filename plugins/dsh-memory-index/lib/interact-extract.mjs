@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * interact-extract.mjs —— 夜间互动抽取（2026-12-05 master 定：时效性不高，跟夜间管道一起排队）
  *
@@ -53,7 +57,7 @@ function saveDone(set) {
   try {
     fs.mkdirSync(INDEX_DIR, { recursive: true })
     fs.writeFileSync(DONE_FILE, JSON.stringify({ done: [...set].slice(-20000) }, null, 2), 'utf8')
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-memory-index/lib/interact-extract.mjs", e) }
 }
 
 async function askModel(text) {

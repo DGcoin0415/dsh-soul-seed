@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * events.mjs —— 鱼世界的「正在发生」（活动/突发事件）记录（2026-12-04 master 定）。
  *
@@ -23,14 +27,14 @@ export function recordOngoing(imDir, worldNow, now = Date.now()) {
       try {
         const e = JSON.parse(line)
         if (String(e.text || '') === text && now - Number(e.at_ms || 0) < DEDUP_MS) return null
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/events.mjs", e) }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/events.mjs", e) }
   const rec = { at: new Date(now).toISOString(), at_ms: now, text }
   try {
     fs.mkdirSync(path.dirname(f), { recursive: true })
     fs.appendFileSync(f, JSON.stringify(rec) + '\n', 'utf8')
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/events.mjs", e) }
   return text
 }
 

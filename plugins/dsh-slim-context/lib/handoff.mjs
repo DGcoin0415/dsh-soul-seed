@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-slim-context · handoff —— 每次兜底压缩后写一份交接
  *
@@ -46,7 +50,7 @@ export const HANDOFF_DEFAULTS = {
 /** 找 causal-client.mjs（联想插件的边库客户端）。跟 fold-rounds / idle / trim 里那份同源，找不到返回 null。 */
 function causalClientUrl() {
   let here = null
-  try { here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')) } catch {}
+  try { here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/handoff.mjs", e) }
   const cands = [
     process.env.DSH_CAUSAL_CLIENT_PATH,
     here && path.resolve(here, '../../../lib/causal-client.mjs'),
@@ -54,9 +58,36 @@ function causalClientUrl() {
     path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'lib', 'causal-client.mjs'),
   ].filter(Boolean)
   for (const c of cands) {
-    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch {}
+    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/handoff.mjs", e) }
   }
   return null
+}
+
+/** 最近 3 条因果/联想边（给交接用，失败就空）。 */
+function readRecentEdges() {
+  try {
+    const dir = path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'memory-index')
+    const f = path.join(dir, 'causal.jsonl')
+    if (!fs.existsSync(f)) return ''
+    const lines = fs.readFileSync(f, 'utf8').trim().split('\n').slice(-3)
+    return lines.map((l) => { try { const r = JSON.parse(l); return r.cause + ' → ' + r.effect } catch { return '' } }).filter(Boolean).join('\n')
+  } catch { return '' }
+}
+
+/** 当天日记/接续里最靠后的几行（给交接用）。 */
+function readDiary(sharedDir) {
+  try {
+    const d = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+    const cands = [path.join(sharedDir, '今日行程.md'), path.join(sharedDir, '接续.md')]
+    for (const f of cands) {
+      if (!fs.existsSync(f)) continue
+      const txt = fs.readFileSync(f, 'utf8')
+      if (!txt.includes(d) && !f.endsWith('接续.md')) continue
+      const rows = txt.split('\n').filter((l) => l.trim()).slice(-6)
+      if (rows.length) return rows.join('\n')
+    }
+    return ''
+  } catch { return '' }
 }
 
 export function normalizeHandoff(config = {}) {
@@ -114,6 +145,9 @@ export function buildHandoffText({
   recentUserTexts = [],
   tasksText = '',
   continuityText = '',
+  nowText = '',
+  edgesText = '',
+  diaryText = '',
   prunedCount = 0,
   trigger = 'compress',
   idleMinutes = 0,
@@ -152,6 +186,28 @@ export function buildHandoffText({
   ]
   const recentBlock = recentLines.length ? recentLines : ['- （这个会话还没有可摘的对话）']
 
+  // 多来源：现在.md 的「手头」、最近因果边、当天日记
+  const nowLines = []
+  const nowHead = bulletBlock(nowText, '手头').slice(-3)
+  const nowTodo = bulletBlock(nowText, '在做').slice(-3)
+  for (const x of [...nowHead, ...nowTodo]) nowLines.push(`- ${oneLine(x, lineChars)}`)
+  const edgeRows = String(edgesText || '')
+    .split('\n')
+    .filter((l) => l.trim())
+    .slice(-3)
+  if (edgeRows.length) {
+    nowLines.push('- 最近的因果/联想：')
+    for (const e of edgeRows) nowLines.push(`  · ${oneLine(e, lineChars)}`)
+  }
+  const diaryRows = String(diaryText || '')
+    .split('\n')
+    .filter((l) => /^\s*[-*•]/.test(l) || /^\d+[.、]/.test(l.trim()))
+    .slice(-3)
+  if (diaryRows.length) {
+    nowLines.push('- 今天的记录：')
+    for (const d of diaryRows) nowLines.push(`  · ${oneLine(d.replace(/^\s*[-*•]\s*/, ''), lineChars)}`)
+  }
+
   const count = Math.max(0, Number(prunedCount) || 0)
   const triggerLine = trigger === 'idle'
     ? `闲置 ${Math.max(0, Number(idleMinutes) || 0)} 分钟归档 ${count} 条后自动写`
@@ -176,6 +232,9 @@ export function buildHandoffText({
     ...(handoffFile ? [`- 交接：${handoffFile}`] : []),
     `- 触发：${triggerLine}（本地拼装，不调模型）`,
     '',
+    // 2026-12-08 master 定（「不要只看一个」）：交接不能只抄任务/接续一路——
+    // 手上在做什么（现在.md）、最近的因果/联想边、当天日记/复跑记录都要汇进来。
+    ...(nowLines.length ? ['## 现在什么样', '', ...nowLines, ''] : []),
     '## 没完的活',
     '',
     ...openLines,
@@ -211,7 +270,7 @@ export function atomicWrite(file, text) {
       lastError = e
       try {
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/handoff.mjs", e) }
     }
   }
   fs.writeFileSync(file, text, 'utf8')
@@ -223,7 +282,7 @@ export function appendHandoffLog(logFile, text) {
   try {
     fs.mkdirSync(path.dirname(logFile), { recursive: true })
     fs.appendFileSync(logFile, `${new Date().toISOString()} ${text}\n`, 'utf8')
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/handoff.mjs", e) }
 }
 
 /**
@@ -325,6 +384,10 @@ export function createHandoff({ cfg: raw, readFile = readSource, sessionCwd: ses
         recentUserTexts: input.recentUserTexts || [],
         tasksText: readFile(t.tasksFile || ''),
         continuityText: readFile(t.continuityFile || ''),
+        // 2026-12-08 多来源：现在.md / 最近因果边 / 当天日记
+        nowText: readFile(path.join(t.workspace, 'shared', '现在.md')),
+        edgesText: readRecentEdges(),
+        diaryText: readDiary(path.join(t.workspace, 'shared')),
         tasksFile: t.tasksFile,
         continuityFile: t.continuityFile,
         handoffFile: file,

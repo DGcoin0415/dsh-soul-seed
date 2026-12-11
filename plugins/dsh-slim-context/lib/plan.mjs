@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-slim-context · 纯裁剪规划（不依赖 DSH，selftest 可直接跑）
  *
@@ -7,6 +11,7 @@
 
 import path from 'node:path'
 import os from 'node:os'
+import crypto from 'node:crypto'
 import { skeletonize, looksLikeSource } from './skeleton.mjs'
 
 export const DEFAULTS = {
@@ -451,7 +456,61 @@ export function classifyToolOutput(text) {
   return 'plain'
 }
 
-/** 按类压：回执只留头、报错只留错行、日志留头尾。压不小就返回 null，交回老路。 */
+/**
+ * DSPC 粗粒度（2026-12-10 借 arXiv 2509.13723 的第一阶段：TF-IDF 句子过滤）：
+ * 中段不整段扔，按「稀有词密度 × 长度」挑信息量最高的几行留下。
+ * 报错行加权——它们通常才是真正要看的那几行。
+ * 纯本地规则，不调模型、不花钱。
+ */
+function tokensOfLine(s) {
+  const text = String(s).toLowerCase()
+  const out = new Set()
+  for (const w of text.match(/[a-z0-9_./-]{3,}/g) || []) out.add(w)
+  const han = text.replace(/[^\u4e00-\u9fa5]+/g, '')
+  for (let i = 0; i < han.length - 1; i++) out.add(han.slice(i, i + 2))
+  return out
+}
+
+export function tfidfTopLines(lines, maxPick = 6, maxChars = 300) {
+  const rows = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!line || !line.trim()) continue
+    const toks = tokensOfLine(line)
+    if (!toks.size) continue
+    rows.push({ line, toks, at: i })
+  }
+  if (rows.length <= maxPick) return rows.map((r) => r.line)
+  const df = new Map()
+  for (const r of rows) for (const t of r.toks) df.set(t, (df.get(t) || 0) + 1)
+  const N = rows.length
+  const idf = (t) => Math.log(1 + N / (1 + (df.get(t) || 0)))
+  for (const r of rows) {
+    let sum = 0
+    for (const t of r.toks) sum += idf(t)
+    let score = (sum / r.toks.size) * Math.log(1 + r.line.length)
+    if (ERROR_RE.test(r.line)) score *= 1.5
+    r.score = score
+  }
+  rows.sort((a, b) => b.score - a.score)
+  // 只留明显高于中位的行：普通 INFO 行信息量都差不多，留下纯属占字数
+  const median = rows.length ? rows[Math.floor(rows.length / 2)].score : 0
+  const floorScore = median * 1.2
+  const picked = []
+  let used = 0
+  for (const r of rows) {
+    if (picked.length >= maxPick) break
+    if (r.score < floorScore) break
+    if (used + r.line.length > maxChars) continue
+    picked.push(r)
+    used += r.line.length
+  }
+  // 按原顺序输出，读起来不乱
+  picked.sort((a, b) => a.at - b.at)
+  return picked.map((r) => r.line)
+}
+
+/** 按类压：回执只留头、报错只留错行、日志留头尾（中段按 TF-IDF 挑重点）。压不小就返回 null，交回老路。 */
 export function pruneByKind(text, kind, keepChars = 200) {
   const s = typeof text === 'string' ? text : ''
   if (!s) return null
@@ -481,8 +540,13 @@ export function pruneByKind(text, kind, keepChars = 200) {
     const tailN = headN
     const head = lines.slice(0, headN)
     const tail = lines.slice(-tailN)
-    kept = `${head.join('\n')}\n…[日志已无损压缩：原文 ${lines.length} 行 / ${total} 字，中间 ${Math.max(0, lines.length - headN - tailN)} 行省略；原文在归档]\n${tail.join('\n')}`
-    note = ''
+    const mid = lines.slice(headN, Math.max(headN, lines.length - tailN))
+    // DSPC 粗粒度：中段按 TF-IDF 挑重点，不是整段省略
+    const picked = mid.length > 12 ? tfidfTopLines(mid, 6, Math.max(200, Math.min(keepChars, 300))) : []
+    const midPart = picked.length
+      ? `\n…[中段 ${mid.length} 行，按重要性留 ${picked.length} 行]…\n${picked.join('\n')}\n…[其余中段省略；原文在归档]…\n`
+      : `\n…[日志已无损压缩：原文 ${lines.length} 行 / ${total} 字，中间 ${mid.length} 行省略；原文在归档]…\n`
+    kept = head.join('\n') + midPart + tail.join('\n')
   } else {
     return null
   }
@@ -491,7 +555,59 @@ export function pruneByKind(text, kind, keepChars = 200) {
   return out
 }
 
+// 2026-12-07 摘要缓存：同一段工具输出只压一次，按内容哈希命中，落盘 ~/.dsh/im/state/slim-digest-cache.json
+const DIGEST_CACHE_FILE = path.join(os.homedir(), '.dsh', 'im', 'state', 'slim-digest-cache.json')
+const DIGEST_CACHE_MAX = 3000
+let digestCache = null
+let digestDirty = false
+let digestTimer = null
+function loadDigestCache() {
+  if (digestCache) return
+  try { digestCache = JSON.parse(fs.readFileSync(DIGEST_CACHE_FILE, 'utf8')) } catch { digestCache = {} }
+}
+function saveDigestCacheSoon() {
+  digestDirty = true
+  if (digestTimer) return
+  digestTimer = setTimeout(() => {
+    digestTimer = null
+    if (!digestDirty) return
+    digestDirty = false
+    try {
+      const keys = Object.keys(digestCache)
+      if (keys.length > DIGEST_CACHE_MAX) for (const k of keys.slice(0, keys.length - DIGEST_CACHE_MAX)) delete digestCache[k]
+      fs.mkdirSync(path.dirname(DIGEST_CACHE_FILE), { recursive: true })
+      fs.writeFileSync(DIGEST_CACHE_FILE, JSON.stringify(digestCache), 'utf8')
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/plan.mjs", e) }
+  }, 20000)
+  if (digestTimer.unref) digestTimer.unref()
+}
 export function pruneToolMessage(message, keepChars = 200, opts = {}) {
+  try {
+    const blocks0 = Array.isArray(message?.content) ? message.content : []
+    const joined0 = blocks0.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('')
+    if (joined0.length >= 400) {
+      loadDigestCache()
+      const key = crypto.createHash('sha1').update(joined0).digest('hex').slice(0, 20) + '|' + keepChars + '|' + (opts.classify === false ? 'p' : 'c')
+      if (Object.prototype.hasOwnProperty.call(digestCache, key)) {
+        const hit = digestCache[key]
+        return hit ? JSON.parse(JSON.stringify(hit)) : null
+      }
+    }
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/plan.mjs", e) }
+  const r = pruneToolMessageCore(message, keepChars, opts)
+  try {
+    const blocks0 = Array.isArray(message?.content) ? message.content : []
+    const joined0 = blocks0.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('')
+    if (joined0.length >= 400) {
+      loadDigestCache()
+      const key = crypto.createHash('sha1').update(joined0).digest('hex').slice(0, 20) + '|' + keepChars + '|' + (opts.classify === false ? 'p' : 'c')
+      digestCache[key] = r || null
+      saveDigestCacheSoon()
+    }
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/plan.mjs", e) }
+  return r
+}
+function pruneToolMessageCore(message, keepChars = 200, opts = {}) {
   const blocks = Array.isArray(message?.content) ? message.content : []
   let total = 0
   for (const b of blocks) if (b && typeof b.text === 'string') total += b.text.length
@@ -591,7 +707,19 @@ export function planToolPrune(messages, options = {}) {
       }
     }
   }
-  const canPrune = i => kinds[i] === 'tool' && !pinned.has(i) && !(lastUser >= 0 && i >= lastUser)
+  // 2026-12-10 master 定：dsh-tool-cache 说「最近读过、还没变」的文件，工具结果别剪
+  const protectedPaths = new Set(
+    (Array.isArray(options?.protectedPaths) ? options.protectedPaths : []).map((x) => String(x).toLowerCase()),
+  )
+  const canPrune = (i) => {
+    if (kinds[i] !== 'tool' || pinned.has(i)) return false
+    if (lastUser >= 0 && i >= lastUser) return false
+    if (protectedPaths.size > 0) {
+      const p = callPath.get(String(list[i]?.toolCallId || '') || '')
+      if (p && protectedPaths.has(String(p).toLowerCase())) return false
+    }
+    return true
+  }
 
   // 从 assistant 的 tool-call 参数里拿路径（read/grep 的重复判断要用）
   const callPath = new Map()

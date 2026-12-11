@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-slim-context — 客户端滑条（conversation.composer.dock）
  *
@@ -43,7 +47,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__ && typeof window.__
           if (mh) return mh[1]
           const q = new URLSearchParams(String(window.location && window.location.search || '')).get('session')
           if (q) return q
-        } catch (err) {}
+        } catch (err) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/panel-client.js", err) }
         return ''
       }
 

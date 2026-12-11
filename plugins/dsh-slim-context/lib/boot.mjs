@@ -18,6 +18,7 @@ import fs from 'node:fs'
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { isExplicitPath, resolveWorkspace, workspacePaths } from './workspace.mjs'
+import { isYuyuWakeSession } from '../../_shared/yuyu-session.mjs'
 
 export const BOOT_DEFAULTS = {
   bootMaxLines: 6,
@@ -51,7 +52,9 @@ function readText(file) {
 
 function readJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'))
+    // 2026-12-07：PS 写出来的 JSON 可能带 BOM，先去掉再 parse
+    const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
+    return JSON.parse(text)
   } catch {
     return null
   }
@@ -60,6 +63,19 @@ function readJson(file) {
 function oneLine(text, limit) {
   const flat = String(text || '').replace(/\s+/g, ' ').trim()
   return flat.length > limit ? `${flat.slice(0, limit)}…` : flat
+}
+
+/** 2026-12-07：翻身通知——fanshen 脚本会在 state/restart-notice.json 留一句，重启后各会话首轮带出来。 */
+function freshRestartNotice(workspace) {
+  try {
+    const n = readJson(path.join(workspace || '', 'state', 'restart-notice.json'))
+    if (!n || !n.at) return ''
+    const t = Date.parse(n.at)
+    if (!Number.isFinite(t) || Date.now() - t > 30 * 60 * 1000) return ''
+    return `## 刚翻身（${new Date(t).toLocaleString('zh-CN', { hour12: false })}）\n\n> ${oneLine(n.note || 'DSH 重启过', 120)}\n`
+  } catch {
+    return ''
+  }
 }
 
 /** 取 markdown 里某个 `## 标题` 到下一个标题之间的 `- ` 行。 */
@@ -309,18 +325,30 @@ export function installBoot(ctx = {}, config = {}) {
                 const session = context?.agent?.session
                 const sid = String(session?.id ?? '')
                 if (!sid) return ''
+                // 2026-12-07 master 定：鱼世界会话只注鱼世界 + 最基本通用，首轮简报不注
+                if (isYuyuWakeSession(session)) return ''
                 const paths = pathsFor(session)
                 const key = `${sid}|${paths.seenFile}`
                 const hit = recent.get(key)
                 if (hit && Date.now() - hit.at < cfg.bootRepeatWindowMs) return hit.text
                 const seen = seenFor(paths.seenFile)
-                if (seen[sid]) return ''
+                const notice = freshRestartNotice(paths.workspace)
+                const noticeKey = `${sid}#notice`
+                const noticeFresh = Boolean(notice) && !seen[noticeKey]
+                if (seen[sid] && !noticeFresh) return ''
                 let text = ''
-                try {
-                  text = brief(undefined, session)
-                } catch {
-                  return ''
+                if (!seen[sid]) {
+                  try {
+                    text = brief(undefined, session)
+                  } catch {
+                    text = ''
+                  }
                 }
+                if (noticeFresh) {
+                  text = notice + (text ? '\n' + text : '')
+                  seen[noticeKey] = Date.now()
+                }
+                if (!text) return ''
                 seen[sid] = Date.now()
                 saveSeen(paths.seenFile, seen)
                 recent.set(key, { text, at: Date.now() })
@@ -341,4 +369,4 @@ export function installBoot(ctx = {}, config = {}) {
   return { cfg, buildBrief: (maxLines) => brief(maxLines, null), pathsFor, seen: seenFor(defaultSeenFile) }
 }
 
-export const _internals = { bulletBlock, fromTasks, fromContinuity, oneLine }
+export const _internals = { bulletBlock, fromTasks, fromContinuity, oneLine, freshRestartNotice }

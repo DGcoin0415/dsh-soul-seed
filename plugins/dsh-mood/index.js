@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../_shared/silent.mjs'
+
 /**
  * dsh-mood —— 好感与心情（接管 people.json，2026-12-01 master 定）
  * 1) 每轮注入「好感/心情 + 现在该用什么语气/发不发图/搭不搭话」
@@ -6,6 +10,7 @@
  * 4) 每次改分写一条因果边（触发 → 分数变化 → 行为倾向）
  */
 import path from 'node:path'
+import { isYuyuWakeSession } from '../_shared/yuyu-session.mjs'
 import { loadPeople, savePeople, defaultPeopleFile, changeScore, decayByTime, personRecord } from './lib/store.mjs'
 import { shapeLine } from './lib/shape.mjs'
 import { behaviorLine, moodLabel, affinityTier, moodTier, applyTrigger, TRIGGERS, clamp } from './lib/rules.mjs'
@@ -73,7 +78,7 @@ export function apply(ctx) {
   let cfg = {}
   try { cfg = ctx.config || {} } catch { cfg = {} }
   const peopleFile = cfg.peopleFile || defaultPeopleFile()
-  const log = (msg) => { try { ctx.logger?.info?.(`[mood] ${msg}`) } catch {} }
+  const log = (msg) => { try { ctx.logger?.info?.(`[mood] ${msg}`) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-mood/index.js", e) } }
 
   // ---------------------------------------------------- 每轮注入
   if (cfg.enableInject !== false) {
@@ -84,7 +89,7 @@ export function apply(ctx) {
         promptCtx.effect(() => prompt.section({
           name: 'dsh-mood',
           order: 141,
-          text: () => {
+          text: (context) => {
             recordHeartbeat('mood')
             try {
               const data = loadPeople(peopleFile)

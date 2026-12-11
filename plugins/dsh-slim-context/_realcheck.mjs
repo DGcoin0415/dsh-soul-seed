@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../_shared/silent.mjs'
+
 /**
  * 真数据回放检查：拿一条真会话的日志，喂给修好后的 trim，模拟 DSH 的 turn 校验。
  * 目的：证明「裁剪占位」现在会带合法的 turn/step，不会再让会话变哑。
@@ -18,7 +22,7 @@ function decode(file) {
   for (let k = 0; k < offs.length; k++) {
     const a = offs[k];
     const b = k + 1 < offs.length ? offs[k + 1] : buf.length;
-    try { chunks.push(zlib.zstdDecompressSync(buf.subarray(a, b))); } catch {}
+    try { chunks.push(zlib.zstdDecompressSync(buf.subarray(a, b))); } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/_realcheck.mjs", e) }
   }
   return Buffer.concat(chunks).toString('utf8').split(/\r?\n/).filter(Boolean)
     .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);

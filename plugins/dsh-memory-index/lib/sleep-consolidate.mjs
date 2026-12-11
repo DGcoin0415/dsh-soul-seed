@@ -101,7 +101,7 @@ export async function sleepConsolidate(opts = {}) {
   // 顺手建关联边（2026-12-05，学 A-MEM 的写入时连边）：给最近条目补「相关」边，纯本地算
   let assoc = { linked: 0, scanned: 0 }
   try {
-    assoc = await buildAssociations({ limit: 100, min: 0.7, top: 3 })
+    assoc = await buildAssociations({ limit: 300, min: 0.66, top: 3 })
   } catch {
     // 建边失败不影响报告
   }

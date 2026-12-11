@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * MCP 调用审计（2026-12-04 master 定）：不管哪个会话发的 world_* 命令，都留一条。
  *
@@ -19,7 +23,7 @@ function rotateIfNeeded() {
     const st = fs.statSync(FILE)
     if (st.size < MAX_BYTES) return
     fs.renameSync(FILE, FILE.replace(/\.jsonl$/, '.1.jsonl'))
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/audit.mjs", e) }
 }
 
 /** 记一条调用。args 只留前 200 字，避免把大对象写进去。 */
@@ -43,7 +47,7 @@ export function auditCall({ tool, args, src = 'plugin', sessionId = '', ok = nul
       error: String(error || '').slice(0, 200),
     }
     fs.appendFileSync(FILE, JSON.stringify(row) + '\n', 'utf8')
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/audit.mjs", e) }
 }
 
 /** 读最近 N 条（排查用）。 */

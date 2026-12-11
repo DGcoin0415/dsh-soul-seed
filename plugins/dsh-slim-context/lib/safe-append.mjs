@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * safe-append — 只在「有打开的 step」时才往会话日志里写 message 记录。
  *
@@ -51,7 +55,7 @@ export function installSafeAppend(ctx = {}, opts = {}) {
 
   /** 2026-11-30：失败必须留下证据。以前只打 ctx.logger（不落插件日志），队列一直涨却查不到原因。 */
   function log(text) {
-    try { ctx.logger?.warn?.(`[${tag}] ${text}`) } catch {}
+    try { ctx.logger?.warn?.(`[${tag}] ${text}`) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/safe-append.mjs", e) }
     try {
       if (!logFile) return
       fs.mkdirSync(path.dirname(logFile), { recursive: true })

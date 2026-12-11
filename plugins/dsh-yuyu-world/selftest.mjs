@@ -15,6 +15,7 @@ import {
   normalizeConfig,
 } from './planner.js'
 import { fnv1a, fingerprintOf, filterFresh, backlogHint } from './lib/wake-policy.mjs'
+import { resolveTravelBy, bikeIsHere } from './lib/travel-by.mjs'
 
 const results = []
 function test(name, fn) {
@@ -172,24 +173,24 @@ const recastHome = fs.mkdtempSync(path.join(os.tmpdir(), 'yuyu-recast-'))
 process.env.DSH_YUYU_HOME = recastHome
 process.env.DSH_YUYU_WORKSPACE = recastHome
 const { _internals: I } = await import('./index.js')
-const RECAST_CFG = { enabled: true, baitId: 'cast-bait-shrimp', minGapMs: 30000, maxCastsPerHour: 40 }
+const RECAST_CFG = { enabled: true, baitId: 'cast-bait-shrimp', minGapMs: 360000, maxCastsPerHour: 40 }
 const recastLog = () => {
   const lines = []
   return { lines, log: (m) => lines.push(String(m)) }
 }
 const fishingItem = (text, time = '2026-11-29T11:20:00Z', kind = 'note') => ({ kind, time, text })
 
-test('autoRecast 配置缺省：开、shrimp 饵、30 秒冷却、一小时 40 竿', () => {
+test('autoRecast 配置缺省：开、shrimp 饵、6 分钟冷却（每竿等 5 分钟）、一小时 40 竿', () => {
   const c = I.normalizeAutoRecast(null)
   assert.equal(c.enabled, true)
   assert.equal(c.baitId, 'cast-bait-shrimp')
-  assert.equal(c.minGapMs, 30000)
+  assert.equal(c.minGapMs, 360000)
   assert.equal(c.maxCastsPerHour, 40)
   // 坏值补默认，显式关能关
   const d = I.normalizeAutoRecast({ enabled: false, baitId: '  ', minGapMs: 'x', maxCastsPerHour: 0 })
   assert.equal(d.enabled, false)
   assert.equal(d.baitId, 'cast-bait-shrimp')
-  assert.equal(d.minGapMs, 30000)
+  assert.equal(d.minGapMs, 360000)
   assert.equal(d.maxCastsPerHour, 1)
 })
 
@@ -233,8 +234,8 @@ await testAsync('autoRecast 补甩：假 notify「钓上来」直接 world_do，
   assert.equal(r3.action, 'cooldown')
   assert.equal(calls.length, 1)
 
-  // 冷却过了再补
-  const r4 = await I.runAutoRecast({ items: [fishingItem('再钓上来一条')], state: null, now: t0 + 40000, log, cfg: RECAST_CFG, callTool })
+  // 冷却过了再补（2026-12-06：冷却改成 6 分钟，这里跟着放到 7 分钟后）
+  const r4 = await I.runAutoRecast({ items: [fishingItem('再钓上来一条')], state: null, now: t0 + 7 * 60_000, log, cfg: RECAST_CFG, callTool })
   assert.equal(r4.action, 'cast')
   assert.equal(calls.length, 2)
   assert.equal(I.autoRecastHealth().name, 'autoRecast')
@@ -338,6 +339,42 @@ test('wake-policy filterFresh：seen 挡住重推，同批重复只留一条', (
 test('wake-policy backlogHint：额度到顶有提示，0 条不提示', () => {
   assert.match(backlogHint(3), /3 条攒着/)
   assert.equal(backlogHint(0), '')
+})
+
+// 2026-12-08 加：出行方式定夺（策略与命令共用同一个函数，防止「算对了但没接上」）
+// 2026-12-08 加：车在不在身边——全库统一函数，车停当前这家店也算在身边
+test('车在身边：停在你身边', () => {
+  assert.equal(bikeIsHere('你在：红汤记麻辣烫\n电动车：停在你身边（电 99%）'), true)
+})
+test('车在身边：车停当前这家店（不止一家）', () => {
+  assert.equal(bikeIsHere('你在：红汤记麻辣烫\n电动车：停在红汤记麻辣烫（电 99%；车筐坏了）'), true)
+  assert.equal(bikeIsHere('你在：潮信渔具\n电动车：停在潮信渔具（电 80%）'), true)
+})
+test('车不在身边：停在家楼下、人在别处', () => {
+  assert.equal(bikeIsHere('你在：红汤记麻辣烫\n电动车：停在家楼下（电 99%）'), false)
+})
+
+test('出行 by：车在身边电够 → 骑车', () => {
+  const d = resolveTravelBy({ nowText: '电动车：停在你身边（电还有 88%）', requestedBy: '', place: 'canteen' })
+  assert.equal(d.by, 'ebike')
+  assert.equal(d.fetchFirst, false)
+})
+test('出行 by：车在家楼下电够、不是回家 → 先回家取车', () => {
+  const d = resolveTravelBy({ nowText: '电动车：停在家楼下（电还有 90%，在充电）', requestedBy: 'walk', place: 'canteen' })
+  assert.equal(d.fetchFirst, true)
+})
+test('出行 by：目的地是家 → 不先取车', () => {
+  const d = resolveTravelBy({ nowText: '电动车：停在家楼下（电还有 90%）', requestedBy: '', place: 'home' })
+  assert.equal(d.fetchFirst, false)
+})
+test('出行 by：电不够 → 不骑车', () => {
+  const d = resolveTravelBy({ nowText: '电动车：停在你身边（电还有 12%）', requestedBy: 'ebike', place: 'canteen' })
+  assert.equal(d.by, 'walk')
+})
+test('出行 by：车在别处拿不准 → 要了骑车也改走', () => {
+  const d = resolveTravelBy({ nowText: '电动车：停在海边北堤（电还有 70%）', requestedBy: 'ebike', place: 'canteen' })
+  assert.equal(d.by, 'walk')
+  assert.equal(d.fetchFirst, false)
 })
 
 const failed = results.filter((r) => !r.ok)

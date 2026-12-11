@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-memory-index · session-recall —— 直接翻 DSH 的原始会话文件
  *
@@ -23,7 +27,7 @@ export function recordRecallHit(text) {
   try {
     fs.mkdirSync(path.dirname(HITS_FILE), { recursive: true })
     fs.appendFileSync(HITS_FILE, JSON.stringify({ at: new Date().toISOString(), hash }) + '\n', 'utf8')
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-memory-index/lib/session-recall.mjs", e) }
 }
 import os from 'node:os'
 import zlib from 'node:zlib'
@@ -137,14 +141,14 @@ export function sessionRecall(opts = {}) {
         if (!firstTime) {
           try {
             firstTime = JSON.parse(line).time || 0
-          } catch {}
+          } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-memory-index/lib/session-recall.mjs", e) }
         }
         if (line.toLowerCase().includes(q)) {
           const parsed = eventText(line)
           let at = 0
           try {
             at = JSON.parse(line).time || 0
-          } catch {}
+          } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-memory-index/lib/session-recall.mjs", e) }
           const entryText = raw ? parsed : snippet(parsed)
           // 2026-12-05：空正文（turn/start 之类事件）跳过，别推空片段
           if (!entryText || !entryText.trim()) continue
@@ -152,7 +156,7 @@ export function sessionRecall(opts = {}) {
           // 2026-12-05：踩过的文本记指纹，slim-context 折叠时优先留这些轮次
           try {
             recordRecallHit(entryText)
-          } catch {}
+          } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-memory-index/lib/session-recall.mjs", e) }
           if (hits.length >= limit) break
         }
       }

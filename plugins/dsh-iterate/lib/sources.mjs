@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-iterate · 读源
  *
@@ -44,7 +48,7 @@ export function writeState(s) {
   try {
     fs.mkdirSync(STATE_DIR, { recursive: true })
     fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 1))
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-iterate/lib/sources.mjs", e) }
 }
 
 const norm = (s) => String(s || '').replace(/\s+/g, '')

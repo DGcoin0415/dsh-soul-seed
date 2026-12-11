@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../../_shared/silent.mjs'
+
 /**
  * dsh-ctx-alert · 真实占用
  *
@@ -85,7 +89,7 @@ export function scanSessionFile(file) {
         const o = JSON.parse(line)
         const w = Number(o?.data?.contextWindow || 0)
         if (Number.isFinite(w) && w > 0) window = w
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/measure.mjs", e) }
       continue
     }
     if (!line.includes('"type":"assistant/message"')) continue
@@ -146,7 +150,7 @@ function windowFromContext(session, cfg) {
         }
       }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/measure.mjs", e) }
   if (!window) {
     const f = fromFile(sid, cfg)
     window = Number(f?.window || 0)
@@ -165,7 +169,7 @@ function usageFromSession(session) {
       const total = Number(row?.data?.usage?.totalTokens || 0)
       if (Number.isFinite(total) && total > 0) return total
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/measure.mjs", e) }
   return null
 }
 
@@ -205,7 +209,7 @@ export function measure(opts = {}) {
           source = 'tokenMeter.contextPressure'
         }
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/measure.mjs", e) }
   }
 
   // 2. sessionProjections
@@ -221,7 +225,7 @@ export function measure(opts = {}) {
         tokens = used
         source = 'sessionProjections.contextPressure'
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/ctx-alert/measure.mjs", e) }
   }
 
   // 3. 本轮事件的 usage

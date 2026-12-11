@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 鱼世界 · 时间与存储工具模块（2026-12-03 master 定：插件按模块拆）
  * 纯函数，不依赖 DSH 上下文；index.js 从这里 import。
@@ -87,17 +91,17 @@ export function atomicWriteJson(file, value) {
     try {
       fs.renameSync(temp, file)
       ok = true
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/time.mjs", e) }
   }
   if (!ok) {
     try {
       fs.writeFileSync(file, text, 'utf8')
       ok = true
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/time.mjs", e) }
   }
   try {
     if (fs.existsSync(temp)) fs.unlinkSync(temp)
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/time.mjs", e) }
   return ok
 }
 
@@ -124,4 +128,17 @@ export function hmMinutes(text) {
   const mi = Number(m[2])
   if (!(h >= 0 && h < 24) || !(mi >= 0 && mi < 60)) return null
   return h * 60 + mi
+}
+
+/**
+ * 是否落在静音时段 [start, end)（2026-12-09 master 定：睡觉时段不叫醒）。
+ * 跨零点也认：start > end 时按「>= start 或 < end」。端点认不出就返回 false。
+ */
+export function inQuietRange(ms, startText, endText) {
+  const s = hmMinutes(startText)
+  const e = hmMinutes(endText)
+  if (s == null || e == null || s === e) return false
+  const p = bjParts(ms)
+  const m = p.h * 60 + p.mi
+  return s < e ? (m >= s && m < e) : (m >= s || m < e)
 }

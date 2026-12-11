@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 结论文字：工具返回的一行一类，以及 last-report.md 的完整报告。
 // 原则：每类一行结论 + 关键输出尾巴，不倒整段日志。
 import fs from 'node:fs'
@@ -100,6 +104,6 @@ export function readLast(dir) {
         `历史共 ${lines.length} 条（history.jsonl）`,
       )
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/report.mjs", e) }
   return out.join('\n')
 }

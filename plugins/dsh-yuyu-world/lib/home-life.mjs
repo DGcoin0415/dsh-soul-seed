@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 鱼世界 · 家里的事（2026-12-04 从 wake-tick.mjs 拆出来）
  *
@@ -58,7 +62,7 @@ export function makeHomeLife() {
           if (readingBook) pick = [readingBook.id, '续读一段书']
           else if (freshBook) pick = [freshBook.id, '读一段书']
           else pick = opts.find(([id]) => fresh(id)) || null
-          if (pick) {
+          if (pick && String(decideText).includes(pick[0])) {
             await callMcpTool('world_do', { id: pick[0] })
             recent[pick[0]] = now
             wake.lifeRecent = recent
@@ -85,7 +89,7 @@ export function makeHomeLife() {
           log(`给主人：${m[1]}`)
           did += 1
         }
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/home-life.mjs", e) }
     }
     return did
   }
@@ -140,10 +144,8 @@ export function makeHomeLife() {
         const done = await actOnDecision(dec, { callMcpTool, log, now, worldNow: decideText, imDir })
         if (done) {
           markDoing(wake, dec.decide.kind, now)
+          // 2026-12-07 master 定：执行完的回执只记日志，不再当成通知弹出来。
           log(`自主执行：${done}`)
-          if (!news().some((n) => String(typeof n === 'string' ? n : (n && (n.text || n.title)) || '').includes(done))) {
-            news().push(`自主执行：${done}`)
-          }
           did += 1
         }
       } catch (e5) {

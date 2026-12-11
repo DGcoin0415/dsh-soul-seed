@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 原子写：先写同目录临时文件再 rename，避免写一半断电/崩溃留下半截文件。
 // （写法照 dsh-misa-soul/lib/backup.mjs 的 atomicWrite。）
 //
@@ -20,7 +24,7 @@ export function atomicWrite(file, text) {
     fs.renameSync(tmp, file)
     return true
   } catch (err) {
-    try { fs.rmSync(tmp, { force: true }) } catch {}
+    try { fs.rmSync(tmp, { force: true }) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/atomic.mjs", e) }
     throw err
   }
 }
@@ -48,7 +52,7 @@ export function getUserId() {
   try {
     const info = os.userInfo()
     id = clean(info && info.username)
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/atomic.mjs", e) }
   if (!id) id = clean(process.env.USERNAME)
   if (!id) id = clean(process.env.USER)
   if (!id) id = clean(process.env.LOGNAME)

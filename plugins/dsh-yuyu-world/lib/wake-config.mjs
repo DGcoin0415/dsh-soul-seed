@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 鱼世界 · 唤醒配置（wake.json）读写与到点归一 2026-12-03 从 index.js 拆出
  * 文件路径和默认值由 index.js 注入；纯本地读写。
@@ -6,6 +10,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { readJson, atomicWriteJson, positiveNumber, parseAt, bjDateKey, atSlot } from './time.mjs'
 import { pruneRecentAgents } from './wake-agent.mjs'
+import { clampParam } from './param-bounds.mjs'
 
 export function makeWakeConfig({ WAKE_FILE, DEFAULT_WAKE_AT, DEFAULT_WAKE_CONFIG, WAKE_AT_WINDOW, WAKE_KINDS_DEFAULT }) {
   const DEFAULT_AT_TEXT = new Map(DEFAULT_WAKE_AT.map((x) => [x.at, x.text]))
@@ -51,6 +56,12 @@ export function makeWakeConfig({ WAKE_FILE, DEFAULT_WAKE_AT, DEFAULT_WAKE_CONFIG
     return best
   }
   
+  /** 静音时段端点：认 "HH:MM"/"H:MM"，认不出用默认（2026-12-09 加）。 */
+  function normalizeQuietAt(v, fallback) {
+    const s = String(v == null ? '' : v).trim().padStart(5, '0')
+    return parseAt(s) ? s : fallback
+  }
+
   function normalizeWakeConfig(raw) {
     const src = raw && typeof raw === 'object' ? raw : {}
     const kinds = Array.isArray(src.kinds)
@@ -58,16 +69,25 @@ export function makeWakeConfig({ WAKE_FILE, DEFAULT_WAKE_AT, DEFAULT_WAKE_CONFIG
       : WAKE_KINDS_DEFAULT.slice()
     return {
       enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_WAKE_CONFIG.enabled,
-      idleMin: Math.min(positiveNumber(src.idleMin, DEFAULT_WAKE_CONFIG.idleMin), 9),
-      gapMin: Math.min(positiveNumber(src.gapMin, DEFAULT_WAKE_CONFIG.gapMin), 5),
+      // 2026-12-09：上限不再写死在 9 / 5，统一按 param-bounds.mjs 夹，
+      // 否则自进化调完又被读回来顶回去（调了等于没调）。
+      idleMin: clampParam('idleMin', positiveNumber(src.idleMin, DEFAULT_WAKE_CONFIG.idleMin)),
+      gapMin: clampParam('gapMin', positiveNumber(src.gapMin, DEFAULT_WAKE_CONFIG.gapMin)),
       dayMax: positiveNumber(src.dayMax, DEFAULT_WAKE_CONFIG.dayMax),
-      // 限时活强制唤醒的最小间隔（分钟），0 = 不限制；最多 10 分钟
-      urgentGapMin: (() => {
-        const raw = Number(src.urgentGapMin)
-        const base = Number.isFinite(raw) && raw >= 0 ? raw : (DEFAULT_WAKE_CONFIG.urgentGapMin ?? 2)
-        return Math.min(base, 10)
-      })(),
+      // 限时活强制唤醒的最小间隔（分钟），0 = 不限制
+      urgentGapMin: clampParam(
+        'urgentGapMin',
+        (() => {
+          const raw = Number(src.urgentGapMin)
+          const base = Number.isFinite(raw) && raw >= 0 ? raw : (DEFAULT_WAKE_CONFIG.urgentGapMin ?? 2)
+          return base
+        })(),
+      ),
       kinds,
+      // 2026-12-09 master 定：睡觉时段静音（默认 23:00–07:30），人在睡就一条都不叫。
+      quietEnabled: src.quietEnabled !== false,
+      quietStart: normalizeQuietAt(src.quietStart, DEFAULT_WAKE_CONFIG.quietStart || '23:00'),
+      quietEnd: normalizeQuietAt(src.quietEnd, DEFAULT_WAKE_CONFIG.quietEnd || '07:30'),
       // 没配过用默认时刻表；配成 [] 就是清空、不按到点叫
       wakeAt: Array.isArray(src.wakeAt) ? normalizeWakeAt(src.wakeAt) : DEFAULT_WAKE_CONFIG.wakeAt.map((x) => ({ ...x })),
       target: String(src.target || '').trim(),
@@ -123,7 +143,7 @@ export function makeWakeConfig({ WAKE_FILE, DEFAULT_WAKE_AT, DEFAULT_WAKE_CONFIG
         if (!(Number(merged[id]) >= ts)) merged[id] = ts
       }
       wake.recentAgents = pruneRecentAgents(merged, Date.now())
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/wake-config.mjs", e) }
     atomicWriteJson(WAKE_FILE, wake)
   }
   
@@ -132,7 +152,7 @@ export function makeWakeConfig({ WAKE_FILE, DEFAULT_WAKE_AT, DEFAULT_WAKE_CONFIG
       // wake.json 所在目录（~/.dsh/yuyu）和它的 log 子目录；不再依赖注入的 YUYU_DIR/LOG_DIR
       fs.mkdirSync(path.dirname(WAKE_FILE), { recursive: true })
       fs.mkdirSync(path.join(path.dirname(WAKE_FILE), 'log'), { recursive: true })
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/wake-config.mjs", e) }
     if (!fs.existsSync(WAKE_FILE)) saveWake(normalizeWakeFile({}))
     return readWake()
   }

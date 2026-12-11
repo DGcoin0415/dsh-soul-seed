@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../_shared/silent.mjs'
+
 // dsh-tracks — 把运维页「固定轨道」小节接成插件工具。
 //
 // 提供 track 工具：list / show / search / add / log。
@@ -11,6 +15,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { isYuyuWakeSession } from '../_shared/yuyu-session.mjs'
 import { recordHeartbeat } from '../_shared/inject-heartbeat.mjs'
 
 export const name = 'dsh-tracks'
@@ -33,7 +38,9 @@ const DEFAULTS = {
   // 注入时加的标题（别注入空标题）
   hardRulesTitle: '## 硬约束（每轮必看）',
   // 注入文本总长上限（字符，含标题），超了截断并加 …
-  maxChars: 900
+  maxChars: 900,
+  // 跑前查轨道（2026-12-10 master 定）：命中轨道的命令第一次拦下来给全文
+  guardBeforeRun: true
 }
 
 // ---------- 路径与配置（都按调用时解析，测试可临时改环境变量） ----------
@@ -245,6 +252,16 @@ export function hardRulesPrompt(override) {
   } catch (err) {
     pluginLog(`硬约束拼装失败：${(err && err.stack) || err}`)
     return ''
+  }
+}
+
+// 2026-12-07 注入压缩开关：开着就不注硬约束全文，让位给 misa-soul 的 misa-compact 段
+function compactInjectOn() {
+  try {
+    const dir = process.env.DSH_SOUL_DIR || path.join(os.homedir(), '.dsh', 'im')
+    return JSON.parse(fs.readFileSync(path.join(dir, 'shared', '.inject-compact.json'), 'utf8')).enabled === true
+  } catch {
+    return false
   }
 }
 
@@ -574,6 +591,65 @@ function resultLooksOk(result) {
   }
 }
 
+const AUTO_KEEP = 12
+
+function autoDraftArchiveFile() {
+  let month = 'unknown'
+  try {
+    month = new Date().toISOString().slice(0, 7).replace('-', '')
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
+  return path.join(path.dirname(trackFile()), '归档', `运维-自动轨道草稿-${month}.md`)
+}
+
+/** 待审小节只留最近 AUTO_KEEP 条；更早的挪到归档页，运维.md 不再无限长 */
+function archiveOldDrafts(blocks) {
+  if (!blocks.length) return
+  try {
+    const file = autoDraftArchiveFile()
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const stamp = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+    const head = fs.existsSync(file)
+      ? fs.readFileSync(file, 'utf8').trimEnd()
+      : `# 运维 · 自动轨道草稿归档\n\n> 从 运维.md 的「自动轨道·待审」轮出来，主页面只留最近几条，旧命令来这里搜。`
+    atomicWriteFile(
+      file,
+      `${head}\n\n<!-- 归档于 ${stamp}，共 ${blocks.length} 条 -->\n\n${blocks.map((b) => b.trimEnd()).join('\n\n')}\n`,
+    )
+  } catch (err) {
+    pluginLog(`自动铺轨：旧草稿归档失败（不影响本次写入）：${err.message}`)
+  }
+}
+
+function rebuildAutoSection(raw, header, block) {
+  const at = raw.indexOf(header)
+  let end = raw.indexOf('\n## ', at + header.length)
+  if (end === -1) end = raw.length
+  const autoIdx = raw.indexOf('<!-- AUTO-TRACKS:', at + header.length)
+  if (autoIdx !== -1 && autoIdx < end) end = autoIdx
+  const lines = raw.slice(at, end).split('\n').slice(1)
+  const drafts = []
+  let cur = null
+  for (const line of lines) {
+    if (/^- 自动轨道·/.test(line)) {
+      if (cur) drafts.push(cur.join('\n'))
+      cur = [line]
+    } else if (cur) {
+      // 旧介绍行会粘在上一个草稿块的尾巴上（2026-12-06 检查时发现），剔除，避免越攒越多
+      if (/^- （dsh-tracks 自动抽的命令序列/.test(line)) continue
+      cur.push(line)
+    }
+  }
+  if (cur) drafts.push(cur.join('\n'))
+  drafts.unshift(block)
+  archiveOldDrafts(drafts.splice(AUTO_KEEP))
+  const intro = `- （dsh-tracks 自动抽的命令序列，审过再挪进上面的固定轨道；本段只留最近 ${AUTO_KEEP} 条，更早的已归档到 \`shared\\资料\\归档\\运维-自动轨道草稿-<月份>.md\`）`
+  const before = raw.slice(0, at)
+  let tail = raw.slice(end)
+  if (tail && !tail.startsWith('\n')) tail = '\n' + tail
+  const rebuilt = [header, '', intro, '', ...drafts.map((d) => d.trimEnd())].join('\n')
+  return `${before}${rebuilt}\n${tail}`
+}
+
 function appendAutoDraft(cmds) {
   const file = trackFile()
   let raw = ''
@@ -583,23 +659,21 @@ function appendAutoDraft(cmds) {
     raw = ''
   }
   const stamp = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
-  const day = stamp.slice(0, 10)
+  const day = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })
   const header = '## 自动轨道·待审'
   const block = [
     `- 自动轨道·${day} 草稿（${stamp} 抽的，审过挪进固定轨道）：`,
     ...cmds.map((c, i) => `  ${i + 1}. ${String(c).replace(/\s+/g, ' ').slice(0, 160)}`),
     '  ↳ 退回：没验证过的段落别当固定轨道用',
   ].join('\n')
-  const idx = raw.indexOf(header)
-  if (idx >= 0) {
-    const end = raw.indexOf('\n', idx)
-    raw = end === -1 ? raw + '\n' + block : raw.slice(0, end + 1) + '\n' + block + raw.slice(end + 1)
+  if (raw.includes(header)) {
+    raw = rebuildAutoSection(raw, header, block)
   } else {
     raw =
       raw.replace(/\s*$/, '') +
       '\n\n' +
       header +
-      '\n\n- （dsh-tracks 自动抽的命令序列，审过再挪进上面的固定轨道）\n\n' +
+      `\n\n- （dsh-tracks 自动抽的命令序列，审过再挪进上面的固定轨道；本段只留最近 ${AUTO_KEEP} 条，更早的已归档到 \`shared\\资料\\归档\\运维-自动轨道草稿-<月份>.md\`）\n\n` +
       block +
       '\n'
   }
@@ -646,6 +720,131 @@ export function run(args = {}) {
   }
 }
 
+// ---------- 跑前查轨道（2026-12-10 master 定） ----------
+// 轨道名和正文里的脚本/命令文件名当「指纹」，命令里出现就认为这事以前做过、有轨道。
+// 命中后第一次 deny，把轨道全文交给模型；同一会话同一条轨道只拦一次。
+const SCRIPT_RE = /[A-Za-z0-9_.\-\\/]+\.(?:ps1|cmd|bat|mjs|cjs|js|sh|py|exe)\b/gi
+const guardSeen = new Map() // sid -> Set<轨道名>
+
+/** 一条轨道的指纹：正文里的脚本/命令文件名（取 basename）+ 轨道名本身。 */
+export function guardFingerprints(item) {
+  const out = new Set()
+  for (const m of String(item.text || '').match(SCRIPT_RE) || []) {
+    const base = m.split(/[\\/]/).pop().toLowerCase()
+    if (base && base.length >= 5) out.add(base)
+  }
+  const nm = String(item.name || '').trim().toLowerCase()
+  if (nm.length >= 2) out.add(nm)
+  return [...out]
+}
+
+/** 拿命令文本比对轨道，返回命中的那条（没有就 null）。
+ *  2026-12-10 master 定「各功能用各自轨道、别每次搜全部」：
+ *  ① 建倒排索引（脚本名 → 轨道），文件没变就复用，不重读不重解析；
+ *  ② 命令里出现的文件名直接查表，不遍历轨道；
+ *  ③ 同一个脚本名出现在多条轨道时，只归「正文里它出现位置最靠前」的那条，
+ *     也就是这条轨道的主命令，跨功能不互相抢；
+ *  ④ 通用运行时/检查工具（GENERIC_FP）不当判据。 */
+const GENERIC_FP = new Set([
+  'node.exe', 'python.exe', 'python', 'explorer.exe', 'wmic.exe', 'cmd.exe',
+  'powershell.exe', 'pwsh.exe', 'pnpm.cjs', 'npm', 'main.py', 'index.js', 'xx.mjs', 'undefined',
+  // 检查类通用工具：到处都在跑，拿来当轨道判据只会天天误拦
+  'check-loaded.mjs', 'bom-check.mjs', 'path-check.mjs', 'scan-self.mjs'
+])
+
+const guardCache = { key: '', index: null }
+
+function buildGuardIndex() {
+  const file = trackFile()
+  let st
+  try {
+    st = fs.statSync(file)
+  } catch {
+    return null
+  }
+  const key = `${file}|${st.mtimeMs}|${st.size}`
+  if (guardCache.key === key && guardCache.index) return guardCache.index
+  const parsed = parseTracks(loadLines(file))
+  if (!parsed.ok) return null
+  const byScript = new Map() // 脚本名 -> { track, pos }
+  const names = []
+  for (const it of parsed.items) {
+    const nm = String(it.name || '').trim()
+    if (nm && nm !== 'undefined') names.push({ lower: nm.toLowerCase(), track: it })
+    let pos = 0
+    for (const m of String(it.text || '').match(SCRIPT_RE) || []) {
+      const base = m.split(/[\\/]/).pop().toLowerCase()
+      if (base && base.length >= 5 && !GENERIC_FP.has(base)) {
+        const cur = byScript.get(base)
+        // 位置更靠前的赢：那个脚本才是这条轨道的主命令
+        if (!cur || pos < cur.pos) byScript.set(base, { track: it, pos })
+      }
+      pos++
+    }
+  }
+  const index = { byScript, names }
+  guardCache.key = key
+  guardCache.index = index
+  return index
+}
+
+export function matchTrack(cmd) {
+  const text = String(cmd || '').toLowerCase()
+  if (!text) return null
+  const index = buildGuardIndex()
+  if (!index) return null
+  // ① 命令里写了的文件名，直接查倒排（不遍历轨道）
+  for (const m of String(cmd).match(SCRIPT_RE) || []) {
+    const base = m.split(/[\\/]/).pop().toLowerCase()
+    const hit = index.byScript.get(base)
+    if (hit) return hit.track
+  }
+  // ② 命令里直接写了轨道名（中文名走这条）
+  for (const n of index.names) {
+    if (n.lower.length >= 2 && text.includes(n.lower)) return n.track
+  }
+  return null
+}
+
+/** tools/pre-execute 钩子：命中轨道且本会话没给过 → deny，reason 带轨道全文。 */
+export function handlePreExecute(exec, next) {
+  try {
+    if (readConfig().guardBeforeRun === false) return next()
+    const toolName = String(exec?.name || '')
+    if (!isShellTool(toolName)) return next()
+    const cmd = cmdOf(exec?.args)
+    if (!cmd) return next()
+    // 只读命令、以及本来就在查轨道的命令，不拦
+    if (AUTO_READONLY.test(cmd.trim())) return next()
+    if (/运维\.md|dsh-tracks|track\.mjs|\btrack\s+(list|show|search)\b/i.test(cmd)) return next()
+    const hit = matchTrack(cmd)
+    if (!hit) return next()
+    const sid = String(exec?.agent?.session?.id || exec?.session?.id || exec?.sessionId || 'unknown')
+    let seen = guardSeen.get(sid)
+    if (!seen) {
+      seen = new Set()
+      guardSeen.set(sid, seen)
+    }
+    if (seen.has(hit.name)) return next()
+    seen.add(hit.name)
+    if (seen.size > 200) seen.clear()
+    pluginLog(`跑前查轨道：拦下 ${toolName}（命中「${hit.name}」）`)
+    return Promise.resolve({
+      kind: 'deny',
+      reason: [
+        `这条命令撞上固定轨道「${hit.name}」，先照轨道走：`,
+        '',
+        hit.body.join('\n'),
+        '',
+        '看完按轨道重发命令。同一条轨道本会话只拦这一次，再发就放行。'
+      ].join('\n')
+    })
+  } catch (e) {
+    silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e)
+    return next()
+  }
+}
+
 // 工具执行后钩子的处理逻辑（抽出来是为了能单测「一定调 next」——2026-12-03 踩过不调 next 整条工具链挂掉）
 function handlePostExecute(exec, result, next) {
   try {
@@ -666,16 +865,28 @@ function handlePostExecute(exec, result, next) {
         if (buf.timer.unref) buf.timer.unref()
       }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
   // 关键：必须把控制权交回下一环，否则整个工具链拿到 undefined
   if (typeof next === 'function') return next()
 }
 
 export function apply(ctx) {
+  // ------------------------------------------------ 跑前查轨道（2026-12-10 master 定）
+  // 「做以前做过的事，先看轨道」：命中轨道指纹的 shell 命令，第一次拦下来、
+  // 把那条轨道全文当 reason 交回模型，同一会话同一条轨道看过就放行。
+  // 以前这里写着「DSH 没有执行前拦截」，那是 2026-12-02 的判断，现在有 tools/pre-execute。
+  try {
+    if (readConfig().guardBeforeRun === false) pluginLog('跑前查轨道：配置 guardBeforeRun=false，不挂钩子')
+    else ctx.on('tools/pre-execute', handlePreExecute)
+  } catch (err) {
+    pluginLog(`跑前查轨道没挂上：${(err && err.stack) || err}`)
+  }
+
   // ------------------------------------------------ 自动铺轨（2026-12-03 master 定）
   // 监听工具执行：成功且非只读的 shell 命令攒进会话缓冲，空闲 45 秒后抽成待审草稿。
   try {
-    ctx.on('tools/post-execute', handlePostExecute)
+    if (readConfig().autoDraft === false) pluginLog('自动铺轨：配置 autoDraft=false，不挂钩子')
+    else ctx.on('tools/post-execute', handlePostExecute)
   } catch (err) {
     pluginLog(`自动铺轨监听没挂上：${(err && err.stack) || err}`)
   }
@@ -720,13 +931,13 @@ export function apply(ctx) {
               try {
                 if (session?.status === 'idle') session.followup(msg)
                 else session.inject(msg)
-              } catch {}
-            } catch {}
+              } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
+            } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
           },
         )
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
     })
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
 
   ctx.inject(['tools'], (toolCtx) => {
     try {
@@ -786,7 +997,13 @@ export function apply(ctx) {
           }
         }
         promptCtx.effect(
-          () => prompt.section({ name: 'dsh-tracks-hard-rules', order: 166, text }),
+          () => prompt.section({
+            name: 'dsh-tracks-hard-rules',
+            order: 166,
+            // 2026-12-06 master 定：游玩/接管鱼世界的会话不注硬约束——那几条是插件运维、推仓库、子代理收尾，
+            // 玩鱼世界用不上；红线由「鱼世界玩家版」人设自带。
+            text: (context) => (isYuyuWakeSession(context?.agent?.session) || compactInjectOn() ? '' : text()),
+          }),
           'dsh-tracks: 硬约束每轮注入'
         )
       } catch (err) {

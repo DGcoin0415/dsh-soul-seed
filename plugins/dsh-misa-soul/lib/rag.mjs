@@ -1,8 +1,15 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 模糊回忆：把长对话原文切块、向量化、存本地索引，按语义检索。
 // 精确的东西（人设、规矩、账本）仍在文本树里，这条只管「想不起在哪提过」。
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+// 2026-12-11 接线（借 dsh-forget-me-not 的衰减 + dsh-auto-memory 的信任态）：
+// 召回打分不再是「越像就越前」，还要看这条够不够牢、可不可信。
+import { keyOf as memKeyOf, strengthOf, trustOf, reinforce, scoreFactor, audit as memAudit } from './mem-state.mjs'
 
 // 向量化：智谱优先（便宜、有额度），dashscope 兜底，本地 Ollama 再兜一层；RAG_EMBED 可改顺序
 const PROVIDERS = {
@@ -46,8 +53,12 @@ export const longDir = () => {
   if (fs.existsSync(legacy)) return legacy
   return leaves
 }
-export const indexDir = () => path.join(soulDir(), 'shared', '向量')
-const indexFile = () => path.join(indexDir(), 'index.json')
+// 2026-12-07 两套向量合一：rag 的块向量并进 memory-index/vector-index.json 的 soul 段，
+// 和 memory_search 共用一份库、一套 bge-m3（1024 维）。旧 shared/向量 已整份迁走。
+export const indexDir = () => process.env.DSH_MEMORY_INDEX || path.join(os.homedir(), '.dsh', 'memory-index')
+const storeFile = () => path.join(indexDir(), 'vector-index.json')
+const legacyBin = () => path.join(soulDir(), 'shared', '向量', 'index.bin')
+const legacyMeta = () => path.join(soulDir(), 'shared', '向量', 'index.meta.json')
 
 function readKey(keyName) {
   if (keyName === 'local') return 'ollama' // 本机 Ollama 不校验 key，给个占位
@@ -56,7 +67,7 @@ function readKey(keyName) {
     try {
       const j = JSON.parse(fs.readFileSync(f, 'utf8'))
       if (j[keyName]) return j[keyName]
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/rag.mjs", e) }
   }
   const p = PROVIDERS[keyName]
   return (p && process.env[p.env]) || ''
@@ -126,49 +137,65 @@ function tokens(s) {
   return out
 }
 
-// 2026-11-04：向量改成二进制存，JSON 存浮点文本太占地方（703 块 1024 维 = 15 MB）
-const binFile = () => path.join(indexDir(), 'index.bin')
-const metaFile = () => path.join(indexDir(), 'index.meta.json')
+// 块向量跟着 memory-index 的库走：soul 段里存 chunks/scales/q（base64 int8），不再单独开 bin 文件。
+
+/** 把 soul 段（int8 量化，每块一个缩放系数）还原成 float 向量。 */
+function dequantSoul(soul) {
+  const dim = Number(soul.dim) || 1024
+  const qbuf = Buffer.from(String(soul.q || ''), 'base64')
+  const scales = Array.isArray(soul.scales) ? soul.scales : []
+  const n = Math.min(soul.chunks.length, Math.floor(qbuf.length / dim))
+  const chunks = soul.chunks.slice(0, n).map((c, i) => {
+    const scale = Number(scales[i]) || 0
+    const v = new Array(dim)
+    const off = i * dim
+    for (let k = 0; k < dim; k++) v[k] = qbuf.readInt8(off + k) * scale
+    return { ...c, v }
+  })
+  return { version: 3, model: soul.model || EMBED_MODEL, dim, chunks, builtAt: soul.builtAt }
+}
+
+/** 迁移前的老库（index.bin + index.meta.json），只在没找到新库时兜底读一次。 */
+function readLegacyBin(binPath, metaPath) {
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+  const dim = Number(meta.dim) || 1024
+  const buf = fs.readFileSync(binPath)
+  const quant = Number(meta.version) >= 3 && meta.quant === 'i8'
+  if (quant) {
+    const n = Math.min(meta.chunks.length, Math.floor(buf.length / (dim + 4)))
+    const chunks = meta.chunks.slice(0, n).map((c, i) => {
+      const scale = buf.readFloatLE(i * 4) || 0
+      const v = new Array(dim)
+      const off = n * 4 + i * dim
+      for (let k = 0; k < dim; k++) v[k] = buf.readInt8(off + k) * scale
+      return { ...c, v }
+    })
+    return { version: 3, model: meta.model || EMBED_MODEL, dim, chunks }
+  }
+  const total = Math.floor(buf.length / 4)
+  const n = Math.min(meta.chunks.length, Math.floor(total / dim))
+  const flat = new Float32Array(buf.buffer, buf.byteOffset, n * dim)
+  const chunks = meta.chunks.slice(0, n).map((c, i) => ({
+    ...c,
+    v: Array.from(flat.subarray(i * dim, (i + 1) * dim)),
+  }))
+  return { version: 2, model: meta.model || EMBED_MODEL, dim, chunks }
+}
 
 export function loadIndex() {
-  // 新格式：index.bin + index.meta.json（不含向量的块信息）
-  //   v2 = Float32 连续存；v3 = int8 量化（每块一个 float32 缩放系数 + dim 个 int8）
-  //   2026-11-24 master 让瘦身：1581 块 × 1024 维，Float32 要 6.2MB，int8 只要 1.6MB。
+  // 新：memory-index/vector-index.json 的 soul 段，跟 memory_search 的 items 同一份库
+  //   chunks 只有块信息；scales[i] 是第 i 块的缩放系数；q 是所有块的 int8 向量拼起来再 base64
   try {
-    if (fs.existsSync(binFile()) && fs.existsSync(metaFile())) {
-      const meta = JSON.parse(fs.readFileSync(metaFile(), 'utf8'))
-      const dim = Number(meta.dim) || 1024
-      const buf = fs.readFileSync(binFile())
-      const quant = Number(meta.version) >= 3 && meta.quant === 'i8'
-      if (quant) {
-        const n = Math.min(meta.chunks.length, Math.floor((buf.length - 0) / (dim + 4)))
-        const hdr = 0
-        const qBase = n * 4
-        const chunks = meta.chunks.slice(0, n).map((c, i) => {
-          const scale = buf.readFloatLE(hdr + i * 4) || 0
-          const v = new Array(dim)
-          const off = qBase + i * dim
-          for (let k = 0; k < dim; k++) v[k] = buf.readInt8(off + k) * scale
-          return { ...c, v }
-        })
-        return { version: 3, model: meta.model || EMBED_MODEL, dim, chunks }
-      }
-      const total = Math.floor(buf.length / 4)
-      const n = Math.min(meta.chunks.length, Math.floor(total / dim))
-      const flat = new Float32Array(buf.buffer, buf.byteOffset, n * dim)
-      const chunks = meta.chunks.slice(0, n).map((c, i) => ({
-        ...c,
-        v: Array.from(flat.subarray(i * dim, (i + 1) * dim)),
-      }))
-      return { version: 2, model: meta.model || EMBED_MODEL, dim, chunks }
+    const store = JSON.parse(fs.readFileSync(storeFile(), 'utf8'))
+    if (store && store.soul && Array.isArray(store.soul.chunks)) return dequantSoul(store.soul)
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/rag.mjs", e) }
+  // 兜底：迁移前的老库还在就直接读
+  try {
+    if (fs.existsSync(legacyBin()) && fs.existsSync(legacyMeta())) {
+      return readLegacyBin(legacyBin(), legacyMeta())
     }
-  } catch {}
-  // 旧格式兜底，读到了下次保存会自动转成新的
-  try {
-    return JSON.parse(fs.readFileSync(indexFile(), 'utf8'))
-  } catch {
-    return { version: 1, model: EMBED_MODEL, chunks: [] }
-  }
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/rag.mjs", e) }
+  return { version: 1, model: EMBED_MODEL, chunks: [] }
 }
 
 export function saveIndex(idx) {
@@ -176,7 +203,8 @@ export function saveIndex(idx) {
   const dim = Number(idx.dim) || idx.chunks[0]?.v?.length || 1024
   const n = idx.chunks.length
   // v3：每块算一个 maxAbs，缩到 int8（-127..127），重建时乘回来。
-  const buf = Buffer.alloc(n * 4 + n * dim)
+  const qbuf = Buffer.alloc(n * dim)
+  const scales = new Array(n)
   const chunks = idx.chunks.map((c, i) => {
     const v = c.v || []
     let maxAbs = 0
@@ -185,45 +213,49 @@ export function saveIndex(idx) {
       if (x > maxAbs) maxAbs = x
     }
     const scale = maxAbs > 0 ? maxAbs / 127 : 0
-    buf.writeFloatLE(scale, i * 4)
-    const off = n * 4 + i * dim
+    scales[i] = scale
     for (let k = 0; k < dim; k++) {
       const q = scale ? Math.max(-127, Math.min(127, Math.round((Number(v[k]) || 0) / scale))) : 0
-      buf.writeInt8(q, off + k)
+      qbuf.writeInt8(q, i * dim + k)
     }
     const { v: _drop, ...rest } = c
     return rest
   })
-
+  // 写之前重新读一遍最新文件：别把 memory_search 的 items（或刚写进去的东西）冲掉
+  let store = { model: '', dim: 0, at: null, items: [] }
+  try {
+    store = JSON.parse(fs.readFileSync(storeFile(), 'utf8'))
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/rag.mjs", e) }
+  store.soul = {
+    version: 3,
+    quant: 'i8',
+    model: idx.model || EMBED_MODEL,
+    dim,
+    builtAt: idx.builtAt || new Date().toISOString(),
+    at: new Date().toISOString(),
+    chunks,
+    scales,
+    q: qbuf.toString('base64'),
+  }
+  const tmp = storeFile() + '.tmp'
+  fs.writeFileSync(tmp, JSON.stringify(store), 'utf8')
   // Windows 上目标文件偶尔被别的进程占着，rename 会 EPERM；重试几次，不行就复制覆盖
-  const put = (from, to) => {
-    for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 5; i++) {
+    try {
+      fs.renameSync(tmp, storeFile())
+      return
+    } catch {
       try {
-        fs.renameSync(from, to)
+        fs.copyFileSync(tmp, storeFile())
+        fs.unlinkSync(tmp)
         return
       } catch {
-        try {
-          fs.copyFileSync(from, to)
-          fs.unlinkSync(from)
-          return
-        } catch {
-          const until = Date.now() + 200
-          while (Date.now() < until) {}
-        }
+        const until = Date.now() + 200
+        while (Date.now() < until) {}
       }
     }
-    throw new Error(`写不进索引：${to}`)
   }
-  const metaTmp = metaFile() + '.tmp'
-  fs.writeFileSync(metaTmp, JSON.stringify({ version: 3, quant: 'i8', model: idx.model, dim, chunks }), 'utf8')
-  put(metaTmp, metaFile())
-  const binTmp = binFile() + '.tmp'
-  fs.writeFileSync(binTmp, buf)
-  put(binTmp, binFile())
-  // 旧 JSON 不再用，删掉省地方
-  try {
-    if (fs.existsSync(indexFile())) fs.unlinkSync(indexFile())
-  } catch {}
+  throw new Error(`写不进向量库：${storeFile()}`)
 }
 
 /**
@@ -331,9 +363,136 @@ const dot = (a, b) => {
   return s
 }
 
+/**
+ * 得分校准（2026-12-10 master 定，借检索评测的 Pure-F-Cal 思路）：
+ * vec 是余弦（0~1），kw 是 idf 加权命中分（0~几），量纲不同，直接 0.7/0.3 相加
+ * 会偏向量或偏字面。各自在本查询的候选里 min-max 归一到 0~1，再融合。
+ * 同时保留 scoreRaw（未校准的原始融合分），QPP 门控和重排触发要用它判断「绝对水平」。
+ */
+export function calibrate(rows) {
+  const mm = (arr) => {
+    let lo = Infinity
+    let hi = -Infinity
+    for (const x of arr) {
+      if (x < lo) lo = x
+      if (x > hi) hi = x
+    }
+    if (!Number.isFinite(lo) || hi - lo < 1e-9) return () => 0
+    return (x) => (x - lo) / (hi - lo)
+  }
+  const fnV = mm(rows.map((r) => r.vec))
+  const fnK = mm(rows.map((r) => r.kw))
+  for (const r of rows) {
+    const vn = fnV(r.vec)
+    const kn = fnK(r.kw)
+    r.vecN = Number(vn.toFixed(4))
+    r.kwN = Number(kn.toFixed(4))
+    r.scoreRaw = Number(r.score)
+    r.score = Number((vn * W_VEC + kn * W_KW).toFixed(4))
+  }
+  return rows
+}
+
+/**
+ * QPP 门控（2026-12-10 master 定）：查得没底的时候别硬返回几条凑数。
+ * 判据用原始分：top1 的向量余弦低、字面也几乎不命中、前几名又挤在一起没区分度，
+ * 就判定「查不到」，返回空 hits，让上层直接说查不到——治硬编。
+ */
+// 阈值按实测分布定（2026-12-10）：bge-m3 上真相关 top1 余弦最低 0.56，完全无关 0.38~0.42；
+// 保守取值只拦「明显没底」（北京景点 0.385 这种），宁漏不误杀。
+const QPP_MIN_VEC = Number(process.env.RAG_QPP_MIN || 0.48)
+const QPP_MIN_KW = Number(process.env.RAG_QPP_KW || 0.20)
+export function qppGate(scored) {
+  const top1 = scored[0]
+  if (!top1) return { pass: false }
+  const top3 = scored[Math.min(2, scored.length - 1)]
+  const vec = Number(top1.vec) || 0
+  const kw = Number(top1.kw) || 0
+  const gap = (Number(top1.score) || 0) - (Number(top3?.score) || 0)
+  if (vec >= QPP_MIN_VEC) return { pass: true }
+  if (kw >= QPP_MIN_KW) return { pass: true }
+  if (gap >= 0.05) return { pass: true }
+  return { pass: false, vec, kw, gap: Number(gap.toFixed(3)) }
+}
+
+/**
+ * 预算打包（2026-12-10 master 定）：按条数和字数硬预算挑证据，
+ * 同文件相近片段去重（同 file + 前 80 字相同算重复），超长跳过给后面短的让位。
+ */
+export function packHits(hits, { maxItems = 8, maxChars = 2400 } = {}) {
+  const out = []
+  const seen = new Set()
+  let used = 0
+  for (const h of hits) {
+    if (out.length >= maxItems) break
+    const text = String(h.text || '')
+    const key = `${h.file}|${text.slice(0, 80)}`
+    if (seen.has(key)) continue
+    if (out.length > 0 && used + text.length > maxChars) continue
+    seen.add(key)
+    out.push(h)
+    used += text.length
+  }
+  return { hits: out, used, budget: maxChars }
+}
+
+/**
+ * 本地重排（2026-12-10 master 定：智谱 rerank 余额不足，改接本地）：
+ * 用本机 ollama 的 qwen2.5:1.5b 当小裁判，逐条给 0-10 相关度分。
+ * 串行打分（批量格式不稳、容易漏项），只给低分灰色区的候选打分，最多 8 条。
+ * 本机不可用就返回 null，上层再退智谱或直接不重排。
+ */
+const OLLAMA_BASE = process.env.RAG_OLLAMA || 'http://127.0.0.1:11434'
+const OLLAMA_RERANK_MODEL = process.env.RAG_RERANK_MODEL || 'qwen2.5:1.5b'
+async function scoreOne(query, text) {
+  const prompt =
+    '判断下面段落和问题的相关度，只回一个 0-10 的整数，不要解释。\n' +
+    '分档：0=完全无关；2=只沾一个无关的词；5=部分相关但不是这件事；8=直接讲这件事；10=完全命中。\n' +
+    '问题：' +
+    query +
+    '\n段落：' +
+    String(text).slice(0, 300)
+  const r = await fetch(OLLAMA_BASE + '/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(10000),
+    body: JSON.stringify({
+      model: OLLAMA_RERANK_MODEL,
+      stream: false,
+      options: { temperature: 0, num_predict: 8 },
+      messages: [{ role: 'user', content: prompt }],
+    }),
+  })
+  if (!r.ok) throw new Error('ollama ' + r.status)
+  const j = await r.json()
+  const m = /(?:^|[^0-9])(10|[0-9])(?:[^0-9]|$)/.exec(String(j.message?.content || ''))
+  if (!m) throw new Error('分数解析失败')
+  return Number(m[1]) / 10
+}
+async function localRerank(query, candidates) {
+  if (!candidates.length) return null
+  try {
+    const out = []
+    for (const c of candidates) {
+      let s = null
+      try {
+        s = await scoreOne(query, c.text)
+      } catch {
+        s = null
+      }
+      out.push({ ...c, score: s === null ? Number(c.score) : Number(s.toFixed(3)), reranked: s !== null })
+    }
+    // 一条都没打上分 = 本机不可用，交给上层兜底
+    if (!out.some((x) => x.reranked)) return null
+    out.sort((a, b) => b.score - a.score)
+    return out
+  } catch {
+    return null
+  }
+}
+
 /** 低分兜底用的重排：只在检索明显没底的时候调一次智谱 rerank。 */
-async function tryRerank(query, candidates) {
-  const key = readKey('zhipu')
+async function tryRerank(query, candidates) {  const key = readKey('zhipu')
   if (!key || !candidates.length) return null
   try {
     const r = await fetch('https://open.bigmodel.cn/api/paas/v4/rerank', {
@@ -357,7 +516,7 @@ async function tryRerank(query, candidates) {
 }
 
 /** 语义检索（混检：向量 + 关键词）。HYBRID=0 时退回纯向量，方便对比。 */
-export async function recall(query, topK = 5) {
+async function recallInner(query, topK = 5) {
   const idx = loadIndex()
   if (!idx.chunks.length) return { hits: [], note: '索引是空的，先跑一次 rag-index' }
   // 索引是按哪个模型建的就得用哪个查：换了 provider、维度不同，混着算全是错数
@@ -388,24 +547,61 @@ export async function recall(query, topK = 5) {
     }
     return { ...c, vec: Number(vec.toFixed(3)), kw: Number(kw.toFixed(3)), score: hybrid ? vec * W_VEC + kw * W_KW : vec }
   })
+  if (hybrid) calibrate(scored)
   scored.sort((a, b) => b.score - a.score)
+  // 2026-12-11 接线：信任 + 强度
+  //   ① disputed / superseded 的片段直接踢出候选（跟 dsh-auto-memory 一个口径：有争议的不外流）
+  //   ② verified 的略微提前，candidate 的略微靠后
+  //   ③ 强度低的降权（很久没被想起的东西，别抢新事的位）
+  // 开关 MEM_TRUST=0 可整体关掉，回到纯相似度排序。
+  const trustOn = process.env.MEM_TRUST !== '0'
+  if (trustOn) {
+    const kept = []
+    for (const s of scored) {
+      const k = memKeyOf(s.file, s.text)
+      const trust = trustOf(k)
+      const st = strengthOf(k)
+      const f = scoreFactor(trust, st)
+      if (f === 0) continue // 有争议 / 已作废：不注入
+      s.trust = trust
+      s.strength = Number(st.toFixed(3))
+      s.score = Number((Number(s.score) * f).toFixed(4))
+      kept.push(s)
+    }
+    scored.length = 0
+    scored.push(...kept)
+    scored.sort((a, b) => b.score - a.score)
+  }
   // 低分兜底：top1 分低、前三又几乎没区分度，说明这次检索没底，才调一次重排；
-  // 平常不调，省延迟也省重排的钱。
+  // 平常不调，省延迟也省重排的钱。用 scoreRaw（未校准的原始融合分）判断绝对水平。
   const top1 = scored[0]
   const top3 = scored[Math.min(2, scored.length - 1)]
-  if (hybrid && top1 && top1.score < 0.45 && top1.score - (top3?.score || 0) < 0.02) {
-    const rr = await tryRerank(query, scored.slice(0, 20))
+  const top1Raw = Number(top1?.scoreRaw ?? top1?.score ?? 0)
+  const top3Raw = Number(top3?.scoreRaw ?? top3?.score ?? 0)
+  if (hybrid && top1 && top1Raw < 0.45 && top1Raw - top3Raw < 0.02) {
+    // 先本地小裁判（免费、快），本机不可用再退智谱（余额不足时会失败，等于不重排）
+    const rr =
+      (process.env.RAG_RERANK === 'zhipu' ? null : await localRerank(query, scored.slice(0, 8))) ||
+      await tryRerank(query, scored.slice(0, 20))
+    // 重排后也过一道门：本地小裁判最高分都不到 0.5，说明候选没一个对得上，别硬答。
     if (rr && rr.length) {
+      if (rr[0].reranked && Number(rr[0].score) < 0.5) {
+        return {
+          hits: [],
+          note: `重排后仍没对得上的（top ${Number(rr[0].score).toFixed(2)}）——这次没查到，别硬答`,
+        }
+      }
+      const reranked = rr.slice(0, kWant).map(({ text, file, score, dates, who, vec, kw }) => ({
+        text,
+        file,
+        score,
+        vec: vec || 0,
+        kw: kw || 0,
+        dates: dates || [],
+        who: who || [],
+      }))
       return {
-        hits: rr.slice(0, kWant).map(({ text, file, score, dates, who, vec, kw }) => ({
-          text,
-          file,
-          score,
-          vec: vec || 0,
-          kw: kw || 0,
-          dates: dates || [],
-          who: who || [],
-        })),
+        hits: packHits(reranked, { maxItems: kWant }).hits,
         note: '低分触发重排',
       }
     }
@@ -435,26 +631,54 @@ export async function recall(query, topK = 5) {
         top.splice(Math.min(2, top.length), 0, f)
       }
       if (found.length) {
+        const rareHits = top.slice(0, kWant).map(({ text, file, score, vec, kw, dates, who, rare }) => ({
+          text, file, score: Number(Number(score).toFixed(3)), vec, kw,
+          dates: dates || [], who: who || [], rare: rare || [],
+        }))
         return {
-          hits: top.slice(0, kWant).map(({ text, file, score, vec, kw, dates, who, rare }) => ({
-            text, file, score: Number(Number(score).toFixed(3)), vec, kw,
-            dates: dates || [], who: who || [], rare: rare || [],
-          })),
+          hits: packHits(rareHits, { maxItems: kWant }).hits,
           note: '含稀有词直查：' + rareToks.slice(0, 4).join('、'),
         }
       }
     }
   }
-  return {
-    hits: scored.slice(0, kWant).map(({ text, file, score, vec, kw, dates, who }) => ({
-      text,
-      file,
-      score: Number(score.toFixed(3)),
-      vec,
-      kw,
-      dates: dates || [],
-      who: who || [],
-    })),
+  // QPP 门控：查得没底就直说查不到，别硬返回几条凑数（治编造）。
+  // 用原始分判断：向量余弦低、字面也没命中、前几名挤一起没区分度 → 判定没底。
+  if (hybrid) {
+    const gate = qppGate(scored)
+    if (!gate.pass) {
+      return {
+        hits: [],
+        note: `检索没把握（QPP 门控：向量 ${(gate.vec ?? 0).toFixed(2)}、字面 ${(gate.kw ?? 0).toFixed(2)}）——这次没查到对得上的，别硬答`,
+      }
+    }
   }
+  return {
+    hits: packHits(scored.slice(0, kWant), { maxItems: kWant }).hits,
+  }
+}
+
+/**
+ * 对外入口（2026-12-11）：检索完统一做「强化 + 审计」。
+ * 被召回的片段 access_count +1、last_access 刷新（半天内重复不算，防刷分）；
+ * 每次召回往 mem-audit.jsonl 记一行，后面查「为什么这次没注进来」有据可依。
+ */
+export async function recall(query, topK = 5, opts = {}) {
+  const r = await recallInner(query, topK, opts)
+  try {
+    const hits = r?.hits || []
+    if (process.env.MEM_TRUST !== '0') {
+      for (const h of hits) reinforce(memKeyOf(h.file, h.text))
+    }
+    memAudit({
+      q: String(query || '').slice(0, 60),
+      hits: hits.length,
+      note: r?.note || '',
+      files: [...new Set(hits.map((h) => h.file).filter(Boolean))].slice(0, 4),
+    })
+  } catch {
+    /* 强化/审计失败不影响检索结果 */
+  }
+  return r
 }
 

@@ -1,0 +1,4 @@
+# dsh-evolve bundle patch: one additive insert row.
+- insert:
+    - id: evolve
+      name: 'dsh-evolve'

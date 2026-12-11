@@ -17,6 +17,7 @@ import zlib from 'node:zlib'
 import {
   DEFAULTS, planTrim as planTrimBase, planToolPrune, pruneToolMessage,
   classify, buildPlaceholder, buildToolDigest, messageChars,
+  pruneByKind, tfidfTopLines,
 } from './lib/plan.mjs'
 import { appendDropped } from './lib/archive.mjs'
 import { resolveConfig, apply } from './index.js'
@@ -1068,13 +1069,67 @@ try {
     }
   }
 
-  const badPanel = panelResults.filter((x) => !x.ok)
   for (const r of panelResults) check(`[会话面板] ${r.name}`, r.ok, r.detail)
+
+  // 2026-12-05 新增：jit 审计红线 + 归档全文检索 + 归档脱敏
+  try {
+    const { extractRequirements, auditDraft } = await import('./lib/jit.mjs')
+    const reqs = extractRequirements([{ role: 'user', content: [{ type: 'text', text: '体检放半夜，别在白天跑。最少压 1.5 个百分点。' }] }])
+    check('[jit] 抽要求', reqs.length === 2, JSON.stringify(reqs))
+    check('[jit] 漏要求能查出来', auditDraft('只写目标。', reqs).length === 2, '')
+    check('[jit] 覆盖了就不报', auditDraft('体检放半夜，别在白天跑；最少压 1.5 个百分点。', reqs).length === 0, '')
+    check('[jit] 抄原话不算覆盖', auditDraft('## 2 约束\n- 有子代理时才跑\n## 4 近期原话\n- 子代理看护没子代理时不要跑', ['子代理看护没子代理时不要跑']).length === 1, '')
+    const { searchDropped } = await import('./lib/archive-search.mjs')
+    const tmpSearch = tmpWorkspace('archive-search')
+    fs.writeFileSync(path.join(tmpSearch, 'dropped-20261205.jsonl'), JSON.stringify({ ts: 't', seq: 7, message: { role: 'tool', content: [{ type: 'text', text: '限速到 17:57' }] } }) + '\n', 'utf8')
+    const rs = searchDropped({ dir: tmpSearch, query: '限速' })
+    check('[archive] 全文检索命中', rs.hits.length === 1 && rs.hits[0].seq === 7, JSON.stringify(rs.hits))
+    // BM25 排序：词频高的排前，整句命中的额外加权
+    const tmpBm = tmpWorkspace('archive-bm25')
+    const mk = (seq, text) => JSON.stringify({ ts: 't', seq, message: { role: 'tool', content: [{ type: 'text', text }] } }) + '\n'
+    fs.writeFileSync(path.join(tmpBm, 'dropped-20261205.jsonl'),
+      mk(1, '限速一次就完事了，别的没有')
+      + mk(2, '限速 限速 限速 限速 限速 限速 限速 限速 限速，反复限速')
+      + mk(3, '这段完全不提那个词'), 'utf8')
+    const rb = searchDropped({ dir: tmpBm, query: '限速' })
+    check('[archive] BM25 词频高的排前', rb.hits.length === 2 && rb.hits[0].seq === 2, JSON.stringify(rb.hits.map((h) => [h.seq, h.score])))
+    const { redactSecrets } = await import('./lib/archive.mjs')
+    check('[archive] 密钥脱敏', redactSecrets('key sk-abcdefghijklmnop1234 token=abc123456').includes('[已脱敏]'), '')
+  } catch (e) {
+    check('[jit/archive] 新用例', false, String(e && e.message))
+  }
+
+  const badPanel = panelResults.filter((x) => !x.ok)
   console.log(`会话面板用例：${panelResults.length - badPanel.length}/${panelResults.length} 通过`)
   if (badPanel.length) process.exitCode = 1
 } catch (e) {
   console.log('会话面板用例异常：', e && e.message)
   process.exitCode = 1
+}
+
+// ---------- DSPC 粗粒度：TF-IDF 中段选行（2026-12-10） ----------
+try {
+  const lines = []
+  for (let i = 0; i < 60; i++) lines.push(`[${i}] INFO 处理第 ${i} 条普通记录，状态正常`)
+  lines[20] = '[20] ERROR 连接 Redis 超时 ECONNREFUSED 127.0.0.1:6379 重试 3 次仍失败'
+  lines[35] = '[35] WARN 缓存命中率跌到 12%，怀疑 prefix 被 invalidate'
+  const out = pruneByKind(lines.join('\n'), 'log', 200)
+  check('[dspc] 日志压缩后更短', out && out.length < lines.join('\n').length * 0.5, out && out.length)
+  check('[dspc] 错误行保住', out && out.includes('ECONNREFUSED'), '')
+  check('[dspc] 警告行保住', out && out.includes('prefix 被 invalidate'), '')
+  check('[dspc] 普通 INFO 行没被当中段重点留下', out && (out.match(/按重要性留/g) || []).length === 0 || !/按重要性留 \d+ 行\]…\n\[\d+\] INFO/.test(out), '')
+
+  // 全普通日志：中段全砍，不留垃圾
+  const plain = []
+  for (let i = 0; i < 60; i++) plain.push(`[${i}] INFO 处理第 ${i} 条普通记录，状态正常`)
+  const out2 = pruneByKind(plain.join('\n'), 'log', 200)
+  check('[dspc] 全普通日志不留中段', out2 && !out2.includes('按重要性留'), '')
+
+  // tfidfTopLines 本身：ERROR 行必须进结果
+  const picked = tfidfTopLines(['普通行 A', '普通行 B', 'ERROR 数据库连接失败 timeout', '普通行 C', '普通行 D'], 2, 200)
+  check('[dspc] tfidfTopLines 挑中错误行', picked.some((l) => l.includes('ERROR')), JSON.stringify(picked))
+} catch (e) {
+  check('[dspc] 新用例', false, String(e && e.message))
 }
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败（压缩 ${DEFAULTS.pressureStartPct}%→${DEFAULTS.pressureTargetPct}%，maxChars=${DEFAULTS.maxChars}，交接=压缩后写，告警默认关）`)

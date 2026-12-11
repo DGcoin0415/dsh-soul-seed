@@ -126,7 +126,6 @@ const lastWrites = new Map()
 const JUDGE_RULES = [
   // 「反问/质疑句先答观点」这条 2026-12-04 只留 AGENTS.md 一份（主机每轮注入，比插件兜底稳），
   // 这里不再兜底复制，免得同一句每轮注入两遍。
-  ['没让改就不改', '没让改就不改：讨论、质疑、反问时只答话，不顺手改文件、不「改好了」；只有明确说「改」「补」「弄」才动手。'],
   ['答前判句子作用', '答前判句子作用：要事实（查了答）／要判断（给结论）／要动作（动手）／反问质疑（正面回应）；拿不准就复述一遍问「你是这个意思吧」。'],
 ]
 
@@ -568,6 +567,17 @@ export function apply(ctx) {
     return cache.text
   }
 
+// 2026-12-07 注入压缩开关：shared/.inject-compact.json 里 enabled=true 时，
+// 说话规矩全文不再注入（由 misa-soul 的 misa-compact 段注入压缩正文）。
+function compactInjectOn() {
+  try {
+    const dir = process.env.DSH_SOUL_DIR || path.join(os.homedir(), '.dsh', 'im')
+    return JSON.parse(fs.readFileSync(path.join(dir, 'shared', '.inject-compact.json'), 'utf8')).enabled === true
+  } catch {
+    return false
+  }
+}
+
   try {
     ctx.inject(['systemPrompt'], (guardCtx) => {
       const prompt = guardCtx.get('systemPrompt')
@@ -579,7 +589,10 @@ export function apply(ctx) {
             order: 165,
             // 鱼世界唤醒会话只注入「基本人设 + 鱼世界规则」，完整说话规矩不注入（2026-12-04 定）；
             // 2026-12-05 master 定：鱼世界也要日常说话那套 + 红线，这里给一页短版（不读 md，固定文本）。
-            text: (context) => (isYuyuWakeSession(context?.agent?.session) ? YUYU_SPEAK_LITE : text()),
+            // 2026-12-07：注入压缩开关打开时这里让位给 misa-soul 的 misa-compact 段。
+            // 2026-12-09 master 定：鱼世界会话的判断要放在压缩开关前面——不然开关一开，
+            // 鱼世界连「说话短版 + 红线」都拿不到（鱼世界不注 misa-compact，白白少了这页）。
+            text: (context) => (isYuyuWakeSession(context?.agent?.session) ? YUYU_SPEAK_LITE : compactInjectOn() ? '' : text()),
           }),
         'dsh-speak: speak rules',
       )

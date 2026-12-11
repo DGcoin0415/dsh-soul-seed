@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 鱼世界 · 优化库（2026-12-04 master 定）
  *
@@ -50,7 +54,7 @@ export function noteOptimize(o = {}) {
     let cur = ''
     try {
       cur = fs.readFileSync(OPT_FILE, 'utf8')
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/optimize.mjs", e) }
     if (cur.includes(day) && cur.includes(what)) return null // 一天一条，别刷屏
     const row = `- ${stamp} · ${what} · 现状：${String(o.now || '（没写）').slice(0, 80)} · 可优化：${String(o.plan || '（没写）').slice(0, 120)} · 效果：${String(o.effect || '（没写）').slice(0, 80)} · ${String(o.priority || 'P2')}${o.where ? ' · ' + String(o.where).slice(0, 60) : ''}`
     fs.appendFileSync(OPT_FILE, row + '\n')

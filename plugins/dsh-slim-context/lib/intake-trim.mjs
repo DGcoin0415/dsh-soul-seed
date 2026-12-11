@@ -14,8 +14,40 @@ export const DEFAULTS = {
   exemptTools: ['read', 'slim_retrieve', 'save_token_expand'], // 取回/读文件类不压
 }
 
-const isTable = (lines) => {
-  const pipe = lines.filter((l) => l.includes('|') && l.split('|').length >= 3)
+// 状态概念（2026-12-11 master 定）：从「词表」升级成「维度」——词表永远漏，按概念分才盖得全。
+// 每类给一个通用后果；比具体词粗一点，但宁可后果粗、也不能漏行。
+// 顺序有讲究：细的在前（充电中/没充电），食物坏了要在「过期」之前判，免得把吃的归到时间类。
+const STATE_CONCEPTS = [
+  { key: '充电中', re: /充电中|在充电/, cause: '电在涨，别拔' },
+  { key: '没充电', re: /没充电|未充电|没插电|未插电/, cause: '电没在涨，先插上' },
+  { key: '可用性·食物', re: /变质|腐烂|发霉|不新鲜|馊了|坏了|坏掉|烂了/, cause: '吃了会闹肚子，别吃' },
+  { key: '可用性·物件', re: /损坏|失效|停用|报废|缺件|缺料|没料|不能用|没法用|打不开|点不动|死机/, cause: '用不了，先修或换' },
+  { key: '资源量', re: /没电|亏电|低电量|电量低|余额低|余额不足|额度用完|没额度|缺货|断货|没库存|没油|没钱/, cause: '干不了，先充先补' },
+  { key: '身体', re: /发烧|生病|受伤|中毒|感冒|头疼|肚子疼|难受|饿|渴|累|困|疲劳|喝醉/, cause: '先处理身体，再干活' },
+  { key: '时间', re: /迟到|过期|到期|来不及|赶不上|超时|只剩\s*\d+|还剩\s*\d+/, cause: '赶不上就换方案' },
+  { key: '场所', re: /关门|打烊|歇业|满员|满了|排队|维护中|暂停营业|不营业/, cause: '换时间或换地方' },
+  { key: '交易', re: /被拒|拒绝|失败|违约|欠款|拖欠|申请中|审核中|退回|退款/, cause: '别当成功，重试或止损' },
+  { key: '进度', re: /进行中|处理中|卡住|卡在|等待中|已完成|已办结|挂起/, cause: '卡住的先解，别重复做' },
+  { key: '权限', re: /被封|被禁|被限|限制|没权限|无权限|禁止|拉黑/, cause: '别硬试，先问或等' },
+]
+
+// 兜底（2026-12-11 master 定）：看着像「一行状态」却归不进上面任何一类的，也照样留下，
+// 标「状态·未分类」——宁可多留一行，也别漏。只认明确信号，免得把普通句子都当成状态。
+const LOOSE_STATE_RE = /[（(][^）)]{1,8}[）)]|已(过期|到期|关闭|停用|完成|办结|到账|发货)|未(完成|处理|到账|开门|发货)|没(到账|到货|开门|发货|完成|处理)|只剩|还差|没了|用完了/
+
+export function stateConcept(line) {
+  const s = String(line || '')
+  for (const { key, re, cause } of STATE_CONCEPTS) if (re.test(s)) return { key, cause }
+  if (LOOSE_STATE_RE.test(s)) return { key: '未分类', cause: '状态·未分类，先按原样留着' }
+  return null
+}
+
+export function stateCause(line) {
+  const c = stateConcept(line)
+  return c ? c.cause : ''
+}
+
+const isTable = (lines) => {  const pipe = lines.filter((l) => l.includes('|') && l.split('|').length >= 3)
   return lines.length >= 40 && pipe.length / lines.length >= 0.7
 }
 
@@ -74,10 +106,20 @@ export function compressText(text, opts = {}) {
       const tail = lines.slice(-cfg.tailLines)
       const mid = lines.slice(cfg.headLines, lines.length - cfg.tailLines)
       const errs = mid.filter((l) => /error|fatal|traceback|timeout|exception/i.test(l)).slice(0, cfg.errorKeep)
+      // 状态关键行强制保留（2026-12-10 master 定）：坏了/过期/没电/发烧/迟到这类一行状态
+      // 落在中间段会被省掉，模型看不见就误判——这类行一律留下，最多 20 条防异常膨胀。
+      const stateHits = mid
+        .filter((l) => !/error|fatal|traceback|timeout|exception/i.test(l))
+        .map((l) => ({ line: l, c: stateConcept(l) }))
+        .filter((x) => x.c)
+        .slice(0, 20)
+      const keptNote = [errs.length ? `错误行保留 ${errs.length} 条` : '', stateHits.length ? `状态行保留 ${stateHits.length} 条` : ''].filter(Boolean).join('，')
+      const taggedState = stateHits.map(({ line, c }) => `${line} ⟶ ${c.cause}`)
       out = [
         ...head,
-        `…（省略 ${mid.length} 行${errs.length ? `，错误行保留 ${errs.length} 条` : ''}）…`,
+        `…（省略 ${mid.length} 行${keptNote ? `，${keptNote}` : ''}）…`,
         ...(errs.length ? ['[错误行]', ...errs] : []),
+        ...(taggedState.length ? ['[状态行·附因果]', ...taggedState] : []),
         ...tail,
       ].join('\n')
       route = 'head-tail-window'

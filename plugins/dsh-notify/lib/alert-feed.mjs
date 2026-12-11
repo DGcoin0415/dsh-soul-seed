@@ -9,6 +9,7 @@
  * <工作区>/.alert-feed-config.json { enabled, maxLines, maxCharsPerLine }。
  */
 import fs from 'node:fs'
+import { isYuyuWakeSession } from '../../_shared/yuyu-session.mjs'
 import os from 'node:os'
 import path from 'node:path'
 import { recordHeartbeat } from '../../_shared/inject-heartbeat.mjs'
@@ -215,7 +216,8 @@ export function applyAlertFeed(ctx) {
           prompt.section({
             name: 'alert-feed',
             order: 1040,
-            text,
+            // 2026-12-07 master 定：鱼世界会话不注最近告警
+            text: (context) => (isYuyuWakeSession(context?.agent?.session) ? '' : text(context)),
           }),
         'dsh-notify: recent alerts',
       )

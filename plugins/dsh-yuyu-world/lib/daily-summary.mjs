@@ -38,7 +38,7 @@ export function readTodayLedger(dir, now = Date.now()) {
 }
 
 /** 拼每日总结一句话。没收入没花销也照报（说明今天没进账）。 */
-export function buildDailySummary({ ledgers = [], wake = {}, now = Date.now() } = {}) {
+export function buildDailySummary({ ledgers = [], wake = {}, stats = null, now = Date.now() } = {}) {
   const sum = (arr) => arr.reduce((s, r) => s + Number(r.pay || 0), 0)
   const byKind = (k) => ledgers.filter((r) => String(r.kind) === k)
   const delivery = sum(byKind('delivery'))
@@ -46,19 +46,23 @@ export function buildDailySummary({ ledgers = [], wake = {}, now = Date.now() } 
   const sale = sum(byKind('sale')) + sum(byKind('scrap'))
   const income = delivery + work + sale
   const spent = sum(byKind('expense'))
-  const orders = Number(wake.deliveryDone || 0) || Number(wake.deliveryCount || 0)
-  const casts = Number(wake.fishCount || 0)
+  // 2026-12-09 修：单数/班数从 day-stats 读（wake.json 里的 deliveryDone/workCount 现在不再写）。
+  // 没传 stats 就退回老字段，至少不报错。
+  const orders = stats ? Number(stats.delivered || 0) || Number(stats.order || 0) : (Number(wake.deliveryDone || 0) || Number(wake.deliveryCount || 0))
+  const shifts = stats ? Number(stats.work || 0) : Number(wake.workCount || 0)
+  const casts = stats ? Number(stats.fish || 0) : Number(wake.fishCount || 0)
+  const workPart = `零工 ${shifts ? `${shifts} 班、` : ''}${work} 贝`
   const fishPart = casts ? `、钓鱼 ${casts} 竿` : ''
-  return `【鱼的世界】今天收工：外卖 ${orders} 单${delivery ? `（${delivery} 贝）` : ''}、零工 ${work} 贝、卖东西 ${sale} 贝${fishPart}；进账 ${income} 贝，花 ${spent} 贝，净 ${income - spent} 贝。`
+  return `【鱼的世界】今天收工：外卖 ${orders} 单${delivery ? `（${delivery} 贝）` : ''}、${workPart}、卖东西 ${sale} 贝${fishPart}；进账 ${income} 贝，花 ${spent} 贝，净 ${income - spent} 贝。`
 }
 
 /**
  * 生成并推一条每日总结。
  * @returns {string} 推出去的文本
  */
-export function reportDailySummary({ dir, wake = {}, outboxDir, now = Date.now() }) {
+export function reportDailySummary({ dir, wake = {}, outboxDir, stats = null, now = Date.now() }) {
   const ledgers = readTodayLedger(dir, now)
-  const text = buildDailySummary({ ledgers, wake, now })
+  const text = buildDailySummary({ ledgers, wake, stats, now })
   pushToNotify({ text, outboxDir, now })
   return text
 }

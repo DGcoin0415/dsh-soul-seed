@@ -1,0 +1,27 @@
+{
+  "name": "dsh-tool-cache",
+  "version": "0.1.0",
+  "description": "会话内工具结果缓存：记录本会话读过的文件，把「已读未变」清单注入提示，减少重复读同一个文件。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "category": "extension",
+    "displayName": "Tool Cache",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "cache",
+    "context"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

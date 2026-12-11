@@ -1,4 +1,4 @@
-﻿// 入口压缩（重做版）自测：不挂事件钩子，走 surface 替换
+// 入口压缩（重做版）自测：不挂事件钩子，走 surface 替换
 import { inPlaceIntake } from './lib/intake-inplace.mjs'
 
 let pass = 0, fail = 0

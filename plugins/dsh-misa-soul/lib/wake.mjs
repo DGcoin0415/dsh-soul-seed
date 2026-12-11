@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 名字叫醒：盯一个标记文件，发现有人喊名字就往「已打开的那个会话」里投一句。
 // 依据：DSH 的 session/prompt 只认客户端已经打开的会话；QQ 私聊会话正是这种，所以能投。
 import fs from 'node:fs'
@@ -21,7 +25,7 @@ function readFlag(file) {
 }
 
 function clearFlag(file) {
-  try { fs.unlinkSync(file) } catch {}
+  try { fs.unlinkSync(file) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/wake.mjs", e) }
 }
 
 /**
@@ -51,7 +55,7 @@ export function startNameWake({ getController, getSessionIds, flagFile, pollMs =
         const ac = new AbortController()
         try {
           if (typeof controller.resume === 'function') {
-            try { await controller.resume({ sessionId }) } catch {}
+            try { await controller.resume({ sessionId }) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/wake.mjs", e) }
           }
           await controller.prompt(
             { sessionId, mode: 'queue', content: [{ type: 'text', text }] },

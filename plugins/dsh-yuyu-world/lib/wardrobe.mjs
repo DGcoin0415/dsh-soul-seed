@@ -110,6 +110,12 @@ export async function stateCheckTick(now, log = () => {}, deps = {}, opts = {}) 
     return
   }
   if (!wake || typeof wake !== 'object') return
+  // 2026-12-06 master 定：刚发过 world_go（3 分钟内）不碰穿脱——上一轮就是「到家」判断刚做完、
+  // go 已经把人送上路，结果连发 5 条 world_update 全被 E_RULE 挡回来。
+  if (now - Number(wake.lastGoAt || 0) < 3 * 60_000) {
+    log('状态巡检：刚发过出发，穿脱等到了再说')
+    return
+  }
   // ① 身体 2 小时一次；② 穿衣 20 分钟一次；到达新地方两者都强制看一次（不额外拉）
   const lastBody = Number(wake.lastBodyCheckAt || 0)
   const lastClothes = Number(wake.lastClothesCheckAt || 0)
@@ -158,8 +164,12 @@ export async function stateCheckTick(now, log = () => {}, deps = {}, opts = {}) 
     const isHot = /热/.test(body) && !/正合适/.test(body)
     const wearLine = (text.match(/穿着：([^\n]+)/) || [])[1] || ''
     if (atHome) {
-      // 到家/在家：固定睡衣。不是睡衣就摘配件、换睡衣（一把换），是睡衣就不动。
-      if (!/睡衣|家居/.test(wearLine)) {
+      // 2026-12-07 修（今早 08:43 穿睡衣出门）：白天（07:00–20:00）在家也不自动换睡衣——
+      // 这段时间随时可能出门跑单，换了睡衣就会穿着走出去。20:00 以后或夜里才换睡衣。
+      const bjW = new Date(Date.now() + 8 * 3600e3)
+      const minW = bjW.getUTCHours() * 60 + bjW.getUTCMinutes()
+      const dayOut = minW >= 7 * 60 && minW < 20 * 60
+      if (!dayOut && !/睡衣|家居/.test(wearLine)) {
         let acted = ''
         try {
           const wornIds = parseComfort(text).wornAcc
@@ -186,6 +196,10 @@ export async function stateCheckTick(now, log = () => {}, deps = {}, opts = {}) 
         }
         if (acted) log(`状态巡检：到家换睡衣 → ${acted}`)
       }
+    } else if (/准备出发|正在路上|在去[^\n]*的路上|等车/.test(text)) {
+      // 2026-12-06 修：在路上游戏不让穿脱（[E_RULE] 路上戴不了、摘不了），
+      // 以前每轮都发、每轮都失败——等到了（你在：某某，不在路上）再脱。
+      log('状态巡检：在路上，穿脱等到了再说')
     } else {
       // 在外头才看冷热：只摘配件，提醒不整套换
       const msg = clothesAdvice(text, now)

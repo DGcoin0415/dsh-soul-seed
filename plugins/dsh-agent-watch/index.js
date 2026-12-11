@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../_shared/silent.mjs'
+
 /**
  * dsh-agent-watch · 子代理看护
  *
@@ -16,6 +20,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import { isYuyuWakeSession } from '../_shared/yuyu-session.mjs'
 import os from 'node:os'
 import path from 'node:path'
 import { RULES_TEXT } from './lib/rules.mjs'
@@ -554,6 +559,8 @@ export function apply(ctx, config = {}) {
           text: (assembly) => {
             recordHeartbeat('agent-watch', assembly?.agent?.session?.id)
             if (stopped) return ''
+            // 2026-12-07 master 定：鱼世界会话不注子代理规矩
+            if (isYuyuWakeSession(assembly?.agent?.session)) return ''
             try {
               const agent = assembly?.agent
               if (agent === undefined || agent === null) return ''
@@ -585,7 +592,7 @@ export function apply(ctx, config = {}) {
         let isChild = true
         try {
           if (subSvc !== undefined && typeof subSvc.rootOf === 'function') isChild = subSvc.rootOf(child) !== child
-        } catch {}
+        } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-agent-watch/index.js", e) }
         if (!isChild) continue
         const sid = String(child?.session?.header?.id ?? child?.id ?? '')
         if (sid === '') continue
@@ -674,7 +681,7 @@ export function apply(ctx, config = {}) {
                 if (!a) return false
                 try {
                   if (subSvc !== undefined && typeof subSvc.rootOf === 'function') return subSvc.rootOf(a) !== a
-                } catch {}
+                } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-agent-watch/index.js", e) }
                 return true
               })
             } catch {
@@ -717,7 +724,7 @@ export function apply(ctx, config = {}) {
         let isChild = true
         try {
           if (subagents && typeof subagents.rootOf === 'function') isChild = subagents.rootOf(a) !== a
-        } catch {}
+        } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-agent-watch/index.js", e) }
         if (isChild) out.push(a)
       }
       return out
@@ -826,7 +833,7 @@ export function apply(ctx, config = {}) {
                 `[子代理看护] 顺手把它烧钱前跑过的路径存成草稿了：${draft.steps} 步 → ${draft.file}（审过再进轨道）`,
               )
             }
-          } catch {}
+          } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-agent-watch/index.js", e) }
         } catch (error) {
           warn(ctx, '费用检查出错', error)
         }
@@ -860,7 +867,7 @@ export function apply(ctx, config = {}) {
         let isChild = true
         try {
           if (subagents && typeof subagents.rootOf === 'function') isChild = subagents.rootOf(a) !== a
-        } catch {}
+        } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-agent-watch/index.js", e) }
         if (!isChild) continue
         const sid = String(a?.session?.header?.id ?? a?.session?.id ?? a?.id ?? '')
         if (sid !== '') {
@@ -978,7 +985,7 @@ export function apply(ctx, config = {}) {
           let list = []
           try {
             list = agents?.list?.() ?? []
-          } catch {}
+          } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-agent-watch/index.js", e) }
           const isChild = (a) => {
             try {
               if (!subagents || typeof subagents.rootOf !== 'function') return true
@@ -1011,7 +1018,7 @@ export function apply(ctx, config = {}) {
           if (!stoppedWith) return { message: `子代理「${label(hit)}」没有可用的中断接口，没停成。` }
           try {
             appendLoopLog(`${new Date(clock()).toISOString()} agent_stop ${label(hit)} via ${stoppedWith} reason=${why}`)
-          } catch {}
+          } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-agent-watch/index.js", e) }
           return { message: `已停掉子代理「${label(hit)}」（${stoppedWith}）。` }
         },
       }

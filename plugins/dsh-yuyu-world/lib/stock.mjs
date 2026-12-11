@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 股票模块（2026-12-03 master 定：股票做成模块并入插件，不依赖会话）
  *
@@ -35,16 +39,21 @@ export function judgeNews(text) {
   return '中性'
 }
 
+// 2026-12-09 修（扫同类）：这三处原来用本机时区。行情和游戏都按北京时间走，
+// 机器时区一歪，采集时间、日期键、交易日判断全错。统一 +8 小时后按 UTC 取值。
+function bjDate(now) {
+  return new Date(Number(now) + 8 * 3600e3)
+}
 function minuteOfDay(now) {
-  const d = new Date(now)
-  return d.getHours() * 60 + d.getMinutes()
+  const d = bjDate(now)
+  return d.getUTCHours() * 60 + d.getUTCMinutes()
 }
 function dayKey(now) {
-  const d = new Date(now)
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  const d = bjDate(now)
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
 }
 function isTradingDay(now) {
-  const w = new Date(now).getDay()
+  const w = bjDate(now).getUTCDay()
   return w >= 1 && w <= 5
 }
 function readJson(file) {
@@ -54,7 +63,7 @@ function writeJson(file, v) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, JSON.stringify(v, null, 2))
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/stock.mjs", e) }
 }
 
 async function fetchMarket() {
@@ -151,7 +160,7 @@ export async function stockTick(now, deps = {}) {
       const msg =
         `股票预演：${d.time || ''} 指数 ${s.idx.price ?? '?'}（${s.idx.change ?? '?'}%），涨 ${s.up} 跌 ${s.down}；` +
         `领涨 ${s.top || '无'}；领跌 ${s.low || '无'}；快讯偏多 ${s.bull} 偏空 ${s.bear}。` +
-        `去老城区交易所盯大屏做假单预演；要深挖就派子代理。`
+        `数据已经从这里拿到了——不用跑交易所，就在手边把假单记进 state\\stock-rehearsal.csv；要深挖再派子代理。`
       if (pushNews(wake, msg, /^股票预演/, log)) changed = true
       done.preview = true
       changed = true
@@ -163,13 +172,14 @@ export async function stockTick(now, deps = {}) {
   if (min >= CLOSE_FROM && min <= 23 * 60 + 30 && !done.close) {
     try {
       let d = null
-      try { d = await fetchMarket(); saveMarket(imDir, d) } catch {}
+      try { d = await fetchMarket(); saveMarket(imDir, d) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/stock.mjs", e) }
       const rows = readCsv(imDir, (d && d.day) || day)
       const first = rows.find((r) => r[1] === 'open') || rows[0]
       const last = rows[rows.length - 1]
       const msg = d
         ? `股票收盘对账：${d.time} 收盘，指数 ${last ? last[4] : '?'}（${last ? last[5] : '?'}%）；当天共采 ${rows.length} 条行情。` +
-          `对一下今天假单做得怎么样，亏赚各多少，记一笔到 state/journal。`
+          `对一下今天假单做得怎么样——**咱的规矩是当天买次日卖**，今天收盘的只是浮盈浮亏，明天开市才算平仓；明天记得看卖点。` +
+          `记一笔到 state/journal。`
         : `股票收盘对账：今天没采到行情数据，收盘没对上；明天开盘用 stock 模块重挂。`
       if (pushNews(wake, msg, /^股票收盘对账/, log)) changed = true
       done.close = true
@@ -182,7 +192,7 @@ export async function stockTick(now, deps = {}) {
   if (changed) {
     runs[day] = done
     writeJson(runsFile, runs)
-    try { saveWake(wake) } catch {}
+    try { saveWake(wake) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/stock.mjs", e) }
   }
 }
 

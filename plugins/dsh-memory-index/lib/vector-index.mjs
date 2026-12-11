@@ -40,12 +40,28 @@ function saveIndex(idx) {
   fs.renameSync(tmp, VECTOR_FILE)
 }
 
+/**
+ * 摘要行的稳定 id（2026-12-08 修）：
+ * 摘要.jsonl 的字段是 path/name/line/lineEnd，**没有 id/file 字段**；
+ * 旧写法 `row.id || row.key || row.sid || ${row.file||''}#${row.line||i}` 里 row.file 恒为空，
+ * 于是 id 退化成 `#${line}`，不同文件同号行全撞在一起（实测 6909 行只剩 2764 个唯一 id，
+ * 单个 id 最多重复 84 次）。id 一撞，向量检索和关联边就全乱了。
+ */
 function rowId(row, i) {
-  return String(row.id || row.key || row.sid || `${row.file || ''}#${row.line || i}`)
+  const direct = row.id || row.key || row.sid
+  if (direct) return String(direct)
+  const file = row.path || row.file || row.name || ''
+  const line = row.line ?? row.lineEnd ?? i
+  return `${file}#${line}#${i}`
 }
 
 function rowText(row) {
-  return [row.text, row.title, row.summary, row.snippet, row.note].filter(Boolean).join(' ').slice(0, 1200)
+  // 摘要页正文在 summary / conclusion 里；顺序保持原有，conclusion 追加在后面，
+  // 这样已建好的向量还能按 text 对上，不必整份重嵌（2026-12-08）
+  return [row.text, row.title, row.summary, row.snippet, row.note, row.conclusion]
+    .filter(Boolean)
+    .join(' ')
+    .slice(0, 1200)
 }
 
 /**

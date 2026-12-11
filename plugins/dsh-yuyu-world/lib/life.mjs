@@ -3,11 +3,12 @@
  * 只管生活类判断：穿衣/体感建议、身体信号。纯函数，不碰 DSH 上下文。
  */
 
-/** 从 world_now 文本读体感，给穿衣建议；不需要建议时返回 null。 */
+/** 从 world_now 文本读体感，给穿衣建议；不需要建议时返回 null。
+ *  2026-12-06 master 定：只有「真的非常冷/非常热」才折腾衣服——屋里 22°C「有点热」这种别管。 */
 export function clothesAdvice(worldNowText, now) {
   const text = String(worldNowText || '')
   const bodyLine = (text.match(/身体：[^\n]*/) || [''])[0]
-  if (!/(体感冷|体感热|体感有点冷|体感有点热|很冷|很热|非常冷|非常热|有点冷|有点热)/.test(bodyLine)) return null
+  if (!/(很冷|非常冷|极冷|冷得|很热|非常热|热得|闷热)/.test(bodyLine)) return null
   const atHome = /你在：家/.test(text)
   const bjHour = new Date(now + 8 * 3600e3).getUTCHours()
   if (/冷/.test(bodyLine)) {

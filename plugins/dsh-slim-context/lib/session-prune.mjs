@@ -1,7 +1,8 @@
-// 老会话归档：超过 N 天没动的会话目录，挪进 sessions-archive/<日期>/，侧栏只留最近几天。
-// 2026-12-02 master 定：这边只显示三天，到点自动挪；挪之前写清单，随时能放回来。
+// 老会话处理（2026-12-07 改）：超过 N 天没动的会话 → 先用规则提炼成 md，再删原始会话。
+// 不再往 sessions-archive 囤原始文件；提炼失败就跳过，绝不在没提炼的情况下删。
 import fs from 'node:fs'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 
 const DAY = 24 * 3600 * 1000
 const RECENT_GUARD = 3600 * 1000 // 最近 1 小时内动过的绝不挪，避免动到正在写的会话
@@ -50,28 +51,42 @@ export function pruneOldSessions(config = {}, deps = {}) {
       if (now - st.mtimeMs < RECENT_GUARD) { result.skipped += 1; continue }
       if (st.mtimeMs >= cutoff) continue
       const key = dayKey(st.mtimeMs)
-      const destDir = path.join(archiveRoot, key, proj.name)
+      let size = 0
       try {
-        fs.mkdirSync(destDir, { recursive: true })
-        let size = 0
-        try {
-          for (const f of fs.readdirSync(sessDir, { withFileTypes: true })) {
-            if (f.isFile()) size += fs.statSync(path.join(sessDir, f.name)).size
-          }
-        } catch { /* 大小算不出就算了，不影响挪 */ }
-        fs.renameSync(sessDir, path.join(destDir, sess.name))
+        for (const f of fs.readdirSync(sessDir, { withFileTypes: true })) {
+          if (f.isFile()) size += fs.statSync(path.join(sessDir, f.name)).size
+        }
+      } catch { /* 大小算不出就算，不影响流程 */ }
+      // 先提炼：失败不删，避免没提炼就丢原文
+      let distilled = false
+      try {
+        const distiller = path.join(path.dirname(sessionsRoot), 'im', 'distill-sessions-archive.mjs')
+        if (fs.existsSync(distiller)) {
+          execFileSync(process.execPath, [distiller, '--dir', sessDir, '--append'], { timeout: 180000, stdio: 'ignore' })
+          distilled = true
+        } else {
+          log('提炼脚本不在，跳过删除')
+        }
+      } catch (error) {
+        log(`提炼失败，保留会话：${error?.message ?? error}`)
+      }
+      if (!distilled) continue
+      try {
+        fs.rmSync(sessDir, { recursive: true, force: true })
         result.moved += 1
         result.mb += size / 1048576
         result.byDate[key] = (result.byDate[key] || 0) + 1
-        log(`挪走 ${key} 的会话 ${sess.name.slice(0, 12)}（${(size / 1048576).toFixed(1)} MB）`)
+        log(`提炼后删除 ${key} 的会话 ${sess.name.slice(0, 12)}（${(size / 1048576).toFixed(1)} MB）`)
       } catch (error) {
-        log(`挪 ${sess.name.slice(0, 12)} 失败：${error?.message ?? error}`)
+        log(`删 ${sess.name.slice(0, 12)} 失败：${error?.message ?? error}`)
       }
     }
   }
   if (result.moved > 0) {
     try {
-      const manifest = path.join(archiveRoot, `${dayKey(now)}-manifest.json`)
+      const stateDir = path.join(path.dirname(sessionsRoot), 'im', 'state')
+      fs.mkdirSync(stateDir, { recursive: true })
+      const manifest = path.join(stateDir, 'session-prune.json')
       fs.writeFileSync(manifest, JSON.stringify({ at: new Date(now).toISOString(), days, moved: result.moved, byDate: result.byDate, mb: Number(result.mb.toFixed(1)) }, null, 2), 'utf8')
     } catch (error) {
       log(`写清单失败：${error?.message ?? error}`)

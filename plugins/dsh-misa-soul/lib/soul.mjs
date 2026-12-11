@@ -1,6 +1,11 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 人工灵魂的存储层：根页、枝、历史、按人账本、情绪衰减。
 // 全部是纯文件操作，不依赖 DSH 内部 API，方便单独测试。
 import fs from 'node:fs'
+import zlib from 'node:zlib'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -22,6 +27,27 @@ export function sharedDir() {
 
 function readText(file) {
   try {
+    // 2026-12-07：压缩页（.enc.md 可读版 / .enc.zst 比特版）透明解码，soul read 不用手工解压
+    if (/\.enc\.md$/i.test(file)) {
+      const ls = fs.readFileSync(file, 'utf8').split('\n')
+      if (ls[0] !== '#ENC-READABLE v1') return fs.readFileSync(file, 'utf8')
+      const dict = []
+      let i = 2
+      for (; i < ls.length; i++) {
+        if (ls[i] === '#BODY') { i++; break }
+        const m = /^(\d+)\t(.*)$/.exec(ls[i])
+        if (m) dict[Number(m[1]) - 1] = m[2]
+      }
+      const re = new RegExp('\u0001(\\d+)\u0001', 'g')
+      return ls.slice(i).join('\n').replace(re, (_, n) => dict[Number(n) - 1] ?? '')
+    }
+    if (/\.enc\.zst$/i.test(file)) {
+      const obj = JSON.parse(zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8'))
+      const re = new RegExp('\u0001(\\d+)\u0001', 'g')
+      return (obj.lines || [])
+        .map((l) => (typeof l === 'string' ? l.replace(re, (_, n) => (obj.dict && obj.dict[Number(n) - 1]) ?? '') : l))
+        .join('\n')
+    }
     return fs.readFileSync(file, 'utf8')
   } catch {
     return null
@@ -348,7 +374,7 @@ export function readMappedSessions() {
           if (typeof sessionId !== 'string' || !sessionId.startsWith('session-')) continue
           out.push({ channel: channel.name, key, sessionId, direct: key.startsWith('c2c:') })
         }
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/soul.mjs", e) }
     }
   }
   out.sort((a, b) => Number(b.direct) - Number(a.direct))
@@ -410,7 +436,7 @@ export function listPending() {
   for (const n of names.sort()) {
     try {
       out.push(JSON.parse(fs.readFileSync(path.join(pendingDir(), n), 'utf8')))
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/soul.mjs", e) }
   }
   return out
 }
@@ -452,7 +478,7 @@ export function applyEdit(id) {
   atomicWrite(target, text.split(d.oldText).join(d.newText))
   try {
     fs.unlinkSync(pendingFile(id))
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/soul.mjs", e) }
   return { id, target: d.target, backup }
 }
 

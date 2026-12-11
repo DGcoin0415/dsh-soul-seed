@@ -20,6 +20,9 @@ import { extractCausal } from './causal-extract.mjs'
 import { runMemoryEval } from './memory-eval.mjs'
 import { tuneFromEval } from './eval-tune.mjs'
 import { extractInteractions } from './interact-extract.mjs'
+import { runRelationExtract } from './relation-step.mjs'
+import { runFactExtract } from './fact-step.mjs'
+import { runExternalCompare, pushCompareNotice, externalComparePaths } from './external-compare.mjs'
 
 const INDEX_DIR = process.env.DSH_MEMORY_INDEX || path.join(os.homedir(), '.dsh', 'memory-index')
 const NIGHT_FILE = path.join(INDEX_DIR, 'night-job.json')
@@ -114,6 +117,37 @@ export async function runNightJob(opts = {}) {
     steps.push({ name: 'mood-decay', ok: true, summary: { file: 'people.json', rate: 0.25 } })
   } catch (e) {
     steps.push({ name: 'mood-decay', ok: false, error: String(e?.message || e) })
+  }
+
+  // 8. 外部对照（2026-12-05 master 定：周日跟夜间管道一起排队）：搜同类方案写进优化库，推一条
+  try {
+    const bj = new Date(Date.now() + 8 * 3600_000)
+    if (bj.getUTCDay() === 0) {
+      const p = externalComparePaths()
+      const r = await runExternalCompare({ outFile: p.outFile, ledgerFile: p.ledgerFile })
+      if (r.ok) pushCompareNotice({ found: r.found, outboxDir: p.outboxDir })
+      steps.push({ name: 'external-compare', ok: Boolean(r.ok), summary: r })
+    } else {
+      steps.push({ name: 'external-compare', ok: true, summary: { skipped: '非周日' } })
+    }
+  } catch (e) {
+    steps.push({ name: 'external-compare', ok: false, error: String(e?.message || e) })
+  }
+
+  // 9. 关系边抽取（2026-12-08 补接：之前 import 了但没调用，纯正则 0 token）
+  try {
+    const r = await runRelationExtract({ limit: Number(opts.relationLimit) || 300 })
+    steps.push({ name: 'relation', ok: Boolean(r.ok), summary: r })
+  } catch (e) {
+    steps.push({ name: 'relation', ok: false, error: String(e?.message || e) })
+  }
+
+  // 10. 事实槽位（2026-12-08 新：同槽位新值取代旧值，检索只回当前值）
+  try {
+    const r = await runFactExtract({ limit: Number(opts.factLimit) || 400 })
+    steps.push({ name: 'facts', ok: Boolean(r.ok), summary: r })
+  } catch (e) {
+    steps.push({ name: 'facts', ok: false, error: String(e?.message || e) })
   }
 
   const out = { at, steps }

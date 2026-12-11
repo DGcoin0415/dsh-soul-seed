@@ -22,8 +22,8 @@ ok(fishing.hasFreshFish('鲈鱼 fish-bass 1 条') === true, 'fishing.hasFreshFis
 ok(typeof fishing.makeAutoSell({ callMcpTool: async () => '' }) === 'function', 'fishing.makeAutoSell')
 
 const life = await import(L + 'life.mjs')
-ok(life.clothesAdvice('你在：家\n身体：体感有点热', Date.now()) === '穿衣巡检：屋里热了，脱一层', 'life.clothesAdvice 有点热')
-ok(life.clothesAdvice('你在：外面\n身体：体感有点冷', Date.now()) !== null, 'life.clothesAdvice 有点冷')
+ok(life.clothesAdvice('你在：家\n身体：体感有点热', Date.now()) === null, 'life.clothesAdvice 有点热不折腾（2026-12-06 改）')
+ok(life.clothesAdvice('你在：外面\n身体：体感有点冷', Date.now()) === null, 'life.clothesAdvice 有点冷不折腾（2026-12-06 改）')
 ok(String(life.bodyAdvice('身体：嘴起泡')).includes('营养'), 'life.bodyAdvice 起泡')
 
 const work = await import(L + 'work.mjs')

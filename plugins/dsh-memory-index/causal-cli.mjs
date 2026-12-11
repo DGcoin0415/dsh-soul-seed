@@ -149,7 +149,17 @@ function main() {
   const args = parseArgs(process.argv.slice(3))
   try {
     if (command === 'add') {
-      return emit(memoryEdge({ cause: text(args.cause), effect: text(args.effect), tags: text(args.tags), source: text(args.source), kind: text(args.kind) }))
+      // 2026-12-08：rel/connective/quote 一起透传，别让命令行加的边丢判据
+      return emit(memoryEdge({
+        cause: text(args.cause),
+        effect: text(args.effect),
+        tags: text(args.tags),
+        source: text(args.source),
+        kind: text(args.kind),
+        rel: text(args.rel),
+        connective: text(args.connective),
+        quote: text(args.quote),
+      }))
     }
     if (command === 'cluster') {
       return emit(memoryCluster({ name: text(args.name), terms: text(args.terms), note: text(args.note), link: text(args.link) }))

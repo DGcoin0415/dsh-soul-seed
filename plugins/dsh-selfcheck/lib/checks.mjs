@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 四类检查的定义 + 逐类跑子进程。
 //
 // 只调用 im 下已有的四个脚本，不复制、不修改它们。
@@ -106,7 +110,7 @@ export function runOne(check, { dir, fix = false } = {}) {
 
     if (!fs.existsSync(script)) {
       const msg = `[dsh-selfcheck] 找不到脚本：${script}\n`
-      try { fs.writeFileSync(logFile, msg, 'utf8') } catch {}
+      try { fs.writeFileSync(logFile, msg, 'utf8') } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/checks.mjs", e) }
       resolve(mk('missing', { error: `找不到脚本 ${check.script}` }))
       return
     }
@@ -129,7 +133,7 @@ export function runOne(check, { dir, fix = false } = {}) {
         windowsHide: true,
       })
     } catch (err) {
-      try { fs.closeSync(fd) } catch {}
+      try { fs.closeSync(fd) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/checks.mjs", e) }
       resolve(mk('error', { error: `启动子进程失败：${err.message}` }))
       return
     }
@@ -138,11 +142,11 @@ export function runOne(check, { dir, fix = false } = {}) {
     let timedOut = false
     const timer = setTimeout(() => {
       timedOut = true
-      try { child.kill() } catch {}
+      try { child.kill() } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/checks.mjs", e) }
     }, RUN_TIMEOUT)
     if (typeof timer.unref === 'function') timer.unref()
 
-    const closeFd = () => { try { if (fd !== null) fs.closeSync(fd) } catch {} fd = null }
+    const closeFd = () => { try { if (fd !== null) fs.closeSync(fd) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/checks.mjs", e) } fd = null }
 
     const finish = (extra) => {
       if (settled) return
@@ -170,7 +174,7 @@ export async function runTargets(targets, { dir, fix = false, onResult } = {}) {
     if (!check) continue
     const result = await runOne(check, { dir, fix: check.target === 'bom' && fix })
     out.push(result)
-    try { onResult?.(result) } catch {}
+    try { onResult?.(result) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/checks.mjs", e) }
   }
   return out
 }

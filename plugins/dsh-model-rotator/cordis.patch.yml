@@ -1,0 +1,4 @@
+# dsh-model-rotator bundle patch
+- insert:
+    - id: model-rotator
+      name: 'dsh-model-rotator'

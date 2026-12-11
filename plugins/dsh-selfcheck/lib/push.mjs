@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 自检结论推送：跑完一轮自检后，把一句话摘要推到 master 的微信。
 //
 // 通道照 dsh-notify 已有的两条走，不自己发明：
@@ -41,7 +45,7 @@ export function candidateFiles() {
     let base = dir
     try {
       if (fs.lstatSync(dir).isSymbolicLink()) base = fs.realpathSync(dir)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/push.mjs", e) }
     return path.join(base, 'lib', 'core.mjs')
   })
 }
@@ -104,7 +108,7 @@ function withTimeout(promise, ms) {
     if (typeof timer.unref === 'function') timer.unref()
   })
   // 超时先返回时，原 promise 仍可能在跑：接住它的结果/异常，别变成 unhandled rejection
-  try { promise.catch(() => {}) } catch {}
+  try { promise.catch(() => {}) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/push.mjs", e) }
   return Promise.race([promise, guard]).finally(() => {
     if (timer) clearTimeout(timer)
   })
@@ -115,7 +119,7 @@ function logPush(dir, msg) {
   if (!dir) return
   try {
     appendLine(path.join(dir, 'push.log'), `[${fmtTime()}] ${msg}`)
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/push.mjs", e) }
 }
 
 /**

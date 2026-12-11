@@ -1,0 +1,4 @@
+# dsh-tool-cache bundle patch
+- insert:
+    - id: tool-cache
+      name: 'dsh-tool-cache'

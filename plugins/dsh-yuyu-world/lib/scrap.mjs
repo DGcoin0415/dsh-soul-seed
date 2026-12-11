@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 鱼世界 · 废品模块（2026-12-03 master 定：插件按「钓鱼/工作/生活/社交/娱乐」分模块）
  *
@@ -61,7 +65,7 @@ export function makeAutoScrap({ callMcpTool, log = () => {}, now = () => Date.no
       let t = String(text || '')
       // 没带 world_now 就自己拉一次（收竿回执那种 text 是空的）
       if (!/你在[：:]/.test(t)) {
-        try { t = String((await callMcpTool('world_now', {})) || '') } catch {}
+        try { t = String((await callMcpTool('world_now', {})) || '') } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/scrap.mjs", e) }
       }
       if (!t) return null
       // 夜里 / 回收站关门：不跑，别把人拽出门
@@ -107,7 +111,7 @@ export function makeAutoScrap({ callMcpTool, log = () => {}, now = () => Date.no
       let prof = ''
       try {
         prof = String((await callMcpTool('world_profile', {})) || '')
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/scrap.mjs", e) }
       if (!hasScrapItems(prof)) return null
       // 2026-12-04 master 定：地点 id 不再写死，只从地点台账里取（world_now 抠出来的）
       const spot = lookupPlace('recycle')

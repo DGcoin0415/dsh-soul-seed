@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../_shared/silent.mjs'
+
 /**
  * dsh-tool-gate — 工具分组 + 按需开放 + 闲置自动回收 + 用量统计。
  *
@@ -265,7 +269,7 @@ export function apply(ctx) {
     try {
       const id = agent?.session?.header?.id ?? agent?.id ?? agent?.name
       if (id) return String(id)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tool-gate/index.js", e) }
     return 'unknown'
   }
 
@@ -498,7 +502,16 @@ export function apply(ctx) {
     const reapply = () => {
       try {
         if (typeof disposeRestriction === 'function') { disposeRestriction(); disposeRestriction = null }
-        const hiddenList = [...hiddenFor(agent)]
+        const hiddenList = [...hiddenFor(agent)].filter((n) => {
+          // 2026-12-10 修：restrict({deny}) 遇到「不在注册表里的名字」整条抛错，
+          // 以前组配置里写了 schedule_delete / interrupt_agent 这类实际不存在的名字，
+          // 一抛就被 catch 吞掉——工具定义照样全发。先按注册表过滤一遍。
+          try {
+            return typeof scoped.get === 'function' ? Boolean(scoped.get(n)) : true
+          } catch {
+            return true
+          }
+        })
         if (hiddenList.length === 0 || typeof scoped.restrict !== 'function') return
         disposeRestriction = scoped.restrict({ deny: hiddenList }) ?? null
       } catch (error) {
@@ -585,12 +598,12 @@ export function apply(ctx) {
       }
       return out
     })
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tool-gate/index.js", e) }
 
   // 插件卸下时把没落盘的统计写掉
   try {
     ctx.effect(() => () => flushStats())
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tool-gate/index.js", e) }
 
   ctx.inject(['agents'], (c) => {
     const agents = c.get('agents')

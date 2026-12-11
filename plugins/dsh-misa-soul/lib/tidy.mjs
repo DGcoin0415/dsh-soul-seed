@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 修枝：把长得太乱的地方收拾一下——翻叶只留近的，落叶把太旧的归档，索引重建。
 import fs from 'node:fs'
 import path from 'node:path'
@@ -17,7 +21,7 @@ export function resolveNode() {
       const cand = path.join(runtimeRoot, d, 'dependencies', 'node', 'bin', process.platform === 'win32' ? 'node.exe' : 'node')
       if (fs.existsSync(cand)) return { exe: cand, env: process.env }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
   return { exe: process.execPath, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }
 }
 
@@ -47,7 +51,7 @@ export async function tidy({ log = () => {} } = {}) {
       fs.writeFileSync(turnFile, head + '\n' + lines.slice(-KEEP_TURN_LINES).join('\n') + '\n', 'utf8')
       report.trimmed = lines.length - KEEP_TURN_LINES
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
 
   // 2. 落叶里太久没动过的归档到 落叶/旧/
   const dir = leavesDir()
@@ -64,7 +68,7 @@ export async function tidy({ log = () => {} } = {}) {
         report.archived += 1
       }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
 
   // 3. 日志别长成一座山：wake.log 只留最后 2000 行
   try {
@@ -76,7 +80,7 @@ export async function tidy({ log = () => {} } = {}) {
         report.trimmed += lines.length - 2000
       }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
 
   // 4. 心情：按半衰期重算一遍，写回 mood.md（没变会自己跳过）
   try {
@@ -86,7 +90,7 @@ export async function tidy({ log = () => {} } = {}) {
       execFileSync(nodeExe, [syncMood], { cwd: base, timeout: 120000, stdio: 'ignore', env: nodeEnv })
       report.mood = true
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
 
   // 4.5 状态页：手头没完的（从任务表）、跟人（从账本）两块自动刷，其余留手写
   try {
@@ -96,7 +100,7 @@ export async function tidy({ log = () => {} } = {}) {
       execFileSync(nodeExe, [upd], { cwd: base, timeout: 60000, stdio: 'ignore', env: nodeEnv })
       report.now = true
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
 
   // 5. 日档：把昨天 master 说的话落一份（当天已经有就跳过，不覆盖手动记录）
   try {
@@ -106,15 +110,119 @@ export async function tidy({ log = () => {} } = {}) {
       execFileSync(nodeExe, [daily], { cwd: base, timeout: 60000, stdio: 'ignore', env: nodeEnv })
       report.daily = true
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
+
+  // 5.5 提炼 v2（2026-12-07 master 定）：修复对 / 偏好 / 开放问题 / 技能卡 / 实体 / 专题
+  try {
+    const { exe: nodeExe, env: nodeEnv } = resolveNode()
+    const distill = path.join(base, 'memory-distill-v2.mjs')
+    if (fs.existsSync(nodeExe) && fs.existsSync(distill)) {
+      execFileSync(nodeExe, [distill, '--days', '7'], { cwd: base, timeout: 120000, stdio: 'ignore', env: nodeEnv })
+      report.distill = true
+    }
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
 
   // 6. 摘要目录重建（几乎不花钱，就是扫一遍文件头）
   try {
     const { exe: nodeExe, env: nodeEnv } = resolveNode()
     const memIdx = path.join(base, 'memory-index.mjs')
     if (fs.existsSync(nodeExe) && fs.existsSync(memIdx)) execFileSync(nodeExe, [memIdx], { cwd: base, timeout: 60000, stdio: 'ignore', env: nodeEnv })
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
 
+  // 6.5 归档页编码压缩（2026-12-07 定）：7 天前的每日归档页走字典编码 + zstd，
+  //     自检不过会保留原文件（enc-compress 自己保证）。解码：node enc-read.mjs <日期>.enc.zst
+  try {
+    const { exe: nodeExe, env: nodeEnv } = resolveNode()
+    const enc = path.join(base, 'enc-compress.mjs')
+    const arch = path.join(base, 'shared', '归档')
+    if (fs.existsSync(nodeExe) && fs.existsSync(enc) && fs.existsSync(arch)) {
+      execFileSync(nodeExe, [enc, '--dir', arch, '--min-age-days', '7'], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
+      execFileSync(nodeExe, [enc, '--dir', arch, '--readable', '--min-age-days', '1', '--max-age-days', '7'], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
+      report.encoded = true
+    }
+  } catch (e) {
+    log('归档页编码压缩失败：' + (e?.message ?? e))
+  }
+
+  // 6.6 纯聊天（2026-12-07 定）：从归档页抽出「master 说的 + 米萨回的」写到 shared/聊天/
+  try {
+    const { exe: nodeExe, env: nodeEnv } = resolveNode()
+    const chat = path.join(base, 'chat-only.mjs')
+    if (fs.existsSync(nodeExe) && fs.existsSync(chat)) {
+      execFileSync(nodeExe, [chat, '--days', '3'], { cwd: base, timeout: 120000, stdio: 'ignore', env: nodeEnv })
+      report.chat = true
+    }
+  } catch (e) {
+    log('纯聊天提炼失败：' + (e?.message ?? e))
+  }
+
+  // 5.6 归档细节提炼（2026-12-07 定）：把 11 月归档提炼再细化一层，只留事实不丢语义
+  try {
+    const { exe: nodeExe, env: nodeEnv } = resolveNode()
+    const dd = path.join(base, 'distill-details.mjs')
+    if (fs.existsSync(nodeExe) && fs.existsSync(dd)) {
+      execFileSync(nodeExe, [dd], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
+      // 细节页很大，生成完立刻编码压缩（检索层会自动解）
+      const detailFile = path.join(base, 'shared', '记忆', '提炼', '归档细节.md')
+      const encFile = path.join(base, 'enc-compress.mjs')
+      if (fs.existsSync(detailFile) && fs.existsSync(encFile)) {
+        try { execFileSync(nodeExe, [encFile, detailFile], { cwd: base, timeout: 120000, stdio: 'ignore', env: nodeEnv }) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
+      }
+      report.details = true
+    }
+  } catch (e) {
+    log('归档细节提炼失败：' + (e?.message ?? e))
+  }
+  // 5.7 注入压缩正文重建（2026-12-07 定）：说话规矩 + 硬约束有改动时，自动重算压缩正文
+  try {
+    const { exe: nodeExe, env: nodeEnv } = resolveNode()
+    const bic = path.join(base, 'build-inject-compact.mjs')
+    if (fs.existsSync(nodeExe) && fs.existsSync(bic)) {
+      execFileSync(nodeExe, [bic], { cwd: base, timeout: 120000, stdio: 'ignore', env: nodeEnv })
+      report.compact = true
+    }
+  } catch (e) {
+    log('注入压缩正文重建失败：' + (e?.message ?? e))
+  }
+
+  // 6.7 全量页编码压缩（2026-12-07 定）：3 天前的全量页压掉；memory-daily 已能读 .enc.zst
+  try {
+    const { exe: nodeExe, env: nodeEnv } = resolveNode()
+    const enc = path.join(base, 'enc-compress.mjs')
+    const pages = path.join(base, 'shared', '全量', '页')
+    if (fs.existsSync(nodeExe) && fs.existsSync(enc) && fs.existsSync(pages)) {
+      execFileSync(nodeExe, [enc, '--dir', pages, '--min-age-days', '7'], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
+      execFileSync(nodeExe, [enc, '--dir', pages, '--readable', '--min-age-days', '1', '--max-age-days', '7'], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
+      report.encodedPages = true
+    }
+  } catch (e) {
+    log('全量页压缩失败：' + (e?.message ?? e))
+  }
+
+  // 6.8 纯聊天页编码压缩（2026-12-07 定）：7 天前的聊天页压掉，chat-only 能读压缩归档再生
+  try {
+    const { exe: nodeExe, env: nodeEnv } = resolveNode()
+    const enc = path.join(base, 'enc-compress.mjs')
+    const chats = path.join(base, 'shared', '聊天')
+    if (fs.existsSync(nodeExe) && fs.existsSync(enc) && fs.existsSync(chats)) {
+      execFileSync(nodeExe, [enc, '--dir', chats, '--min-age-days', '7'], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
+      report.encodedChats = true
+    }
+  } catch (e) {
+    log('纯聊天页压缩失败：' + (e?.message ?? e))
+  }
+
+  // 6.9 压缩页对照表（2026-12-07 定）：不解压也能看每个 .enc.zst 里是什么
+  try {
+    const { exe: nodeExe, env: nodeEnv } = resolveNode()
+    const encIdx = path.join(base, 'enc-index.mjs')
+    if (fs.existsSync(nodeExe) && fs.existsSync(encIdx)) {
+      execFileSync(nodeExe, [encIdx], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
+      report.encIndex = true
+    }
+  } catch (e) {
+    log('压缩对照表失败：' + (e?.message ?? e))
+  }
   // 8. 指针体检：根页、AGENTS 里反引号写着的路径挨个走一遍，走不通记一笔
   try {
     const { exe: nodeExe, env: nodeEnv } = resolveNode()
@@ -175,7 +283,7 @@ export function startDailyTidy({ hourLocal = 4, home = soulDir(), log = () => {}
   const writeLast = (ms) => {
     try {
       atomicWrite(stateFile, { lastRun: ms })
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
   }
 
   const run = async (why) => {

@@ -1,5 +1,6 @@
 // dsh-intent-map（2026-11-30）：把 master 的日常说法映射到「他到底想干什么 / 该用哪个插件或工具」。
 // 纯本地规则匹配，不调模型、不出网。主流程全兜底，失败只记日志。照 插件骨架/ 写。
+import { makeRotatorDefinition } from './lib/rotator.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -231,6 +232,15 @@ export function apply(ctx) {
       const tools = c.get('tools')
       if (!tools || typeof tools.register !== 'function') return
       c.effect(() => tools.register(definition()), 'dsh-intent-map: intent_lookup')
+      // 多供应商额度轮换工具（2026-12-07 并进来）
+      try {
+        ctx.inject(['tools', 'agentDefaultModel'], (rc) => {
+          const rt = rc.get('tools')
+          if (!rt || typeof rt.register !== 'function') return
+          const svc = () => rc.get('agentDefaultModel')
+          rc.effect(() => rt.register(makeRotatorDefinition(svc)), 'dsh-intent-map: model_rotator')
+        })
+      } catch (e) { log('rotator 工具没挂上：' + (e?.message || e)) }
     })
   } catch (e) {
     log(`工具没挂上：${e?.stack || e}`)

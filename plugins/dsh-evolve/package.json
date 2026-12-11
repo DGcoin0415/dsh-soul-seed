@@ -1,0 +1,38 @@
+{
+  "name": "dsh-evolve",
+  "version": "0.1.0",
+  "private": true,
+  "description": "自进化（通用）：按主体收集本机证据、查问题、只在白名单内调参数（有界可回滚），要人批的写待批清单",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./engine": "./lib/engine.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "selftest.mjs",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "Evolve",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-evolve",
+    "deepseek-harness",
+    "self-evolution",
+    "tuning"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

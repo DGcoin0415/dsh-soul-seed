@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-notify · 早报附录①：今天接着干的
  *
@@ -94,7 +98,7 @@ export function collectBacklog({ workspace, max = 5 } = {}) {
         add(raw, status, '任务')
       }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/backlog.mjs", e) }
 
   // 2) shared/接续.md 的「没完的」：只捡最近 3 条（文件是时间正序，取尾部）
   try {
@@ -113,7 +117,7 @@ export function collectBacklog({ workspace, max = 5 } = {}) {
       s = s.replace(/^(米萨|master|咱|我)\s*[:：]\s*/, '')
       add(s, '接着聊', '接续')
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/backlog.mjs", e) }
 
   const out = items.slice(0, Math.max(1, Number(max) || 5))
   return { items: out }

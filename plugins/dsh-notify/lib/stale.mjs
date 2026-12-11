@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-notify · 挂账检查（每天一次）：工单/任务挂 24 小时没动就推一条
  *
@@ -131,7 +135,7 @@ export function collectStale({ workspace, hours = 24, max = 5, now = Date.now() 
         days: ageDays(at),
       })
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/stale.mjs", e) }
 
   // 2) 任务：「进行中 / 待办」且 24 小时没人提过
   const hay = (() => {
@@ -164,7 +168,7 @@ export function collectStale({ workspace, hours = 24, max = 5, now = Date.now() 
         rows.push({ dateText: dm ? dm[1] : '', status, summary: clip(body, 34), owner: '' })
       }
     }
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/stale.mjs", e) }
 
   const seen = new Set()
   for (const r of rows) {

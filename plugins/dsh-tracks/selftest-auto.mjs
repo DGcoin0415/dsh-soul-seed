@@ -84,6 +84,17 @@ autoDraft.handlePostExecute(null, null, () => {
 })
 check('空参数也调 next', nextCalled4)
 
+// 8) 待审只留最近 12 条，更早的进归档页（2026-12-06 master 定：别把一堆草稿堆在运维里）
+for (let i = 0; i < 14; i++) autoDraft.appendAutoDraft([`node task-${i}.mjs`])
+const after3 = fs.readFileSync(TRACK, 'utf8')
+const kept = (after3.match(/^- 自动轨道·/gm) || []).length
+check('待审封顶 12 条', kept === 12, `实际 ${kept}`)
+const month = new Date().toISOString().slice(0, 7).replace('-', '')
+const archive = path.join(TMP, '归档', `运维-自动轨道草稿-${month}.md`)
+const archived = fs.existsSync(archive) ? fs.readFileSync(archive, 'utf8') : ''
+check('旧草稿进了归档页', /^- 自动轨道·/m.test(archived))
+check('归档后固定轨道没被破坏', after3.includes('## 固定轨道') && after3.includes('demo：一条'))
+
 console.log(`\n自测：${pass} 通过 / ${fail} 失败`)
 fs.rmSync(TMP, { recursive: true, force: true })
 process.exit(fail ? 1 : 0)

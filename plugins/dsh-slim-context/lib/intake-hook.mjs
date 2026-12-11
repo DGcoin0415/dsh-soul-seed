@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 入口压缩挂钩：工具结果进上下文那一步压一次，历史不再回头改（学 CCI，2026-12-04）
 // 钩子名尝试 tools/post-execute（CCI 用的这个）；挂不上不报错，只记状态，等下次核对。
 import fs from 'node:fs'
@@ -8,7 +12,7 @@ const writeState = (file, obj) => {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, JSON.stringify(obj, null, 2))
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/intake-hook.mjs", e) }
 }
 
 function pickText(payload) {
@@ -55,7 +59,7 @@ export function installIntake(ctx, cfg) {
       state.savedBytes += res.before - res.after
       state.updatedAt = new Date().toISOString()
       writeState(stateFile, state)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/intake-hook.mjs", e) }
   }
 
   for (const ev of ['tools/post-execute', 'tools/post_execute']) {
@@ -66,7 +70,7 @@ export function installIntake(ctx, cfg) {
         state.event = ev
         break
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/intake-hook.mjs", e) }
   }
   state.updatedAt = new Date().toISOString()
   writeState(stateFile, state)

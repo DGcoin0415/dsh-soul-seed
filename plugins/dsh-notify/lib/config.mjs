@@ -46,6 +46,8 @@ export const DEFAULTS = {
   newsMaxGeneral: 5,
   newsMaxAi: 5,
   newsMaxChars: 600,
+  /** 2026-12-08 master 定：新闻原文先送进会话给咱看，咱精简后再推给人（脚本只当抓取器） */
+  newsDraft: true,
   /** 早报附录①：今天接着干的（任务.md / 接续.md 里没完的，最多几条） */
   digestBacklog: true,
   digestBacklogMax: 5,

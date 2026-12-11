@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-slim-context · alarm —— 真实上下文占用告警（从 dsh-ctx-alert 搬来）
  *
@@ -194,7 +198,7 @@ export function atomicWriteJson(file, value) {
       lastError = e
       try {
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/alarm.mjs", e) }
     }
   }
   // 最后兜底：直接写，别让状态停在旧值
@@ -210,7 +214,7 @@ export function appendLog(logFile, line) {
   try {
     fs.mkdirSync(path.dirname(logFile), { recursive: true })
     fs.appendFileSync(logFile, `${beijingStamp().full} ${line}\n`, 'utf8')
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/alarm.mjs", e) }
 }
 
 /** 追加一条到 shared/历史/<当月>.md（只追加，不改别的）。 */
@@ -431,7 +435,7 @@ export function createAlarm({ cfg: raw, meter, getAgents, push } = {}) {
     const rec = sessionState(state, out.sid, base)
     try {
       seedFromHistory(rec, out.sid)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/alarm.mjs", e) }
     const step = stepRound({ round: rec.round, peak: rec.peak }, pct, base)
     pushSample(rec, pct, step.round, base)
     rec.peak = step.peak
@@ -556,9 +560,9 @@ export function installAlarm(ctx = {}, config = {}, deps = {}) {
     ctx.inject?.(['agents'], (c) => {
       try {
         agentsRef = c.get('agents') || null
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/alarm.mjs", e) }
     })
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/alarm.mjs", e) }
 
   const engine = createAlarm({
     cfg: { ...cfg, workspace: config.workspace || path.join(os.homedir(), '.dsh', 'im'), inboxDir: config.inboxDir || '' },
@@ -577,7 +581,7 @@ export function installAlarm(ctx = {}, config = {}, deps = {}) {
   function warn(msg) {
     try {
       ctx.logger?.warn?.(`[slim-context] alarm: ${msg}`)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/alarm.mjs", e) }
   }
 
   /** 算一次并交给引擎；返回引擎结果（selftest / 调试可以 await）。 */
@@ -643,7 +647,7 @@ export function installAlarm(ctx = {}, config = {}, deps = {}) {
                 let session = null
                 try {
                   session = sessions.get(id)
-                } catch {}
+                } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/alarm.mjs", e) }
                 if (session) void evaluate(session, undefined)
               }
             } finally {
@@ -673,22 +677,22 @@ export function installAlarm(ctx = {}, config = {}, deps = {}) {
             let ids = []
             try {
               ids = Object.keys(readState(cfg.alarmStateFile).sessions || {})
-            } catch {}
+            } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/alarm.mjs", e) }
             try {
               if (!ids.length && typeof sessions.list === 'function') {
                 const list = sessions.list()
                 ids = (Array.isArray(list) ? list : []).map((s) => String(s?.id || '')).filter(Boolean)
               }
-            } catch {}
+            } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/alarm.mjs", e) }
             for (const id of ids.slice(0, 12)) {
               let session = null
               try {
                 session = sessions.get(id)
-              } catch {}
+              } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/alarm.mjs", e) }
               if (!session) continue
               try {
                 if (session?.updatedAt && now - Number(session.updatedAt) > 6 * 3600_000) continue
-              } catch {}
+              } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/alarm.mjs", e) }
               void evaluate(session, undefined)
             }
           } catch (e) {

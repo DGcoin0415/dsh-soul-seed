@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 鱼世界 · 钓鱼补甩（autoRecast）2026-12-03 从 index.js 拆出
  * 命中钓鱼类通知就直接补甩一竿，不经过模型；运行态只在进程内存里。
@@ -5,6 +9,7 @@
  */
 import { FISHING_KEYWORDS } from './fishing.mjs'
 import { bjStamp, truncate } from './time.mjs'
+import { shouldRecast } from './fishing-guide.mjs'
 
 const AUTO_RECAST_HOUR_MS = 60 * 60_000
 
@@ -48,7 +53,7 @@ export function makeRecast({ readConfig, normalizeAutoRecast, callMcpTool, bootL
         const key = fishingEventKey(it)
         if (out.some((x) => x.key === key)) continue
         out.push({ key, text: String(it.text || ''), at: String(it.time || '') })
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/recast.mjs", e) }
     }
     return out
   }
@@ -69,7 +74,7 @@ export function makeRecast({ readConfig, normalizeAutoRecast, callMcpTool, bootL
           if (!/钓|鱼/.test(blob)) return { ok: false, why: 'busy-other' }
         }
       }
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/recast.mjs", e) }
     return { ok: true, why: 'ok' }
   }
   
@@ -85,7 +90,7 @@ export function makeRecast({ readConfig, normalizeAutoRecast, callMcpTool, bootL
     let cfg = normalizeAutoRecast(null)
     try {
       cfg = readAutoRecastConfig()
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/recast.mjs", e) }
     const lastAt = Number(autoRecastState.lastAt) || 0
     const last = lastAt
       ? `${bjStamp(lastAt)}｜${autoRecastState.lastResult || '（无结果）'}`
@@ -155,14 +160,36 @@ export function makeRecast({ readConfig, normalizeAutoRecast, callMcpTool, bootL
       }
   
       const trigger = hits[hits.length - 1]
+      // 2026-12-09 master 定（照说明书，别生搬硬套）：甩之前先问三件事——
+      //   ① 这一竿还在等（说明书：等的时候去做别的事，这一竿就没了）→ 别动；
+      //   ② 上次那种饵用完了 → 换剩下最多的一种（以前写死一个 id，用完只会报「需要买」）；
+      //   ③ 一天 20 竿、每小时上限。
+      let verdict = null
+      try {
+        const nowTxt = String((state && state.nowText) || '')
+        verdict = shouldRecast({
+          nowText: nowTxt,
+          lastBait: autoRecastState.lastBait || c.baitId,
+          castsToday: Number(autoRecastState.castsToday || 0),
+          hourCasts: autoRecastState.casts.filter((t) => now - t <= AUTO_RECAST_HOUR_MS).length,
+          maxPerHour: c.maxCastsPerHour,
+        })
+        if (!verdict.cast) {
+          log(`自动补甩：这次不甩——${verdict.why}`)
+          return { ok: true, action: 'skip', why: verdict.why }
+        }
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/recast.mjs", e) }
+      const baitUse = (verdict && verdict.baitId) || c.baitId
       // 先记时间和次数：失败也算一次，免得挂了以后每 45 秒重试打爆接口
       autoRecastState.lastAt = now
       autoRecastState.casts.push(now)
+      autoRecastState.lastBait = baitUse
+      autoRecastState.castsToday = Number(autoRecastState.castsToday || 0) + 1
       try {
-        await callTool('world_do', { id: c.baitId })
-        autoRecastState.lastResult = `成功（${c.baitId}）`
-        log(`自动补甩：成功，甩了一竿（${c.baitId}，触发「${truncate(trigger.text, 40)}」）`)
-        return { ok: true, action: 'cast', baitId: c.baitId, trigger: trigger.text }
+        await callTool('world_do', { id: baitUse })
+        autoRecastState.lastResult = `成功（${baitUse}）`
+        log(`自动补甩：成功，甩了一竿（${baitUse}，触发「${truncate(trigger.text, 40)}」）`)
+        return { ok: true, action: 'cast', baitId: baitUse, trigger: trigger.text }
       } catch (e) {
         const msg = String(e?.message || e)
         if (looksNoBait(msg)) {
@@ -177,7 +204,7 @@ export function makeRecast({ readConfig, normalizeAutoRecast, callMcpTool, bootL
     } catch (e) {
       try {
         log(`自动补甩：出错，已吞掉（${e?.message || e}）`)
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/recast.mjs", e) }
       return { ok: false, action: 'error', error: String(e?.message || e) }
     }
   }

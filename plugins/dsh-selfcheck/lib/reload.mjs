@@ -1,12 +1,19 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 插件加载状态：文件最新 mtime vs 注入心跳（2026-12-04 master 定）
 // 用途：说「要重载/重启才生效」之前先问这里；全部「已加载」就不许再提重载。
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+// 2026-12-10 修（体检报告第 6 条读取侧）：心跳每进程各写 injections.<pid>.json，
+// 只读旧的单文件 injections.json 会读不到新进程写的，误报「插件没注入」。
+// 统一走 _shared 的 readHeartbeat()，它会把旧单文件 + 所有进程文件合并。
+import { readHeartbeat } from '../../_shared/inject-heartbeat.mjs'
 
 const HOME = os.homedir()
 const PLUGINS = path.join(HOME, '.dsh', 'plugins')
-const HEARTBEAT = path.join(HOME, '.dsh', 'selfcheck', 'injections.json')
 const SKIP = /\.bak|node_modules|\.git|[\\/]tmp-|\.log$|\.map$/
 const GRACE_MS = 5 * 1000
 // 进程启动时间：插件代码是进程起来时加载的，改在这之后就是「需重载」。
@@ -36,7 +43,7 @@ function newestMtime(dir) {
         try {
           const t = fs.statSync(p).mtimeMs
           if (t > newest) newest = t
-        } catch {}
+        } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-selfcheck/lib/reload.mjs", e) }
       }
     }
   }
@@ -46,7 +53,7 @@ function newestMtime(dir) {
 
 function readHeartbeats() {
   try {
-    return JSON.parse(fs.readFileSync(HEARTBEAT, 'utf8')).plugins || {}
+    return readHeartbeat().plugins || {}
   } catch {
     return {}
   }

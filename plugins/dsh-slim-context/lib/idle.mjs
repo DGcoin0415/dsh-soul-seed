@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * dsh-slim-context · idle —— 「事办完了 / 闲置久了」就归档老对话
  *
@@ -47,7 +51,7 @@ import { isExplicitPath, resolveWorkspace, sessionCwd, workspacePaths } from './
  */
 function causalClientUrl() {
   let here = null
-  try { here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')) } catch {}
+  try { here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')) } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/idle.mjs", e) }
   const cands = [
     process.env.DSH_CAUSAL_CLIENT_PATH,
     here && path.resolve(here, '../../../lib/causal-client.mjs'),
@@ -55,7 +59,7 @@ function causalClientUrl() {
     path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'lib', 'causal-client.mjs'),
   ].filter(Boolean)
   for (const c of cands) {
-    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch {}
+    try { if (fs.existsSync(c)) return pathToFileURL(c).href } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/idle.mjs", e) }
   }
   return null
 }
@@ -774,7 +778,7 @@ export function createIdleArchive(ctx = {}, config = {}, deps = {}) {
             title: `闲置归档 ${droppedEntries.length} 条${range ? `（seq ${range}）` : ''}`,
             source: `slim-context:${session.id || ''}`,
           })
-        } catch {}
+        } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/idle.mjs", e) }
       }
       if (recordEdge && cfg.causalTags !== false) {
         try {

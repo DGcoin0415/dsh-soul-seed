@@ -1,3 +1,17 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+const __silentSeen = new Map()
+function silent(file, err) {
+  try {
+    const msg = String((err && (err.message || err.stack)) || err || '').slice(0, 200)
+    const key = file + '|' + msg
+    const now = Date.now()
+    const prev = __silentSeen.get(key) || 0
+    if (now - prev < 60000) return
+    __silentSeen.set(key, now)
+    console.error('[silent] ' + file + ' :: ' + msg)
+  } catch {}
+}
+
 /**
  * 鱼世界 · 唤醒对象选择（挑哪个会话叫醒）与唤醒日志 2026-12-03 从 index.js 拆出
  * 唤醒配置由 index.js 注入；只做挑选和写日志。
@@ -5,6 +19,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { bjDateKey, bjStamp, truncate } from './time.mjs'
+import { readOwner } from './game-lock.mjs'
 
 /** 最近活跃记录只留 7 天内、最多 20 条，别让 wake.json 无限长。 */
 const RECENT_KEEP_MS = 7 * 24 * 3600_000
@@ -40,7 +55,7 @@ export function makeWakeAgent({ readWake, saveWake, LOG_DIR }) {
     try {
       if (agent && agent.parent !== undefined && agent.parent !== null) return true
       if (String(agent?.session?.header?.origin || '') === 'subagent') return true
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/wake-agent.mjs", e) }
     return false
   }
   
@@ -66,7 +81,7 @@ export function makeWakeAgent({ readWake, saveWake, LOG_DIR }) {
       try {
         const agent = agents.get(k)
         if (agent) return agent
-      } catch {}
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/wake-agent.mjs", e) }
     }
     return null
   }
@@ -127,9 +142,37 @@ export function makeWakeAgent({ readWake, saveWake, LOG_DIR }) {
       saveWake(wake)
       learnedState.id = id
       learnedState.at = now
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/wake-agent.mjs", e) }
   }
   
+  /**
+   * 2026-12-10 加（自进化 P1：owner-offline 8 次，消息只能攒着）：
+   * owner 会话不在了时，回落到「最近活跃的普通会话」叫一次——只回落唤醒目标，不改操作锁。
+   * 优先 learned，其次 recent 里最新的；子代理一律跳过；都没有返回 null。
+   */
+  function pickActiveFallback(agents, wake, now = Date.now()) {
+    try {
+      const learnedId = String(wake?.learnedAgentId || '').trim()
+      if (learnedId) {
+        const a = lookupAgent(agents, learnedId)
+        if (a && !agentIsSubagent(a)) return a
+      }
+      const recent = pruneRecentAgents(wake?.recentAgents, now)
+      let bestId = ''
+      let bestAt = 0
+      for (const [id, at] of Object.entries(recent || {})) {
+        const ts = Number(at)
+        if (!Number.isFinite(ts) || now - ts > WAKE_TARGET_TTL_MS) continue
+        if (ts > bestAt) { bestAt = ts; bestId = id }
+      }
+      if (bestId) {
+        const a = lookupAgent(agents, bestId)
+        if (a && !agentIsSubagent(a)) return a
+      }
+    } catch { /* 挑不出来就不叫 */ }
+    return null
+  }
+
   /**
    * 挑唤醒对象，返回 { agent, source, reason }：
    *   1. 配置里的 target（显式子代理也不认）
@@ -140,12 +183,37 @@ export function makeWakeAgent({ readWake, saveWake, LOG_DIR }) {
    */
   function pickWakeTarget(agents, wake, now = Date.now()) {
     if (!agents) return { agent: null, source: '', reason: 'no-agents' }
+
+    // 2026-12-06 master 定（强绑定接管会话）：有操作锁就只认 owner——唤醒只投它，
+    // 别的会话一律不接收；owner 不在了也不换人叫（宁可这轮不叫）。
+    try {
+      const owner = readOwner()
+      if (owner && owner.sessionId) {
+        const agent = lookupAgent(agents, owner.sessionId)
+        if (agent && !agentIsSubagent(agent)) return { agent, source: 'owner', reason: '' }
+        // 2026-12-10 修：owner 会话不在了 → 回落到最近活跃的普通会话叫一次（锁不换，还是 owner 的）；
+        // 找不到才不叫。以前直接 return null，消息只能攒着、空转。
+        const fb = pickActiveFallback(agents, wake, now)
+        if (fb) return { agent: fb, source: 'owner-offline-fallback', reason: 'owner-offline' }
+        return { agent: null, source: '', reason: 'owner-offline' }
+      }
+    } catch { /* 锁文件坏了就按下面老逻辑 */ }
+
     const cfgTarget = String(wake?.config?.target || '').trim()
   
     if (cfgTarget) {
       const agent = lookupAgent(agents, cfgTarget)
       if (agent && !agentIsSubagent(agent)) return { agent, source: 'target', reason: '' }
     }
+
+    // 2026-12-06 master 定（单线程）：只叫当前操作者（owner.json 里那个会话），别同时叫别的会话
+    try {
+      const owner = readOwner()
+      if (owner && owner.sessionId) {
+        const agent = lookupAgent(agents, owner.sessionId)
+        if (agent && !agentIsSubagent(agent)) return { agent, source: 'owner', reason: '' }
+      }
+    } catch { /* 锁文件坏了就按老逻辑挑 */ }
   
     const learnedId = String(wake?.learnedAgentId || '').trim()
     const learnedAt = Number(wake?.learnedAt) || 0
@@ -191,7 +259,7 @@ export function makeWakeAgent({ readWake, saveWake, LOG_DIR }) {
       const file = path.join(LOG_DIR, `${bjDateKey(at)}.md`)
       const said = truncate(String(text || '').replace(/^【鱼的世界】\s*/, ''), 120)
       fs.appendFileSync(file, `- ${bjStamp(at)} 自动唤醒：${reason}｜通知 ${count} 条｜${said}\n`, 'utf8')
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/wake-agent.mjs", e) }
   }
   
   /** 会话到点的错误等杂项写 .boot.log，别占唤醒日志。 */
@@ -200,7 +268,7 @@ export function makeWakeAgent({ readWake, saveWake, LOG_DIR }) {
       fs.mkdirSync(LOG_DIR, { recursive: true })
       const line = `- ${bjStamp(Date.now())} ${message}\n`
       fs.appendFileSync(path.join(LOG_DIR, '.boot.log'), line, 'utf8')
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/wake-agent.mjs", e) }
   }
 
   return {

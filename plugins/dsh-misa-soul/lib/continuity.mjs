@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 // 接续整理：每 N 小时把最近的对话整理进 shared/接续.md，顺手扫一次跨会话聚合。
 //
 // 2026-11-24 master 定：从「定时任务起新会话跑脚本」改成插件内计时器——
@@ -27,7 +31,7 @@ function readHours(home) {
     const raw = JSON.parse(fs.readFileSync(path.join(home, CONFIG_FILE), 'utf8'))
     const h = Number(raw?.hours)
     if (Number.isFinite(h) && h >= 1 && h <= 72) return h
-  } catch {}
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/continuity.mjs", e) }
   return DEFAULT_HOURS
 }
 
@@ -78,7 +82,7 @@ export function startContinuityLoop({ home = soulDir(), hours, log = () => {}, o
   const writeLast = (ms) => {
     try {
       atomicWrite(stateFile, { lastRun: ms, hours: every })
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/continuity.mjs", e) }
   }
 
   const tick = (why) => {

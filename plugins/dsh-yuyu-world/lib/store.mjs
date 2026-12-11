@@ -1,3 +1,7 @@
+// 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
+// 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { silent } from '../../_shared/silent.mjs'
+
 /**
  * 鱼世界 · 配置与状态存储（2026-12-03 从 index.js 拆出）
  * 路径常量由 index.js 注入；只做本地读写，不碰 DSH 上下文。
@@ -14,6 +18,12 @@ export function makeStore({ CONFIG_FILE, STATE_FILE, LOG_DIR, DEFAULT_AUTO_RECAS
     const steps = (Array.isArray(raw.steps) ? raw.steps : [])
       .map((s) => {
         if (!s || typeof s !== 'object') return null
+        // 2026-12-10 修：script / market 这类本地步骤（跑脚本、股票行情）以前被当「没 tool」丢掉，
+        // 配置里写了也变空 steps；现在原样保留。
+        const script = String(s.script || '').trim()
+        if (script) return { script }
+        const market = String(s.market || '').trim()
+        if (market) return { market }
         const tool = String(s.tool || '').trim()
         if (!tool) return null
         const args = s.args && typeof s.args === 'object' && !Array.isArray(s.args) ? s.args : {}
@@ -92,7 +102,7 @@ export function makeStore({ CONFIG_FILE, STATE_FILE, LOG_DIR, DEFAULT_AUTO_RECAS
       const state = readState()
       state.lastRuns = [...state.lastRuns, entry].slice(-30)
       atomicWriteJson(STATE_FILE, state)
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/store.mjs", e) }
   }
 
   function appendLog(entry) {
@@ -108,7 +118,7 @@ export function makeStore({ CONFIG_FILE, STATE_FILE, LOG_DIR, DEFAULT_AUTO_RECAS
       }
       lines.push('', `整体：${entry.ok ? '成功' : '有失败步骤'}`, '')
       fs.appendFileSync(file, lines.join('\n'), 'utf8')
-    } catch {}
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/store.mjs", e) }
   }
 
   return {
