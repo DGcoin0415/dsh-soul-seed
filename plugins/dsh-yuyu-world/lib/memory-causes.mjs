@@ -91,3 +91,76 @@ export function formatCauses(list) {
   if (!Array.isArray(list) || !list.length) return ''
   return `记忆因果：${list.map((x) => `${x.cause} → ${x.effect}`).join('；')}`
 }
+
+// ── 2026-12-18 master 定：鱼世界实战教训写成因果边 + 出发带上 ──
+// 边落在同一边库，source 以 `yuyu-learn/` 开头（谁写了都能查、能背）。
+const LEARN_PREFIX = 'yuyu-learn/'
+function causalFile(dir) {
+  return path.join(dir || DEFAULT_DIR, 'causal.jsonl')
+}
+
+/**
+ * 记一条实战教训：cause 写「去哪/做什么 → 结果」（如「去枫岭米粉打零工 → 人手够了 8/8，最早 09:20 下班」）。
+ * 同 cause+effect 已存在就不重复写。返回 {written, id}。
+ */
+export function recordPlaceLesson({ placeId = '', placeName = '', cause, effect, tags = [], dir } = {}) {
+  try {
+    if (!cause || !effect) return { written: false }
+    const file = causalFile(dir)
+    const key = `${String(cause).trim()}||${String(effect).trim()}`
+    try {
+      const txt = fs.readFileSync(file, 'utf8')
+      for (const line of txt.slice(-200000).split('\n')) {
+        if (!line.includes(LEARN_PREFIX)) continue
+        try {
+          const e = JSON.parse(line)
+          if (`${e.cause}||${e.effect}` === key) return { written: false, id: e.id }
+        } catch {}
+      }
+    } catch {}
+    const ts = new Date().toISOString()
+    const id = `e-yuyu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+    const edge = {
+      id, ts, validAt: ts, invalidAt: null,
+      cause: String(cause).slice(0, 120), effect: String(effect).slice(0, 120),
+      tags: ['yuyu', '实战', ...(Array.isArray(tags) ? tags : [])],
+      source: `${LEARN_PREFIX}${placeId || placeName || 'unknown'}`,
+      derived: false,
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.appendFileSync(file, JSON.stringify(edge) + '\n', 'utf8')
+    return { written: true, id }
+  } catch {
+    return { written: false }
+  }
+}
+
+/**
+ * 出发前按「目的地 + 目的」查实战因果：只认 yuyu-learn 边，边里带地名/地点 id，或（给了 purpose 时）带目的词。
+ * 返回最多 limit 条 [{cause, effect, tags}]；查不到返回 []。
+ */
+export function findPlaceCauses({ placeId = '', placeName = '', purpose = '', now = Date.now(), limit = 2, dir } = {}) {
+  try {
+    const file = causalFile(dir)
+    if (!fs.existsSync(file)) return []
+    const keys = [placeId, placeName].map((s) => String(s || '').trim()).filter((s) => s && s.length >= 2)
+    const pkeys = String(purpose || '').split(/[\s,，/]+/).map((s) => s.trim()).filter((s) => s.length >= 2)
+    if (!keys.length) return []
+    const out = []
+    for (const line of fs.readFileSync(file, 'utf8').slice(-400000).split('\n')) {
+      if (!line.includes(LEARN_PREFIX)) continue
+      let e
+      try { e = JSON.parse(line) } catch { continue }
+      if (!e || !e.cause || !e.effect) continue
+      if (e.invalidAt && Date.parse(e.invalidAt) <= now) continue
+      const hay = `${e.cause}\n${e.effect}\n${(Array.isArray(e.tags) ? e.tags : []).join(' ')}`
+      if (!keys.some((k) => hay.includes(k))) continue
+      if (pkeys.length && !pkeys.some((k) => hay.includes(k))) continue
+      out.push({ cause: String(e.cause).slice(0, 90), effect: String(e.effect).slice(0, 90), tags: ['实战'] })
+      if (out.length >= limit) break
+    }
+    return out.reverse()
+  } catch {
+    return []
+  }
+}

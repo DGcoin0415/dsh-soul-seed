@@ -14,16 +14,19 @@ import path from 'node:path'
  *   3. 缓存只活在内存、按会话隔离：换会话/新会话从零开始，互不污染。
  *
  * 不做的事：不拦执行、不改工具定义、不写盘。只做「提示」，让模型少发起重复读。
- * TTL：10 分钟内算新鲜；超过就悄悄清掉。
+ * 缓存存活（2026-12-13 master 定）：
+ *   读得少的（< 6 次）30 分钟内算新鲜，超过就悄悄清掉；
+ *   频繁读的（≥ 6 次）不吃时间窗，留到会话结束——一直在用就别让它过期。
  */
 
 export const name = 'dsh-tool-cache'
 
-const TTL_MS = 10 * 60 * 1000
+const TTL_MS = 30 * 60 * 1000
+const HOT_READS = 6
 const MAX_ENTRIES = 40
 const SECTION_ORDER = 450
 
-/** sessionId -> [{ key, path, offset, limit, mtime, at }] */
+/** sessionId -> [{ key, path, offset, limit, mtime, at, count }] */
 const filesBySession = new Map()
 /** 已经挂过钩子的 agent */
 const installed = new WeakSet()
@@ -49,7 +52,10 @@ function writeKeepFile() {
     const now = Date.now()
     const files = []
     for (const list of filesBySession.values()) {
-      for (const x of list) if (now - x.at < TTL_MS) files.push({ path: x.path, at: x.at })
+      for (const x of list) {
+        const hot = Number(x.count) >= HOT_READS
+        if (hot || now - x.at < TTL_MS) files.push({ path: x.path, at: x.at, count: x.count, mtime: x.mtime })
+      }
     }
     fs.mkdirSync(path.dirname(KEEP_FILE), { recursive: true })
     fs.writeFileSync(KEEP_FILE, JSON.stringify({ updatedAt: new Date().toISOString(), files }), 'utf8')
@@ -85,8 +91,12 @@ function noteRead(sid, args) {
   const key = `${filePath}|${offset}|${limit}`
   const list = filesBySession.get(sid) ?? []
   const idx = list.findIndex((x) => x.key === key)
-  if (idx >= 0) list.splice(idx, 1)
-  list.unshift({ key, path: filePath, offset, limit, mtime: st.mtimeMs, at: Date.now() })
+  let count = 1
+  if (idx >= 0) {
+    count = (Number(list[idx].count) || 0) + 1
+    list.splice(idx, 1)
+  }
+  list.unshift({ key, path: filePath, offset, limit, mtime: st.mtimeMs, at: Date.now(), count })
   if (list.length > MAX_ENTRIES) list.length = MAX_ENTRIES
   filesBySession.set(sid, list)
   logLine(`noteRead ok sid=${sid} path=${filePath}`)
@@ -96,7 +106,7 @@ function noteRead(sid, args) {
 function renderSection(sid) {
   if (!sid) return ''
   const now = Date.now()
-  const fresh = (filesBySession.get(sid) ?? []).filter((x) => now - x.at < TTL_MS)
+  const fresh = (filesBySession.get(sid) ?? []).filter((x) => Number(x.count) >= HOT_READS || now - x.at < TTL_MS)
   // 顺手把过期的清掉，别无限涨
   if (fresh.length !== (filesBySession.get(sid) ?? []).length) filesBySession.set(sid, fresh)
   if (fresh.length === 0) return ''

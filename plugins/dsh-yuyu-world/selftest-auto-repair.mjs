@@ -1,4 +1,4 @@
-﻿// 自测：出错当场修（2026-12-11 master 定：不是换下一件，是看哪错了当场改）
+// 自测：出错当场修（2026-12-11 master 定：不是换下一件，是看哪错了当场改）
 import assert from 'node:assert'
 import { parseUnknownCandidates } from './lib/err-repair.mjs'
 

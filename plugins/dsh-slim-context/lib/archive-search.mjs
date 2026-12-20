@@ -96,7 +96,15 @@ export function searchDropped({ dir = '', query = '', limit = 5 } = {}) {
       if (!exact && !qTokens.some((t) => lower.includes(t))) continue
       const toks = tokenize(body)
       if (!toks.length) continue
-      docs.push({ file: name, seq: Number(row?.seq) || 0, ts: String(row?.ts || ''), body, exact, toks })
+      docs.push({
+        file: name,
+        sessionId: String(row?.sessionId || ''),
+        seq: Number(row?.seq) || 0,
+        ts: String(row?.ts || ''),
+        body,
+        exact,
+        toks,
+      })
     }
   }
   if (!docs.length) return out
@@ -123,6 +131,7 @@ export function searchDropped({ dir = '', query = '', limit = 5 } = {}) {
   docs.sort((a, b) => b.score - a.score || b.seq - a.seq)
   out.hits = docs.slice(0, max).map((d) => ({
     file: d.file,
+    sessionId: d.sessionId,
     seq: d.seq,
     ts: d.ts,
     score: d.score,

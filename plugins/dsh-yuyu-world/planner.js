@@ -797,13 +797,15 @@ function readTasksFile(paths, todayKey, cfg, log) {
       if (doc.items.length) {
         return { items: doc.items, source: 'tasks.json', mtimeMs: stat.mtimeMs, text, note: doc.error }
       }
-      // 当天没条目 → 用任务.md 兜底
-      return { ...readTasksMarkdown(paths, todayKey, cfg, log), note: doc.error }
+      // 2026-12-19 master 定：今日日程只认鱼世界的轨道+目标，不再拿 任务.md 兜底——
+      // 任务.md 是米萨自己的工作待办（owner 离线回落、上下文清理…），混进来就会被排成「她的日程」。
+      log('planner：tasks.json 当天没条目，任务.md 不再兜底（只按轨道+目标排）')
+      return { items: [], source: 'none', mtimeMs: stat.mtimeMs, text, note: doc.error || 'tasks.json 当天没条目（不用任务.md 兜底）' }
     }
   } catch (e) {
-    log(`planner：读 tasks.json 失败（${e?.message || e}），改用 任务.md`)
+    log(`planner：读 tasks.json 失败（${e?.message || e}），不再用 任务.md 兜底`)
   }
-  return readTasksMarkdown(paths, todayKey, cfg, log)
+  return { items: [], source: 'none', mtimeMs: 0, text: '', note: 'tasks.json 读不到（不用任务.md 兜底）' }
 }
 
 function readTasksMarkdown(paths, todayKey, cfg, log) {
@@ -845,7 +847,15 @@ export async function planToday({ callTool = null, nowMs = Date.now(), force = f
   // 2026-12-10 master 定（排程闸）：计划归会话——插件只读，不覆盖会话锁定的当天计划。
   // 会话在 plan.json 里写 "locked": true 表示「这天按我定的跑」；插件想改只能往 wake.news 写建议，
   // 由会话下一拍拍板。硬点闹钟（起床/睡觉）、班活、限时急事不在此列，仍可直接触发。
-  if (!force && existing && existing.date === todayKey && existing.locked === true) {
+  // 1-9（12-16 改动单）：锁要看两份——todayPlan 和 plan.json 任一 `locked:true` 就算锁住。
+  // 原来只认 todayPlan：会话在 plan.json 里手写 locked 不生效，插件照样重排覆盖。
+  let lockedOther = false
+  try {
+    const planOther = readJsonSafe(paths.plan, null)
+    lockedOther = Boolean(planOther && planOther.date === todayKey && planOther.locked === true)
+  } catch (e) { log(`planner：读 plan.json 的 locked 失败（${e?.message || e}）`) }
+  const lockedNow = Boolean(existing && existing.date === todayKey && existing.locked === true) || lockedOther
+  if (!force && lockedNow) {
     try {
       const wakeFile = path.join(paths.dir, 'wake.json')
       const wake = readJsonSafe(wakeFile, {})
@@ -902,7 +912,12 @@ export async function planToday({ callTool = null, nowMs = Date.now(), force = f
   }
   try {
     atomicWrite(paths.todayPlan, record)
-    atomicWrite(paths.plan, record)
+    // 1-9（12-16 改动单）：plan.json 不再被整份覆盖写——它是会话手写锁定/只读镜像，
+    // 插件覆盖会把会话的 locked 冲掉（两份文件字节完全相同的老问题也是这么来的）。
+    try {
+      const oldPlanFile = readJsonSafe(paths.plan, null)
+      if (!oldPlanFile || oldPlanFile.locked !== true) atomicWrite(paths.plan, record)
+    } catch (e) { log(`planner：镜像 plan.json 失败（${e?.message || e}）`) }
   } catch (e) {
     log(`planner：写计划失败（${e?.message || e}）`)
   }

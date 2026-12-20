@@ -16,7 +16,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { loadPlaceIds } from './place-ids.mjs'
 import { makePlaceHours } from './place-hours.mjs'
-import { inDeliveryWindow, inSpotWindow } from './delivery-window.mjs'
+import { inDeliveryWindow, inSpotWindow, takeUnregisteredSpots } from './delivery-window.mjs'
 
 export function makeTravel({ YUYU_DIR }) {
   const CHARGE_FILE = path.join(YUYU_DIR, 'charge-points.json')
@@ -25,8 +25,8 @@ export function makeTravel({ YUYU_DIR }) {
   // 2026-12-09 修（08:41 被派去「海边站」看外卖单）：池子原来是全部地点（车站、园区全算接单点）。
   // 现在只留真贴单店：能力台账里标着「送外卖」的，或已知贴单店 id。
   const KNOWN_ORDER_IDS = new Set([
-    'noodle', 'seafood', 'cafe-corner', 'res-kitchen', 'bbq', 'qiantan-milktea',
-    'canteen', 'snack-street', 'zaochun-buns', 'beipo-buns',
+    'oldtown-noodles', 'seafood', 'street-coffee', 'wanli', 'yuhuo', 'milk-tea',
+    'canteen', 'snack-street', 'zaochun-buns', 'beipo-buns', 'rongxia-rice',
   ])
   function pickupPool() {
     try {
@@ -166,6 +166,11 @@ export function makeTravel({ YUYU_DIR }) {
       // 没有距离表就按保守值估 + 留 5 分钟余量，宁可不跑也不白跑。同区 15 分钟、跨区 25 分钟。
       const estMin = (id) => (ZONE_OF[id] && zone && ZONE_OF[id] === zone ? 15 : 25) + 5
       const inSpot = pool.filter((id) => inSpotWindow(id, nowS) && inSpotWindow(id, nowS + estMin(id)))
+      // 2026-12-16（改动单 1-11）：没登记贴单窗口的店不再静默放行——留一条痕，看到就 world_now 看牌子补表。
+      try {
+        const unk = takeUnregisteredSpots()
+        if (unk.length) silent('travel.mjs', new Error(`贴单窗口未登记：${unk.slice(0, 6).join('、')}（先按放行处理；去之前 world_now 看牌子，回来补 SPOT_WINDOWS）`))
+      } catch {}
       if (inSpot.length) pool = inSpot
       else return { place: '', zone, cursor: 0, lowBat, skipped: 'spot-out-of-window' }
     } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/travel.mjs", e) }

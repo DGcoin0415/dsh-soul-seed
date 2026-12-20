@@ -9,7 +9,9 @@ export const PARAM_BOUNDS = {
   idleMin: [5, 30],
   gapMin: [2, 15],
   urgentGapMin: [1, 10],
-  dayMax: [6, 60],
+  // 2-1（12-16 改动单）：dayMax 的 0 = 不封顶（master 12-05 定）；夹的时候 0 要能留住，
+  // 上限 60 保留。原来这里是 [6,60]，自进化调到 0 会被硬夹回 6，「不封顶」根本设不回来。
+  dayMax: [0, 60],
   remindAheadMin: [0, 30],
   homeBufferMin: [0, 60],
 }

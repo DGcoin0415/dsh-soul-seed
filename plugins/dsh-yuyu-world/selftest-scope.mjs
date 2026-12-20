@@ -73,8 +73,13 @@ function patNames(p, out) {
   }
 }
 
-function exportsOf(file) {
-  const t = fs.readFileSync(file, 'utf8')
+// 2026-12-17 修：以前只扫本文件的 export，`export * from '...'` 再导出一律看不见，
+// 把 remind.mjs 这类转发层误报成「import 了没 export」（13 处假阳）。现在递归展开再导出。
+function exportsOf(file, seen = new Set()) {
+  const abs = path.resolve(file)
+  if (seen.has(abs)) return new Set()
+  seen.add(abs)
+  const t = fs.readFileSync(abs, 'utf8')
   const out = new Set()
   for (const m of t.matchAll(/export\s+(?:async\s+)?function\s+([\w$]+)/g)) out.add(m[1])
   for (const m of t.matchAll(/export\s+(?:const|let|var)\s+([\w$]+)/g)) out.add(m[1])
@@ -86,6 +91,16 @@ function exportsOf(file) {
     }
   }
   if (/export\s+default/.test(t)) out.add('default')
+  // export * from './x.mjs'：把目标模块的具名导出（不含 default）并进来
+  for (const m of t.matchAll(/export\s*\*\s*from\s+['"]([^'"]+)['"]/g)) {
+    const target = path.resolve(path.dirname(abs), m[1])
+    if (!fs.existsSync(target)) continue
+    for (const n of exportsOf(target, seen)) {
+      if (n !== 'default') out.add(n)
+    }
+  }
+  // export * as ns from './x.mjs'：导出的是命名空间名
+  for (const m of t.matchAll(/export\s*\*\s+as\s+([\w$]+)\s+from\s+['"]([^'"]+)['"]/g)) out.add(m[1])
   return out
 }
 

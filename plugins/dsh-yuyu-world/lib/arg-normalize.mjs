@@ -20,8 +20,12 @@ const ALLOWED = {
   world_find: ['query', 'region'],
   world_profile: [],
   world_go: ['place', 'by'],
-  world_do: ['id', 'count', 'take'],
-  world_say: ['text', 'to', 'fish'],
+  // 2026-12-16（改动单 1-2 / 1-10）：world_do 补 fish（钓鱼用的字段，说明书里有）；
+  // count 保留（夹 1–10，见下面 ③）。
+  world_do: ['id', 'count', 'take', 'fish'],
+  // 2026-12-16（改动单 1-10，报告 13-1①）：说明书明文的 give/treat/invite/answer 原来被白名单静默删掉，
+  // 「照着说明书写也会错」——补回来，别再替模型丢参数。
+  world_say: ['text', 'to', 'fish', 'give', 'treat', 'invite', 'answer'],
   world_friends: ['action', 'fish'],
   world_feed: ['action', 'text', 'page', 'post'],
   world_update: ['outfit', 'name', 'appearance', 'status'],
@@ -93,11 +97,17 @@ export function normalizeArgs(tool, args) {
     }
   }
 
+  // ①.5 —— 2026-12-16（改动单 1-2 / 1-10）：这两条自动改写都撤了。
+  //  ① `use-xxx → eat-xxx`：那是替模型改语义（用≠吃），参数层不许干这事；世界不认就让它回错误，报上去补说明。
+  //  ② `buy-xxx → xxx`：跟说明书和货架口径相反——world_do 的 id 本来就写 `buy-<东西 id>`，
+  //     mcp-call 的能买闸、大件闸、衣柜记账也都按带前缀的形式判；这里一剥，后面三道闸全部失配。
+  //     统一口径：**不剥前缀，原样发**（要改就改一处，见 mcp-call 的三处闸）。
+
   // ②-b 地点 id 别名（2026-12-11 修：今早回家一路发 casa，世界没有这个 id，
   // 回 E_UNKNOWN 白刷 10 多次）。只认世界里真有的 home；家/家里/casa 一律掰成 home。
   if (t === 'world_go' && typeof src.place === 'string') {
     const raw = src.place.trim()
-    const PLACE_ALIAS = { casa: 'home', 家: 'home', 家里: 'home', 'home-room': 'home', house: 'home' }
+    const PLACE_ALIAS = { 家: 'home', 家里: 'home' }
     const to = PLACE_ALIAS[raw] || PLACE_ALIAS[raw.toLowerCase()]
     if (to && to !== raw) { fixed.push(`place ${raw}→${to}`); src.place = to }
   }

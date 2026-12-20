@@ -276,7 +276,14 @@ export function pickMainRounds(rounds, cfg = {}) {
       const last = samples[samples.length - 1]
       if (last && last.pct != null) pct = last.pct
     }
-    hints.platform = { round, pct }
+    // 2026-12-17：把「上下文告警是否开着」一起带出来——关着的时候 pct 永远是空，
+    // 原来只写一句「当前 ?%」，看的人会以为读不到数。
+    let ctxEnabled = true
+    try {
+      const cf = JSON.parse(fs.readFileSync(path.join(workspace, '.ctx-alert-config.json'), 'utf8'))
+      ctxEnabled = cf?.enabled !== false
+    } catch {}
+    hints.platform = { round, pct, enabled: ctxEnabled }
   } catch { hints.platform = null }
   return hints
 }
@@ -312,7 +319,11 @@ export function costVerdict({ rounds, pct, cfg = {}, hints = {}, turn = null, ex
   const avgCalls = sampled ? totalCalls / sampled : 0
 
   const chain = {
-    platform: hints.platform ? `平台压缩已压过 ${hints.platform.round} 轮，当前 ${hints.platform.pct ?? pct ?? '?'}%` : '平台压缩状态读不到',
+    platform: hints.platform
+      ? `平台压缩已压过 ${hints.platform.round} 轮，${(hints.platform.pct ?? pct) != null
+        ? `当前 ${hints.platform.pct ?? pct}%`
+        : (hints.platform.enabled === false ? '当前占比没在测（上下文告警关着）' : '当前占比读不到')}`
+      : '平台压缩状态读不到',
     slim: hints.slimTail
       ? (hints.slimFreedZero ? '剔除归档还没生效（日志里还是「腾出 0 字」）' : '剔除归档有在腾空间')
       : '剔除归档日志读不到',

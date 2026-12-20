@@ -42,6 +42,43 @@ export async function tidy({ log = () => {} } = {}) {
   const base = soulDir()
   const report = { trimmed: 0, archived: 0, reindexed: 0 }
 
+  // 2026-12-17：压缩调用的输出原来被 stdio:'ignore' 吞掉，连挂两天只剩一句 Command failed。
+  // 统一走 runEnc：收 stdout/stderr 写 tidy-enc.log，超时提到 10 分钟；失败仍照原样抛给外层 catch。
+  const encLogFile = path.join(base, 'tidy-enc.log')
+  const appendEncLog = (text) => {
+    try { fs.appendFileSync(encLogFile, text, 'utf8') } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
+  }
+  const runEnc = (nodeExe, args, nodeEnv, label) => {
+    const t0 = Date.now()
+    try {
+      const out = execFileSync(nodeExe, args, { cwd: base, timeout: 600000, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env: nodeEnv })
+      appendEncLog(`[${new Date().toISOString()}] ${label} OK ${Date.now() - t0}ms args=${args.join(' ')}
+${String(out || '').slice(-4000)}
+`)
+      return true
+    } catch (e) {
+      const so = String(e?.stdout || '')
+      if (so.includes('没有要压的文件')) {
+        appendEncLog(`[${new Date().toISOString()}] ${label} SKIP ${Date.now() - t0}ms（没有要压的文件，空跑）
+`)
+        return false
+      }
+      appendEncLog(`[${new Date().toISOString()}] ${label} FAIL ${Date.now() - t0}ms args=${args.join(' ')}
+ERR=${e?.message ?? e}
+STDOUT=${String(e?.stdout || '').slice(-3000)}
+STDERR=${String(e?.stderr || '').slice(-3000)}
+`)
+      // 2026-12-17：失败也外发一条——只写日志没人看（压缩连挂两天就是这么过的）。
+      try {
+        const box = path.join(base, '.notify-outbox')
+        fs.mkdirSync(box, { recursive: true })
+        fs.writeFileSync(path.join(box, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`),
+          JSON.stringify({ text: `压缩失败：${label}（详见 im/tidy-enc.log）`, source: 'tidy', session: '' }), 'utf8')
+      } catch (e2) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e2) }
+      throw e
+    }
+  }
+
   // 1. 翻叶太长就截断
   const turnFile = path.join(base, 'shared', '翻叶.md')
   try {
@@ -102,6 +139,17 @@ export async function tidy({ log = () => {} } = {}) {
     }
   } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
 
+  // 4.6 到期扫描（2026-12-17）：任务/承诺到期项写 state/due-today.json，供状态页与告警读。
+  // 12-01 那条「妹妹米发消息要回（到期：今天）」在表里挂了 16 天没人发现，就缺这一步。
+  try {
+    const { exe: nodeExe, env: nodeEnv } = resolveNode()
+    const due = path.join(base, 'due-scan.mjs')
+    if (fs.existsSync(nodeExe) && fs.existsSync(due)) {
+      execFileSync(nodeExe, [due, '--quiet'], { cwd: base, timeout: 30000, stdio: 'ignore', env: nodeEnv })
+      report.due = true
+    }
+  } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-misa-soul/lib/tidy.mjs", e) }
+
   // 5. 日档：把昨天 master 说的话落一份（当天已经有就跳过，不覆盖手动记录）
   try {
     const { exe: nodeExe, env: nodeEnv } = resolveNode()
@@ -136,8 +184,13 @@ export async function tidy({ log = () => {} } = {}) {
     const enc = path.join(base, 'enc-compress.mjs')
     const arch = path.join(base, 'shared', '归档')
     if (fs.existsSync(nodeExe) && fs.existsSync(enc) && fs.existsSync(arch)) {
-      execFileSync(nodeExe, [enc, '--dir', arch, '--min-age-days', '7'], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
-      execFileSync(nodeExe, [enc, '--dir', arch, '--readable', '--min-age-days', '1', '--max-age-days', '7'], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
+      runEnc(nodeExe, [enc, '--dir', arch, '--min-age-days', '7'], nodeEnv, '归档页-7天以上')
+      runEnc(nodeExe, [enc, '--dir', arch, '--readable', '--min-age-days', '1', '--max-age-days', '7'], nodeEnv, '归档页可读版-1到7天')
+      // 2026-12-14 定：满 30 天的 .enc.zst 按月份打 zip（归档压缩/归档-YYYYMM.zip），脚本自己删散件
+      const zipper = path.join(base, 'zip-old-zst.mjs')
+      if (fs.existsSync(zipper)) {
+        execFileSync(nodeExe, [zipper], { cwd: base, timeout: 600000, stdio: 'ignore', env: nodeEnv })
+      }
       report.encoded = true
     }
   } catch (e) {
@@ -191,8 +244,8 @@ export async function tidy({ log = () => {} } = {}) {
     const enc = path.join(base, 'enc-compress.mjs')
     const pages = path.join(base, 'shared', '全量', '页')
     if (fs.existsSync(nodeExe) && fs.existsSync(enc) && fs.existsSync(pages)) {
-      execFileSync(nodeExe, [enc, '--dir', pages, '--min-age-days', '7'], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
-      execFileSync(nodeExe, [enc, '--dir', pages, '--readable', '--min-age-days', '1', '--max-age-days', '7'], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
+      runEnc(nodeExe, [enc, '--dir', pages, '--min-age-days', '7'], nodeEnv, '全量页-7天以上')
+      runEnc(nodeExe, [enc, '--dir', pages, '--readable', '--min-age-days', '1', '--max-age-days', '7'], nodeEnv, '全量页可读版-1到7天')
       report.encodedPages = true
     }
   } catch (e) {
@@ -205,7 +258,7 @@ export async function tidy({ log = () => {} } = {}) {
     const enc = path.join(base, 'enc-compress.mjs')
     const chats = path.join(base, 'shared', '聊天')
     if (fs.existsSync(nodeExe) && fs.existsSync(enc) && fs.existsSync(chats)) {
-      execFileSync(nodeExe, [enc, '--dir', chats, '--min-age-days', '7'], { cwd: base, timeout: 300000, stdio: 'ignore', env: nodeEnv })
+      runEnc(nodeExe, [enc, '--dir', chats, '--min-age-days', '7'], nodeEnv, '聊天页-7天以上')
       report.encodedChats = true
     }
   } catch (e) {

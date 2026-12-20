@@ -1,0 +1,36 @@
+{
+  "name": "dsh-content-guard",
+  "version": "0.1.0",
+  "description": "内容守卫：送模型前把 content 不是数组的消息统一成 [{type:'text',text}]，避免新版 DSH 的 content.some 崩",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./lib/normalize.mjs": "./lib/normalize.mjs"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "Content Guard",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-content-guard",
+    "deepseek-harness",
+    "content",
+    "guard"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

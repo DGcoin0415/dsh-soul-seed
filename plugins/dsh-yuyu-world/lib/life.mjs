@@ -1,3 +1,5 @@
+import { BAT } from '../../../im/shared/lib/thresholds.mjs'
+
 /**
  * 鱼世界 · 生活模块（2026-12-03 master 定：插件按模块拆）
  * 只管生活类判断：穿衣/体感建议、身体信号。纯函数，不碰 DSH 上下文。
@@ -34,7 +36,8 @@ export function bodyAdvice(worldNowText) {
   if (/受伤|划伤|崴/.test(bodyLine)) return '身体提醒：受伤了，先处理伤口或买药，别继续干重活'
   // 2026-12-04 修识别假阳性：「没感到饿」也含「饿」、「不累」也含「累」，一律改成正向匹配
   if (isHungry(bodyLine)) return '身体提醒：饿了先找地方吃'
-  if (/有点累|累了|很累|疲惫|精力差/.test(bodyLine)) return '身体提醒：累了先歇或吃口热的，重活放一放'
+  // 2026-12-12 master 定：删掉「累了先歇或吃口热的」这条提醒——累了只有睡觉有用，而且是晚上；
+  // 白天累着照常干活，弹这条只会催人歇、误正事。
   return null
 }
 
@@ -111,7 +114,7 @@ export function outfitPlan(nowText, opts = {}) {
   if (outdoor !== null && outdoor >= 25 && /棉服|羽绒/.test(st.wearing)) {
     actions.push({ kind: 'take-off-layer', why: `屋外 ${outdoor}°C，棉服太厚` })
   }
-  if (st.battery !== null && st.battery < 20) actions.push({ kind: 'charge', why: `车电 ${st.battery}%，低于两成先充` })
+  if (st.battery !== null && st.battery < BAT.CHARGE_NUDGE) actions.push({ kind: 'charge', why: `车电 ${st.battery}%，低于两成先充` })
 
   return { ...st, actions, notes }
 }

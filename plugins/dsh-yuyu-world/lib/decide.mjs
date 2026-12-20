@@ -1,6 +1,7 @@
 // 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
 // 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
 import { silent } from '../../_shared/silent.mjs'
+import { BAT } from '../../../im/shared/lib/thresholds.mjs'
 
 /**
  * 鱼世界 · 自主决策（2026-12-03 master 定：根据现有条件做决定）
@@ -13,7 +14,7 @@ import { silent } from '../../_shared/silent.mjs'
  */
 
 // 2026-12-10 重接（原文件被改坏，回滚到 12-06 备份后补回这三处依赖）
-import { bikeIsHere } from './travel-by.mjs'
+import { bikeIsHere, chargeState } from './travel-by.mjs'
 import { isTalkLine } from './social-ledger.mjs'
 import { purposeOf } from './purpose.mjs'
 
@@ -29,7 +30,9 @@ export function parseWorldNow(text) {
   const walletM = s.match(/钱包：(\d+)\s*贝/)
   const wallet = walletM ? Number(walletM[1]) : null
   const ebikeLine = ((s.match(/电动车：([^\n]+)/) || [])[1] || '').trim()
-  const ebikeCharging = /在充电|充电中/.test(ebikeLine)
+  // 2026-12-15 统一口径：在充电且电 ≥60% 算能骑（拔电骑走），只有「在充电又不够六成/在修」才算没车
+  const _cs = chargeState(s)
+  const ebikeCharging = _cs.charging && !_cs.canRideCharging
   const ebikePct = (() => {
     const m = ebikeLine.match(/电还有\s*(\d+)\s*%/)
     return m ? Number(m[1]) : null
@@ -229,7 +232,7 @@ export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places =
   if (coldOrHot) list.push({ kind: 'clothes', why: '体感冷/热，先加减衣服', auto: false, urgent: 2 })
   if (late && !p.atHome) list.push({ kind: 'home', why: `${bjH} 点还在外面，回家`, auto: true, urgent: 2 })
   if (evening && !p.atHome && !taskIds.length) list.push({ kind: 'home', why: `${bjH} 点了，该往回走，别接远活`, auto: false, urgent: 1 })
-  if (Number.isFinite(p.battery) && p.battery < 20) list.push({ kind: 'charge', why: `电量 ${p.battery}%，先充或改近的`, auto: true, urgent: 1 })
+  if (Number.isFinite(p.battery) && p.battery < BAT.CHARGE_NUDGE) list.push({ kind: 'charge', why: `电量 ${p.battery}%，先充或改近的`, auto: true, urgent: 1 })
   if (taskIds.length) list.push({ kind: 'task', why: `有 ${taskIds.length} 条活（${taskIds[0]} 起）`, auto: true, urgent: 3 })
   if (taskCount > 0) list.push({ kind: 'plan', why: `今天还有 ${taskCount} 件没做完，挑一件接着做`, auto: false, urgent: 1 })
   // 外卖 vs 零工：按「贝/小时」排，不看钱包厚薄（2026-12-04 master 定）
@@ -238,7 +241,9 @@ export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places =
   const workRate = Number.isFinite(p.workRate) ? p.workRate : 35 / 1
   // 2026-12-06 master 定：没电动车（在充电/车不在身边）就别指望送外卖——这时零工和外卖对调优先级。
   const tNow = String(nowText || '')
-  const bikeCharging = /在充电/.test(tNow)
+  // 2026-12-15 修（同 chargeState）：在充电≠不能骑——电 ≥60% 拔电骑走，只有 <60% 或车在修才算没车
+  const _csD = chargeState(tNow)
+  const bikeCharging = (_csD.charging && !_csD.canRideCharging) || _csD.broken
   // 2026-12-08 修（全库统一）：车在不在身边用 travel-by 的 bikeIsHere，别各写各的窄判断
   const bikeHere = bikeIsHere(tNow)
   // 2026-12-10 修：「车不在身边」不等于「没电动车」——车只是停在别处、没在充电/没在修，
@@ -257,7 +262,7 @@ export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places =
       why: inOrderWindow
         ? noBike
           ? `饭点窗口，但电动车在充电/不在身边——走路送单太慢，先上零工；车好了再接单（还能接 ${deliveryLeft} 单）`
-          : `饭点窗口：今天还能接 ${deliveryLeft} 单外卖（约 ${Math.round(deliveryRate)} 贝/时）${whereText}，去店里看看单；这家没单就换下一个最近的`
+          : `饭点窗口：今天还能接 ${deliveryLeft} 单外卖（约 ${Math.round(deliveryRate)} 贝/时）${whereText}，去店里看看单；这家没单就地看有没有零工位（有就上），别为换店空跑`
         : `过了饭点窗口：不专程跑，路上顺路看到有单再接（还能接 ${deliveryLeft} 单）`,
       auto: false,
       urgent: inOrderWindow && !noBike ? 2 : 0,
@@ -265,7 +270,9 @@ export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places =
     })
   }
   // 开班前先查单的闸（2026-12-04 master 定）：今天还没查过外卖单、额度还在 → 先去看单再进班
-  if (!noDispatch && orderCheckedToday === false && Number.isFinite(deliveryLeft) && deliveryLeft > 0 && !severeSick) {
+  // 2026-12-19 修：正在打工/钓鱼/送外卖时说「先去看一眼再决定进不进班」会被早退闸拦，班中不出这条
+  const midTaskNow = /在做：[^\n]*(打零工|钓鱼|送外卖)/.test(String(nowText || ''))
+  if (!noDispatch && !midTaskNow && orderCheckedToday === false && Number.isFinite(deliveryLeft) && deliveryLeft > 0 && !severeSick) {
     list.push({ kind: 'delivery', why: '今天还没查过外卖单，先去看一眼再决定进不进班', auto: false, urgent: 3, rate: deliveryRate })
   }
   // 当天额度（2026-12-03 规则书 work/fishing：零工 4 班、钓鱼 20 竿）
@@ -280,7 +287,7 @@ export function decideNext({ now, nowText, taskIds = [], taskCount = 0, places =
   const hasGoods = /鲜鱼|scrap-(can|box|bottle|copper)|手上.*鱼/.test(String(nowText || ''))
   if (hasGoods && !veryTired) list.push({ kind: 'sell', why: '手上有鱼/废品，顺路卖掉（一条一条卖，记单价）', auto: false, urgent: 0 })
   // 跨区看电（守则：电不到四成不跨区）
-  if (Number.isFinite(p.ebikePct) && p.ebikePct < 40) {
+  if (Number.isFinite(p.ebikePct) && p.ebikePct < BAT.MIN_FAR) {
     list.push({ kind: 'charge', why: `电只有 ${p.ebikePct}%，别跨区跑远活`, auto: false, urgent: 1 })
   }
   if (tired && late && p.atHome) list.push({ kind: 'sleep', why: '累了又晚了，准备睡', auto: false, urgent: 1 })

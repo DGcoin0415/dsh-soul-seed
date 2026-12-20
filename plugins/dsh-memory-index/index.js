@@ -50,6 +50,8 @@ import { findConflicts, applyInvalidation } from './lib/supersede.mjs'
 import { buildAliasIndex, peopleInText, attachWhoIds } from './lib/people-link.mjs'
 import { graphStats, findPath } from './lib/normalize.mjs'
 import { rerank, denyGuard } from './lib/rerank.mjs'
+import { matchCausalSeedTerms, scoreCandidates, causalExpand, autoLinkRecords } from './lib/funnel.mjs'
+import { embedText, embedBatch, cosine } from './lib/embed.mjs'
 
 export const name = 'dsh-memory-index'
 export const inject = ['tools']
@@ -539,6 +541,13 @@ export function memorySearch(args = {}) {
     const cfg = readConfig()
     const tags = loadTags()
     const terms = expandQuery(query, tags.groups, { now: args.now })
+    // 2026-12-16 沙漏粗筛：允许调用方把因果 tags 扩出来的词并进来
+    if (Array.isArray(args.extraTerms)) {
+      for (const extra of args.extraTerms) {
+        const n = normalizeTerm(extra)
+        if (n && !terms.includes(n)) terms.push(n)
+      }
+    }
     if (!terms.length) return { ok: false, error: '扩展不出检索词' }
 
     const root = searchRoot()
@@ -778,6 +787,7 @@ function loadEdges() {
       quote: String(obj.quote == null ? '' : obj.quote).trim(),
       objs: Array.isArray(obj.objs) ? obj.objs : [],
       derived: obj.derived === true,
+      auto: obj.auto === true,
       rule: String(obj.rule == null ? '' : obj.rule).trim(),
       via: Array.isArray(obj.via) ? obj.via : [],
       confidence: typeof obj.confidence === 'number' ? obj.confidence : null,
@@ -1021,13 +1031,38 @@ export function memoryEdge(args = {}) {
     }
     if (prev && !prev.endsWith('\n')) prev += '\n'
     atomicWriteFile(file, `${prev}${JSON.stringify(record)}\n`)
-    pluginLog(`memory_edge 加了一条（${cause} → ${effect}），现有 ${loaded.edges.length + 1} 条`)
+    // 只数人工/抽取的因果边；auto-link 自动挂的关联边不占这个计数（保持原返回语义）
+    const userEdgeCount = loaded.edges.filter((e) => !e.auto).length + 1
+    pluginLog(`memory_edge 加了一条（${cause} → ${effect}），现有 ${userEdgeCount} 条`)
+
+    // 2026-12-16 沙漏·A-MEM 写入自动挂边：新边跟旧边匹配词表/字面相似度，自动补关联边
+    // （derived:true / auto:true / rel:'auto-assoc'，避免重复；失败不影响原写入）
+    let autoLinked = 0
+    try {
+      const autoRecs = autoLinkRecords({
+        text: cause,
+        matchText: `${cause} ${effect} ${autoTags.join(' ')}`,
+        tags: autoTags,
+        edges: loaded.edges,
+      })
+      if (autoRecs.length) {
+        let prev2 = ''
+        try { prev2 = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '') } catch (e2) { if (e2?.code !== 'ENOENT') throw e2 }
+        if (prev2 && !prev2.endsWith('\n')) prev2 += '\n'
+        atomicWriteFile(file, `${prev2}${autoRecs.map((r) => JSON.stringify(r)).join('\n')}\n`)
+        autoLinked = autoRecs.length
+        pluginLog(`写入自动挂边 ${autoLinked} 条（${cause}）`)
+      }
+    } catch (err) {
+      pluginLog(`写入自动挂边失败（不影响写入）：${err?.message || err}`)
+    }
 
     return {
       ok: true,
-      edges: loaded.edges.length + 1,
+      edges: userEdgeCount,
       id: record.id,
       edge: record,
+      autoLinked,
       bad: loaded.bad,
       file: displayPath(file)
     }
@@ -1742,6 +1777,139 @@ export function health() {
 
 export const selfCheck = health
 
+// ---------- 沙漏检索（2026-12-16） ----------
+// 参考 HippoRAG 2 / A-MEM / Memory in the Age of AI Agents：
+//   A 粗筛：词表/关键词/向量先圈候选（因果 tags 命中的词扩词，作为加权因子）
+//   B 精排：候选集合里算向量相似度 + 因果命中/邻接加分 - 失效/被取代降权
+//   C 扩展：精排前几名作种子，沿 causal.jsonl 多跳（depth 1-2、衰减、PPR 式）补因/果
+// 无因果边时走原混合检索路径（优雅退化）。
+export async function memoryLookup(args = {}) {
+  const q = String(args?.query || '').trim()
+  if (!q) return { ok: false, error: 'query 不能为空' }
+  const k = Math.min(20, Math.max(1, Number(args?.limit) || 6))
+  const strict = loadTune().semanticStrict
+  const tags = loadTags()
+  const expanded = expandQuery(q, tags.groups)
+  let edges = []
+  try { edges = loadEdges().edges || [] } catch (e) { pluginLog(`memory_lookup 读因果边失败：${e?.message || e}`) }
+  const hasCausal = edges.length > 0
+  // A 粗筛：因果 tags 命中词扩词，喂给关键词路
+  const seed = hasCausal ? matchCausalSeedTerms(edges, expanded) : { matched: [], extraTerms: [] }
+  const [vec, kw] = await Promise.all([
+    searchVector(q, Math.max(k * 2, 12)).catch((e) => ({ ok: false, error: String(e?.message || e) })),
+    Promise.resolve(memorySearch({ query: q, limit: Math.max(k * 2, 12), extraTerms: seed.extraTerms })),
+  ])
+  const semHits = vec && vec.ok ? vec.hits : []
+  const kwHits = (kw && (kw.results || kw.hits)) || []
+  const semList = semHits.map((h) => ({ key: textKey(h.text), text: h.text, meta: { ...h, source: '语义' } }))
+  const kwList = kwHits.map((h) => ({ key: textKey(h.text), text: h.text, meta: { ...h, source: '关键词' } }))
+  const fused = rrfFuse([{ source: '语义', hits: semList }, { source: '关键词', hits: kwList }])
+  if (!fused.length) {
+    return {
+      ok: true,
+      mode: '无命中',
+      query: q,
+      hits: [],
+      note: '混合两层（语义+关键词）都没命中；长文可试 soul rag-recall，原会话可试 memory_sessions',
+    }
+  }
+  // 轻量重排：BM25 和 RRF 分混合（本地、不调模型）
+  const bm = bm25Rank(q, fused.map((f) => f.text))
+  const maxBm = bm.length ? bm[0].score : 1
+  for (const b of bm) fused[b.index].rerank = b.score / maxBm
+  fused.sort((a, b) => (b.rrf + 0.3 * (b.rerank || 0)) - (a.rrf + 0.3 * (a.rerank || 0)))
+  // 多轮拼接：前 3 条关键词命中补相邻行上下文
+  for (const f of fused.slice(0, 3)) {
+    if (f.meta && f.meta.file && f.meta.line) Object.assign(f, stitchContext(f, { base: searchRoot() }))
+  }
+  let picked = pruneFused(fused, { limit: k })
+  let expansions = []
+  let funnelNote = ''
+  if (!hasCausal) {
+    // 无因果边：退回原行为（rerank → 打标 → 弃答判断）
+    try {
+      const reranked = await rerank(q, picked.map((f) => ({ text: f.text, meta: f.meta, rrf: f.rrf, sources: f.sources, key: f.key })))
+      if (reranked.length) picked = reranked
+    } catch { /* 精排失败用原序 */ }
+    try { picked = annotateHits(picked) } catch { /* 打标失败不影响结果 */ }
+    funnelNote = '无因果边，沙漏退化为原混合检索'
+  } else {
+    // B 精排：向量相似度（语义路给分，缺的用 bge-m3 补）+ 因果命中/邻接 + 失效/被取代降权
+    const semByKey = new Map(semHits.map((h) => [textKey(h.text), Number(h.score) || 0]))
+    for (const f of picked) {
+      const key = f.key || textKey(f.text)
+      let vs = semByKey.get(key)
+      if (vs == null) {
+        for (const [sk, sv] of semByKey) {
+          if (sk && (sk.includes(key) || key.includes(sk))) { vs = sv; break }
+        }
+      }
+      if (Number.isFinite(vs)) f.vecScore = vs
+    }
+    const missing = picked.filter((f) => !Number.isFinite(f.vecScore)).slice(0, 8)
+    if (missing.length) {
+      try {
+        const qv = await embedText(q)
+        if (qv) {
+          const vecs = await embedBatch(missing.map((f) => f.text))
+          if (vecs) missing.forEach((f, i) => { f.vecScore = cosine(qv, vecs[i]) })
+        }
+      } catch { /* 嵌入不通：vecScore 留空，其余几路照常排序 */ }
+    }
+    try { picked = annotateHits(picked) } catch { /* 打标失败不影响 */ }
+    picked = scoreCandidates(picked, { edges, expanded })
+    // C 扩展：精排前 3 名作种子，沿因果边多跳补因/果（PPR 式衰减）
+    const seedHits = picked.slice(0, Math.min(3, picked.length)).map((f) => ({
+      text: f.text,
+      score: Math.max(0.05, Number.isFinite(f.funnelScore) ? f.funnelScore : (Number(f.rrf) || 0.1)),
+    }))
+    expansions = causalExpand({ seeds: seedHits, edges, depth: 2, decay: 0.5, limit: Math.max(2, Math.min(5, k)) })
+    const seen = new Set(picked.map((f) => String(f.text || '').toLowerCase().replace(/[\s，。；：、！？,.;:!?（）()【】\[\]"'“”‘’…—\-_/\\]+/g, '')))
+    expansions = expansions.filter((e) => !seen.has(String(e.text || '').toLowerCase().replace(/[\s，。；：、！？,.;:!?（）()【】\[\]"'“”‘’…—\-_/\\]+/g, '')))
+    funnelNote = `沙漏：粗筛（因果命中 ${seed.matched.length} 条边、扩词 ${seed.extraTerms.length} 个）→ 精排（向量+因果加权）→ 因果多跳扩展 ${expansions.length} 条`
+  }
+  const guard = denyGuard(picked)
+  const strongSem = semHits.filter((h) => h.score >= strict).length
+  const hits = picked.map((f) => ({
+    ...f.meta,
+    score: round2((Number.isFinite(f.funnelScore) ? f.funnelScore : f.rrf + 0.3 * (f.rerank || 0)) * 100),
+    sources: [...(f.sources || [])],
+    ...(f.context ? { context: f.context } : {}),
+    ...(f.status ? { status: f.status, currentValue: f.currentValue || '', slotNote: f.slotNote || '' } : {}),
+    ...(Number.isFinite(f.rerank) ? { rerank: round2(f.rerank * 100) / 100, rerankSource: f.rerankSource || '' } : {}),
+    ...(Number.isFinite(f.vecScore) ? { vecScore: round2(f.vecScore) } : {}),
+    ...(Number.isFinite(f.causalBoost) ? { causalBoost: f.causalBoost, scoreParts: f.scoreParts } : {}),
+  }))
+  for (const e of expansions) {
+    hits.push({
+      text: e.text,
+      via: 'causal-hop',
+      hop: e.hop,
+      direction: e.direction,
+      edgeId: e.edgeId,
+      fromSeed: e.fromSeed,
+      score: round2(e.score * 100),
+      sources: ['因果跳'],
+    })
+  }
+  return {
+    ok: true,
+    mode: hasCausal ? '沙漏' : '混合（无因果边退化）',
+    query: q,
+    hits,
+    note: `RRF 融合：语义 ${semHits.length} 条（强命中 ${strongSem}）、关键词 ${kwHits.length} 条；已做旧状态降权、去重、精排与旧值打标` + (funnelNote ? `；${funnelNote}` : ''),
+    answerable: guard.answerable,
+    ...(guard.answerable ? {} : { guardNote: `证据偏弱：${guard.reason}。宁可说没把握，也别拿一句「没记清」盖过去` }),
+    funnel: {
+      stage: hasCausal ? 'sandglass' : 'degenerate',
+      causalEdges: edges.length,
+      seedEdges: seed.matched.length,
+      extraTerms: seed.extraTerms,
+      expansions: expansions.length,
+    },
+  }
+}
+
 // ---------- 挂到宿主 ----------
 
 export function apply(ctx) {
@@ -1767,6 +1935,7 @@ export function apply(ctx) {
             required: ['query']
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -1800,6 +1969,7 @@ export function apply(ctx) {
             required: ['query']
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -1843,6 +2013,7 @@ export function apply(ctx) {
             required: ['query']
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -1898,6 +2069,7 @@ export function apply(ctx) {
             required: []
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -1927,6 +2099,7 @@ export function apply(ctx) {
             required: []
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -1963,6 +2136,7 @@ export function apply(ctx) {
             required: []
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -2004,7 +2178,7 @@ export function apply(ctx) {
             },
             required: []
           },
-          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
           async execute(args) {
             const action = String(args?.action || 'list')
             if (action === 'stats') return objectStats()
@@ -2046,7 +2220,7 @@ export function apply(ctx) {
             },
             required: []
           },
-          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
           execute(args) {
             // loadEdges 给的是 cause/effect，下游模块（derive/normalize）要 from/to，这里统一一下
             const causal = loadEdges()
@@ -2093,7 +2267,7 @@ export function apply(ctx) {
             },
             required: []
           },
-          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
           execute(args) {
             const loaded = loadEdges()
             const rows = loaded.edges
@@ -2153,7 +2327,7 @@ export function apply(ctx) {
             },
             required: []
           },
-          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
           execute(args) {
             const action = String(args?.action || 'index')
             const idx = buildAliasIndex()
@@ -2196,7 +2370,7 @@ export function apply(ctx) {
             },
             required: []
           },
-          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
           execute(args) {
             const rows = loadEdges().edges
             // 统一字段：loadEdges 用 cause/effect，normalize 用 from/to
@@ -2241,7 +2415,7 @@ export function apply(ctx) {
             },
             required: []
           },
-          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
           async execute(args) {
             const action = String(args?.action || 'current')
             if (action === 'stats') return factStats()
@@ -2261,7 +2435,8 @@ export function apply(ctx) {
         toolCtx.tools.register({
           name: 'memory_lookup',
           description:
-            '【memory-index·统一检索】 混合检索：语义向量 + 关键词两路并发，RRF 融合后做旧状态降权、去重、相邻行拼接和轻量重排；' +
+            '【memory-index·统一检索】 沙漏检索：A 粗筛（词表/关键词/向量 + 因果 tags 扩词加权）→ B 精排（向量相似度 + 因果命中/邻接加分 - 失效/被取代降权）' +
+            '→ C 因果多跳扩展（沿 causal.jsonl 补因/果，标 via:causal-hop）；无因果边时退化为原混合检索。' +
             '两层都没命中就明说，并提示下一步（长文语义用 soul rag-recall、原始会话用 memory_sessions）。',
           parameters: {
             type: 'object',
@@ -2271,66 +2446,9 @@ export function apply(ctx) {
             },
             required: ['query']
           },
-          output: { render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+          output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
           async execute(args) {
-            const q = String(args?.query || '').trim()
-            if (!q) return { ok: false, error: 'query 不能为空' }
-            const k = Math.min(20, Math.max(1, Number(args?.limit) || 6))
-            const strict = loadTune().semanticStrict
-            // 2026-12-05 master 定：混合检索——语义 + 关键词两路并发，RRF 融合后做确定性后处理
-            const [vec, kw] = await Promise.all([
-              searchVector(q, Math.max(k * 2, 12)).catch((e) => ({ ok: false, error: String(e?.message || e) })),
-              Promise.resolve(memorySearch({ query: q, limit: Math.max(k * 2, 12) })),
-            ])
-            const semHits = vec && vec.ok ? vec.hits : []
-            const kwHits = (kw && (kw.results || kw.hits)) || []
-            const semList = semHits.map((h) => ({ key: textKey(h.text), text: h.text, meta: { ...h, source: '语义' } }))
-            const kwList = kwHits.map((h) => ({ key: textKey(h.text), text: h.text, meta: { ...h, source: '关键词' } }))
-            const fused = rrfFuse([{ source: '语义', hits: semList }, { source: '关键词', hits: kwList }])
-            if (!fused.length) {
-              return {
-                ok: true,
-                mode: '无命中',
-                query: q,
-                hits: [],
-                note: '混合两层（语义+关键词）都没命中；长文可试 soul rag-recall，原会话可试 memory_sessions',
-              }
-            }
-            // 轻量重排：在融合结果上算 BM25，和 RRF 分混合（本地、不调模型）
-            const bm = bm25Rank(q, fused.map((f) => f.text))
-            const maxBm = bm.length ? bm[0].score : 1
-            for (const b of bm) fused[b.index].rerank = b.score / maxBm
-            fused.sort((a, b) => (b.rrf + 0.3 * (b.rerank || 0)) - (a.rrf + 0.3 * (a.rerank || 0)))
-            // 多轮拼接：前 3 条关键词命中补相邻行上下文
-            for (const f of fused.slice(0, 3)) {
-              if (f.meta && f.meta.file && f.meta.line) Object.assign(f, stitchContext(f, { base: searchRoot() }))
-            }
-            let picked = pruneFused(fused, { limit: k })
-            // 2026-12-08：精排（Ollama 优先、失败退启发式）+ 旧值打标 + 弱证据弃答
-            try {
-              const reranked = await rerank(q, picked.map((f) => ({ text: f.text, meta: f.meta, rrf: f.rrf, sources: f.sources, key: f.key })))
-              if (reranked.length) picked = reranked
-            } catch { /* 精排失败用原序 */ }
-            try { picked = annotateHits(picked) } catch { /* 打标失败不影响结果 */ }
-            const guard = denyGuard(picked)
-            const strongSem = semHits.filter((h) => h.score >= strict).length
-            return {
-              ok: true,
-              mode: '混合',
-              query: q,
-              hits: picked.map((f) => ({
-                ...f.meta,
-                score: round2((f.rrf + 0.3 * (f.rerank || 0)) * 100),
-                sources: [...(f.sources || [])],
-                ...(f.context ? { context: f.context } : {}),
-                // 2026-12-08：旧值打标（命中里含已被取代的值时给现状，别让人用旧值当答案）
-                ...(f.status ? { status: f.status, currentValue: f.currentValue || '', slotNote: f.slotNote || '' } : {}),
-                ...(Number.isFinite(f.rerank) ? { rerank: round2(f.rerank * 100) / 100, rerankSource: f.rerankSource || '' } : {}),
-              })),
-              note: `RRF 融合：语义 ${semHits.length} 条（强命中 ${strongSem}）、关键词 ${kwHits.length} 条；已做旧状态降权、去重、精排与旧值打标`,
-              answerable: guard.answerable,
-              ...(guard.answerable ? {} : { guardNote: `证据偏弱：${guard.reason}。宁可说没把握，也别拿一句「没记清」盖过去` }),
-            }
+            return memoryLookup(args || {})
           }
         })
       } catch (err) {
@@ -2346,6 +2464,7 @@ export function apply(ctx) {
             '规则重复、任务积压，出优化/合并/维修建议。跟 selfcheck（查文件环境）和 check-loaded（查重载）分开。',
           parameters: { type: 'object', properties: {}, additionalProperties: false },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute() {
@@ -2373,6 +2492,7 @@ export function apply(ctx) {
             required: ['text']
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -2406,6 +2526,7 @@ export function apply(ctx) {
             required: ['name']
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -2435,6 +2556,7 @@ export function apply(ctx) {
             required: []
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -2460,6 +2582,7 @@ export function apply(ctx) {
             required: ['query']
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -2487,6 +2610,7 @@ export function apply(ctx) {
             required: ['name']
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -2517,6 +2641,7 @@ export function apply(ctx) {
             required: []
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -2579,6 +2704,7 @@ export function apply(ctx) {
             required: ['query']
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -2603,6 +2729,7 @@ export function apply(ctx) {
             }
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {
@@ -2625,6 +2752,7 @@ export function apply(ctx) {
             }
           },
           output: {
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
           },
           async execute(args) {

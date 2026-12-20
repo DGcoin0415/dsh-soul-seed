@@ -21,8 +21,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { runEvolution, rollbackLast as engineRollback } from './lib/engine.mjs'
+import { runBoundedEvolution } from './lib/auto-apply.mjs'
 import { loadConfigSubjects, SUBJECTS_FILE } from './lib/subjects.mjs'
 import { makeSystemSubject } from './lib/system.mjs'
+import { makeGatesSubject } from './lib/gates.mjs'
 
 const HOME = os.homedir()
 const DSH = path.join(HOME, '.dsh')
@@ -42,8 +44,13 @@ async function builtinYuyu() {
   try {
     const mod = await import('../dsh-yuyu-world/lib/evolve.mjs')
     const yuyuDir = path.join(DSH, 'yuyu')
+    const subject = mod.makeSubject(yuyuDir)
+    // 2026-12-17 交接单第 ④ 条：白名单内自动改要先跑全套 selftest，红就回滚
+    if (!subject.selftest) {
+      subject.selftest = { command: process.execPath, args: ['selftest.mjs'], cwd: path.join(PLUGINS, 'dsh-yuyu-world'), timeoutMs: 180000 }
+    }
     return {
-      subject: mod.makeSubject(yuyuDir),
+      subject,
       stateFile: path.join(yuyuDir, 'wake.json'),
       dir: yuyuDir,
     }
@@ -90,6 +97,12 @@ async function resolveTarget(name) {
     const stateFile = path.join(DSH, 'evolve', 'system.json')
     return { key, subject, stateFile, dir: path.dirname(stateFile) }
   }
+  // 2026-12-17 master 定：通用「闸 + 因果」主体（读 claim-check 拦截/提示 + 因果库；不限鱼世界）
+  if (key === 'gates') {
+    const subject = makeGatesSubject({ dsh: DSH, im: path.join(DSH, 'im') })
+    const stateFile = path.join(DSH, 'evolve', 'gates.json')
+    return { key, subject, stateFile, dir: path.dirname(stateFile) }
+  }
   throw new Error(`没有这个主体：${key}（已注册：${[...SUBJECTS.keys()].join('、') || '无'}；配置：${SUBJECTS_FILE}）`)
 }
 
@@ -116,11 +129,15 @@ async function doRun({ name = 'yuyu', dryRun = false, force = false } = {}) {
     const nested = getPath(state, cfgPath)
     state.config = nested && typeof nested === 'object' ? { ...nested } : {}
   }
-  const r = runEvolution({
+  const r = runBoundedEvolution({
     subject: t.subject,
     state,
+    stateFile: t.stateFile,
     dryRun,
     force,
+    selftest: t.subject.selftest,
+    causalFile: path.join(DSH, 'memory-index', 'causal.jsonl'),
+    failuresFile: path.join(DSH, 'evolve', 'failures.jsonl'),
     save: (s) => {
       if (cfgPath) {
         setPath(s, cfgPath, s.config || {})
@@ -151,7 +168,7 @@ export function apply(ctx) {
 
   /** 所有主体：内置两个 + 配置里的。 */
   const subjectNames = async () => {
-    const names = ['yuyu', 'system']
+    const names = ['yuyu', 'system', 'gates']
     try {
       for (const s of loadConfigSubjects()) if (s.name && !names.includes(s.name)) names.push(s.name)
     } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-evolve/index.js", e) }
@@ -229,7 +246,11 @@ export function apply(ctx) {
             return { message: msg }
           }
           const r = await doRun({ name, dryRun, force: Boolean(input.force) })
-          return { message: r.report + (r.skipped === 'today-done' ? '\n（今天已经调过了，没再动；要重调传 force）' : '') }
+          const extra = []
+          if (r.skipped === 'today-done') extra.push('（今天已经调过了，没再动；要重调传 force）')
+          if (r.autoApply?.rolledBack) extra.push(`（自动改已回滚：${r.autoApply.stage === 'selftest' ? 'selftest 没过' : '写因果边失败'}，没写边，记了失败）`)
+          if (r.causal?.written) extra.push(`（因果边已写 ${r.causal.written} 条）`)
+          return { message: r.report + (extra.length ? '\n' + extra.join('\n') : '') }
         } catch (e) {
           return { message: `自进化失败：${e?.message || e}` }
         }

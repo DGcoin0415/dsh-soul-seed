@@ -17,34 +17,10 @@
  *   晚饭和夜宵有重叠，合并成 17:00–23:30 更省事——具体哪家开没开交给单店窗口 + 营业时间台账判。
  */
 
-/** 全城窗口（分钟数，[start, end]） */
-export const DELIVERY_WINDOWS = [
-  [6 * 60, 10 * 60 + 30], // 早餐
-  [11 * 60, 13 * 60 + 30], // 午饭
-  [14 * 60, 17 * 60], // 下午（街角咖啡 / 浅滩奶茶）
-  [17 * 60, 23 * 60 + 30], // 晚饭 + 夜宵
-]
-
-/** 窗口字符串，给轨道/planner 用。 */
-export const DELIVERY_WINDOW_TEXT = '06:00-10:30,11:00-13:30,14:00-17:00,17:00-23:30'
-
-/**
- * 单店贴单窗口（分钟数，[start, end]；end < start 表示跨夜）。
- * 来源：shared/资料/外卖贴单时间.md 实测记录 + 今天 world_now 店上原文。
- * 表里没有的店不拦（未知店按全城窗口放行），看到新的窗口先记进 md 再补到这里。
- */
-export const SPOT_WINDOWS = {
-  'cafe-corner': [[8 * 60 + 30, 10 * 60 + 30], [14 * 60, 16 * 60 + 30]], // 08:30–10:30, 14:00–16:30
-  noodle: [[11 * 60, 13 * 60 + 30], [17 * 60, 20 * 60]], // 11:00–13:30, 17:00–20:00
-  'res-kitchen': [[11 * 60, 13 * 60 + 30], [17 * 60, 20 * 60 + 30]], // 11:00–13:30, 17:00–20:30
-  canteen: [[11 * 60, 13 * 60], [17 * 60, 19 * 60]], // 11:00–13:00, 17:00–19:00
-  'rongxia-rice': [[17 * 60, 20 * 60 + 30]], // 17:00–20:30
-  'hongtang-mlt': [[11 * 60, 13 * 60 + 30], [17 * 60, 22 * 60 + 30]], // 11:00–13:30, 17:00–22:30
-  'qiantan-milktea': [[14 * 60, 17 * 60], [19 * 60, 22 * 60]], // 14:00–17:00, 19:00–22:00
-  bbq: [[17 * 60, 2 * 60]], // 17:00–02:00（跨夜）
-  'zaochun-buns': [[7 * 60, 9 * 60 + 30]], // 07:00–09:30
-  'beipo-buns': [[7 * 60, 9 * 60 + 30]], // 07:00–09:30
-}
+// 2026-12-20 master 定：营业时间 + 外卖贴单时间合成一张表，唯一数据源在 place-table.mjs
+// （表文件 ~/.dsh/yuyu/place-table.json）。这里只转出去，别再另写一份。
+import { DELIVERY_WINDOWS, DELIVERY_WINDOW_TEXT, SPOT_WINDOWS } from './place-table.mjs'
+export { DELIVERY_WINDOWS, DELIVERY_WINDOW_TEXT, SPOT_WINDOWS }
 
 /** 现在（当天分钟数）在不在窗口里。 */
 export function inDeliveryWindow(nowMin) {
@@ -63,17 +39,42 @@ export function deliveryWindowName(nowMin) {
   return ''
 }
 
+/** 2026-12-16（改动单 1-11）：这一轮里撞到的「没登记窗口」的店，给上层喊一声用。 */
+const _unregistered = new Set()
+
+/** 这家店的窗口登记情况——known=false 就是「没登记」，别默默当开着。 */
+export function spotWindowOf(place) {
+  const id = String(place || '')
+  const wins = SPOT_WINDOWS[id]
+  return Array.isArray(wins) && wins.length ? { known: true, windows: wins } : { known: false, windows: null }
+}
+
+/** 取走并清空「没登记窗口」的店名（travel 打一条痕用）。 */
+export function takeUnregisteredSpots() {
+  const list = Array.from(_unregistered)
+  _unregistered.clear()
+  return list
+}
+
 /**
  * 这家店这会儿贴不贴单（按单店窗口）。
- * 没记过窗口的店返回 true（不拦），别让「没台账」变成「去不了」。
+ * 没记过窗口的店仍返回 true（不拦——「没台账」不等于「去不了」），
+ * 但会记进 _unregistered，由 travel 打一条「未登记，先 world_now 看牌子」的痕，
+ * 不再静默放行（2026-12-16，改动单 1-11）。
  */
 export function inSpotWindow(place, nowMin) {
   const id = String(place || '')
   const wins = SPOT_WINDOWS[id]
-  if (!wins || !wins.length) return true
+  if (!wins || !wins.length) {
+    if (id) _unregistered.add(id)
+    return true
+  }
   const m = Number(nowMin)
   if (!Number.isFinite(m)) return true
   return wins.some(([s, e]) => (e >= s ? m >= s && m <= e : m >= s || m <= e))
 }
 
-export default { DELIVERY_WINDOWS, DELIVERY_WINDOW_TEXT, SPOT_WINDOWS, inDeliveryWindow, deliveryWindowName, inSpotWindow }
+export default {
+  DELIVERY_WINDOWS, DELIVERY_WINDOW_TEXT, SPOT_WINDOWS,
+  inDeliveryWindow, deliveryWindowName, inSpotWindow, spotWindowOf, takeUnregisteredSpots,
+}

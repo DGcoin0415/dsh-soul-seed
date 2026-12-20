@@ -289,9 +289,36 @@ export function runEvolution({ subject, state, day, now = Date.now(), dryRun = f
         const old = fs.existsSync(subject.suggestFile) ? fs.readFileSync(subject.suggestFile, 'utf8') : ''
         const fresh = need.filter((f) => !old.includes(`${dayKey} [${f.severity}] ${f.title}`))
         if (fresh.length) {
+          // 2026-12-14 横向搜索（master 定）：写待批前先横向查——同标题以前报过几次 + 因果库有没有相关边
+          const causalFile = path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'memory-index', 'causal.jsonl')
+          let causalLines = []
+          try {
+            if (fs.existsSync(causalFile)) {
+              causalLines = fs.readFileSync(causalFile, 'utf8').split('\n').filter(Boolean).slice(-3000)
+            }
+          } catch (e) { silent('C:/Users/Administrator/.dsh/plugins/dsh-evolve/lib/engine.mjs', e) }
+          const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          const related = (f) => {
+            const bits = []
+            const times = (old.match(new RegExp(`\\] ${esc(f.title)}：`, 'g')) || []).length
+            if (times > 0) bits.push(`同标题待批里已出现 ${times} 次`)
+            const ws = [...new Set((String(f.title).match(/[\u4e00-\u9fa5A-Za-z]{2,}/g) || []))].filter((w) => w.length >= 2).slice(0, 4)
+            if (ws.length) {
+              const hit = causalLines.filter((l) => ws.some((w) => l.includes(w))).slice(-1)[0]
+              if (hit) {
+                try {
+                  const o = JSON.parse(hit)
+                  const from = String(o.from || o.cause || '').slice(0, 40)
+                  const to = String(o.to || o.effect || '').slice(0, 40)
+                  if (from || to) bits.push(`因果：${from} → ${to}`)
+                } catch { /* 不是 json 就跳过 */ }
+              }
+            }
+            return bits.length ? `｜相关：${bits.join('；')}` : ''
+          }
           fs.appendFileSync(
             subject.suggestFile,
-            head + fresh.map((f) => `- [ ] ${dayKey} [${f.severity}] ${f.title}：${f.advice}（依据：${f.evidence}）`).join('\n') + '\n',
+            head + fresh.map((f) => `- [ ] ${dayKey} [${f.severity}] ${f.title}：${f.advice}（依据：${f.evidence}）${related(f)}`).join('\n') + '\n',
             'utf8',
           )
         }

@@ -67,6 +67,8 @@ export function subjectFromConfig(cfg = {}) {
     suggestFile: cfg.suggestFile || '',
     expectLedger: cfg.expectLedger ? new RegExp(String(cfg.expectLedger)) : undefined,
     patterns: cfg.patterns && typeof cfg.patterns === 'object' ? cfg.patterns : undefined,
+    // 2026-12-17：配置主体也可配 selftest（字符串命令或 {command,args,cwd}）；没配的白名单改动会被回滚
+    selftest: cfg.selftest || undefined,
     collect: ({ day, now = Date.now() }) => {
       const logLines = (Array.isArray(cfg.logFiles) ? cfg.logFiles : [])
         .flatMap((f) => readLinesSafe(f))

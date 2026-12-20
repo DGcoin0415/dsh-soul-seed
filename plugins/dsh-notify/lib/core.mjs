@@ -25,6 +25,7 @@ import { buildDailyNews } from './news.mjs'
 import { backlogSection } from './backlog.mjs'
 import { healthLine } from './health.mjs'
 import { collectStale, renderStale } from './stale.mjs'
+import { gatePush, itemOf, isValidAt } from './attention-gate.mjs'
 
 const STATE_VERSION = 1
 
@@ -147,6 +148,41 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
   }
 
   /** 记一下哪个会话最近有动静，fallbackChannel=session 时用它。 */
+  // —— 注意力池（2026-12-17 第 5 条）：非急件推送进池，tick 里再排出去；过期项不推 ——
+  function attentionFile() {
+    return path.join(path.dirname(P.state), 'notify-attention.json')
+  }
+  function readAttentionState() {
+    const s = readJson(attentionFile(), {})
+    return { pool: Array.isArray(s && s.pool) ? s.pool : [] }
+  }
+  function saveAttentionState(s) {
+    try {
+      atomicWriteJson(attentionFile(), { pool: Array.isArray(s && s.pool) ? s.pool : [] })
+    } catch { /* 池子写不进去不影响推送 */ }
+  }
+  async function drainAttention(now = Date.now()) {
+    const att = readAttentionState()
+    if (!att.pool.length) return 0
+    let pushed = 0
+    const keep = []
+    for (const it of att.pool) {
+      if (!it || !it.payload) continue
+      if (!isValidAt(it, { now })) {
+        log(`注意力池丢掉过期项：${clip(String(it.payload.text || ''), 40)}`)
+        continue
+      }
+      // 当前没有进行中的小步：池里排队的非急件也可以排了
+      const g = gatePush(it.payload, { state: { pool: [] }, now })
+      if (!g.allow) { keep.push(it); continue }
+      const r = await push({ ...it.payload, _skipAttention: true })
+      if (r.ok) pushed += 1
+      // 推送失败会进 pending 重试，不再留在注意力池（否则会和 pending 重复）
+    }
+    saveAttentionState({ pool: keep })
+    return pushed
+  }
+
   function noteSession(agentId, label = '') {
     const id = String(agentId || '').trim()
     if (!id) return
@@ -232,6 +268,29 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
     const text = clipLines(String(event.text || ''), limit)
     if (!text) return { ok: false, reason: '空内容' }
     if (!cfg.enabled) return { ok: false, reason: '推送已关' }
+
+    // 2026-12-17 第 5 条：推送前过有效期闸 + 注意力闸（调用方给了 current 才进池；普通 push 无 current 照旧直接排）
+    if (!event._skipAttention) {
+      const nowA = Date.now()
+      if (!isValidAt(event, { now: nowA })) {
+        log(`推送被有效期闸拦下：${clip(text, 60)}`)
+        return { ok: false, reason: '不在有效期内（已过期或还没生效）' }
+      }
+      if (event.current) {
+        const clean = { ...event }
+        delete clean.current
+        const g = gatePush({ ...clean, payload: clean }, { state: readAttentionState(), current: event.current, now: nowA })
+        if (!g.allow) {
+          if (g.action === 'expired') {
+            log(`推送被有效期闸拦下：${clip(text, 60)}`)
+            return { ok: false, reason: '不在有效期内（已过期或还没生效）' }
+          }
+          saveAttentionState({ pool: g.pool })
+          log(`推送进池（${g.why}）：${clip(text, 60)}`)
+          return { ok: false, queued: true, reason: `非急件，先进注意力池（${g.why}）` }
+        }
+      }
+    }
 
     const key = keyOf(event.source || 'notify', text)
     if (state.sentKeys.includes(key)) return { ok: false, reason: '重复' }
@@ -554,7 +613,7 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
       const events = []
 
       const syncLines = []
-      if (cfg.sources.yuyu) {
+      if (cfg.sources.yuyu && !state.yuyuDownAt) {
         try {
           const res = await pollYuyu({ cursor: state.yuyuCursor, envFiles: P.yuyuEnvFiles })
           const nowMs = Date.now()
@@ -596,7 +655,16 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
             } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-notify/lib/core.mjs", e) }
           }
         } catch (e) {
-          log(`拉鱼世界通知失败：${redact(e?.message || e)}`)
+          // 2026-12-18：按状态分流——410 通道下线只告一次并停用（别每 10 分钟刷），401/403 说 key 失效，其余照旧
+          if (e?.status === 410) {
+            state.yuyuDownAt = Date.now()
+            try { saveState(state) } catch { /* ignore */ }
+            log('鱼世界通知通道已下线（HTTP 410）——已停用此来源，请换端点或走收件箱')
+          } else if (e?.status === 401 || e?.status === 403) {
+            log(`拉鱼世界通知失败：${redact(e?.message || e)}（检查 FW_KEY）`)
+          } else {
+            log(`拉鱼世界通知失败：${redact(e?.message || e)}`)
+          }
         }
       }
 
@@ -627,6 +695,12 @@ export function createNotify({ workspace = '', agents = null, logger = null } = 
           log(`挂账检查失败：${redact(e?.message || e)}`)
         }
       }
+
+      // 2026-12-17：先把注意力池里排到期的非急件排出去
+      try {
+        const drained = await drainAttention(Date.now())
+        if (drained) log(`注意力池排出去 ${drained} 条`)
+      } catch (e) { log(`注意力池排空失败：${redact(e?.message || e)}`) }
 
       let pushed = 0
       for (const ev of events.slice(0, cfg.maxPerTick)) {

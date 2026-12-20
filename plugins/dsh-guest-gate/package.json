@@ -1,0 +1,35 @@
+{
+  "name": "dsh-guest-gate",
+  "version": "0.1.0",
+  "description": "客人号闸门：客人号只能用查询类工具，碰不到写文件/跑命令（提醒闹钟放行）",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "Guest Gate",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-guest-gate",
+    "deepseek-harness",
+    "guest",
+    "permission"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

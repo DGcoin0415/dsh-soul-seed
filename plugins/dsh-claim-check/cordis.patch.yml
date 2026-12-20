@@ -1,0 +1,4 @@
+# dsh-claim-check bundle patch：一条 insert 行。
+- insert:
+  - id: claim-check
+    name: 'dsh-claim-check'

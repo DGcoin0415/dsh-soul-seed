@@ -86,8 +86,10 @@ console.log('\n== 车况组合 ==')
   // 2026-12-10 修：world_find 的「到的时候关着门」是按步行/公交到达时间算的，
   // 打车可能赶在关门前到——不能拿它当「现在关门」一概拦掉（今晚渔具店就是这么锁死的）。
   const BIKE_FUTURE = '· 铁马修车铺 tiema-bike（大学城）步行 79 分钟；公交 43 分钟 2 贝；打车 20 分钟 23 贝，到的时候关着门（09:00–19:00）'
-  const r2 = shouldFetchBike('铁马修车铺', BIKE_FUTURE, { tripsLeft: 5 })
-  ok(r2.go !== false, '「到的时候关着门」是按慢走法算的，不据此拦（打车来得及）')
+  const r2 = shouldFetchBike('铁马修车铺', BIKE_FUTURE, { tripsLeft: 5, nowMin: 14 * 60 })
+  ok(r2.go !== false, '下午两点、打车 20 分钟能赶在 19:00 关门前到 → 去取（不看慢走法的「到的时候关着门」）')
+  const r3 = shouldFetchBike('铁马修车铺', BIKE_FUTURE, { tripsLeft: 5, nowMin: 20 * 60 + 30 })
+  ok(r3.go === false, '20:30 最快打车 20 分钟也到 20:50，早过 19:00 关门点 → 不去白跑（takework 就卡这）')
 }
 {
   const NEAR = '· 铁马修车铺 步行 8 分钟，24 小时'

@@ -23,6 +23,7 @@ import path from 'node:path'
 import { decodeZstdFrames } from './meter.mjs'
 import { calibration } from './accuracy.mjs'
 import { searchDropped } from './archive-search.mjs'
+import { buildContextMap } from './context-map.mjs'
 
 export const PANEL_DEFAULTS = {
   charsPerToken: 1.6,
@@ -305,7 +306,9 @@ export function collectStats(cfg = {}, wantSession = '') {
   const archiveDir = cfg.archiveDir || ''
   // 面板只报「当前会话」：前端传了会话 id 就用它；没传才退回「最近改过的会话文件」。
   const root = cfg.sessionsRoot || path.join(os.homedir(), '.dsh', 'sessions')
-  const want = String(wantSession || '').trim().toLowerCase().replace(/^session-/, '').slice(0, 8)
+  // 2026-12-13 修：日志里写的是 session.id 的后 8 位（trim.mjs slice(-8)），
+  // 这里原来取的是前 8 位，跟日志永远对不上 → 面板「已省」恒为 0。改成后 8 位。
+  const want = String(wantSession || '').trim().toLowerCase().replace(/^session-/, '').slice(-8)
   const latestFile = (() => {
     try {
       if (want) {
@@ -321,7 +324,7 @@ export function collectStats(cfg = {}, wantSession = '') {
     if (want) return want
     if (!latestFile) return ''
     const name = path.basename(path.dirname(latestFile)).replace(/^session-/, '')
-    return name.slice(0, 8).toLowerCase()
+    return name.slice(-8).toLowerCase()
   })()
   const savedTokens = (() => {
     try {
@@ -437,6 +440,7 @@ export function installPanel(ctx, cfg = {}) {
               properties: {
                 sessionId: { type: 'string', description: '会话 id，可带 session- 前缀，也可只写短 id' },
                 seq: { type: 'number', description: '被裁掉那条消息的 seq（见裁剪占位符）' },
+                toFile: { type: 'boolean', description: 'true = 原文写到文件里、只回路径和字数（不占上下文，学自 billion-context 的 decompress-to-file）' },
               },
               required: ['sessionId', 'seq'],
               additionalProperties: false,
@@ -457,6 +461,16 @@ export function installPanel(ctx, cfg = {}) {
                 result = { error: String(error && error.message ? error.message : error) }
               }
               // 每调用一次 +1（不管找没找到）
+              if (args && args.toFile && result && typeof result.text === 'string' && result.text) {
+                try {
+                  const dir = path.join(cfg.archiveDir || '', 'retrieved')
+                  fs.mkdirSync(dir, { recursive: true })
+                  const safe = String(args.sessionId || 'session').replace(/^session-/, '').slice(0, 12)
+                  const f = path.join(dir, `${safe}-${Number(args.seq) || 0}.txt`)
+                  fs.writeFileSync(f, result.text, 'utf8')
+                  result = { ...result, toFile: f, text: `原文已写到文件（${result.text.length} 字）：${f}` }
+                } catch (e) { result = { error: '写文件失败：' + String(e && e.message || e) } }
+              }
               bumpRetrieves(countsFile)
               return result
             },
@@ -489,7 +503,11 @@ export function installPanel(ctx, cfg = {}) {
               try {
                 const r = searchDropped({ dir: cfg.archiveDir || '', query: q, limit: Number(args && args.limit) || 5 })
                 if (!r.hits.length) return { ok: true, text: `没找到「${q}」：扫了 ${r.scanned} 条归档。`, hits: [] }
-                const lines = r.hits.map((h, i) => `${i + 1}. [${h.file} seq ${h.seq}${Number.isFinite(h.score) ? ` 分 ${h.score}` : ''}] ${h.snippet}`)
+                const lines = r.hits.map((h, i) => {
+                  // 带上 sessionId + seq，直接就能拿这两个去 slim_retrieve 捞全文
+                  const where = h.sessionId ? `会话 ${h.sessionId} seq ${h.seq}` : `${h.file} seq ${h.seq}`
+                  return `${i + 1}. [${where}${Number.isFinite(h.score) ? ` 分 ${h.score}` : ''}] ${h.snippet}`
+                })
                 return { ok: true, hits: r.hits, text: `找到 ${r.hits.length} 条（扫了 ${r.scanned} 条归档）：\n${lines.join('\n')}` }
               } catch (error) {
                 return { ok: false, error: String(error && error.message ? error.message : error), text: '检索出错：' + String(error && error.message ? error.message : error) }
@@ -497,6 +515,19 @@ export function installPanel(ctx, cfg = {}) {
             },
           }
           c.effect(() => tools.register(searchDef), 'slim-context: slim_search tool')
+
+          // context_map（2026-12-14 从 ebbing-context 借来的「只读地图」思路）：只看归档有多少、按天怎么排、怎么捞
+          const mapDef = {
+            name: 'context_map',
+            description: '看当前 slim-context 归档的地图：有多少条被裁内容、按天怎么排、已回捞几次、怎么取回原文。只读，不改任何东西。',
+            parameters: { type: 'object', properties: {}, additionalProperties: false },
+            output: {
+              schema: { type: 'object', additionalProperties: true },
+              render: (_args, value) => [{ type: 'text', text: String((value && (value.text || value.error)) || '') }],
+            },
+            execute: async () => ({ ok: true, text: buildContextMap(cfg.archiveDir || '') }),
+          }
+          c.effect(() => tools.register(mapDef), 'slim-context: context_map tool')
         } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-slim-context/lib/panel.mjs", e) }
       })
     }

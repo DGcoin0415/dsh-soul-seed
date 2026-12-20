@@ -480,5 +480,6 @@ export function buildDailyReview({ date, logLines = [], wake = {}, nowText = '',
   ].join('\n')
 
   const summary = `今日自检：发呆 ${stats.daze}、扣钱 ${stats.deducts}、白跑 ${stats.noShow}，净收入 ${income - expense} 贝；${tips[0]}`
-  return { date, stats, fixed, income, expense, body: bodyBad, tips, markdown, summary }
+  // 0-4（12-16 改动单）：news 只收字符串——统一给一份 summaryText，别让调用方把对象直接塞进通知。
+  return { date, stats, fixed, income, expense, body: bodyBad, tips, markdown, summary, summaryText: summary }
 }

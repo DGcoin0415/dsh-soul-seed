@@ -26,7 +26,8 @@ import crypto from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { classify, messageChars, PLUGIN_SOURCE_KIND } from './plan.mjs'
 import { recordEstimate, calibration } from './accuracy.mjs'
-import { readDraft } from './jit.mjs'
+import { readDraft, draftFile } from './jit.mjs'
+import fsx from 'node:fs'
 
 // ===== 召回记录（2026-12-05 master 定：按召回记录决定裁谁）=====
 // memory-index 的 memory_sessions 搜到过的文本，指纹记在 recall-hits.jsonl；
@@ -94,6 +95,7 @@ import { extractKeywords } from './folds.mjs'
 import { makePlaceholderMessage, readSurface } from './surface.mjs'
 import { audit } from './audit.mjs'
 import { extractCausalPairs } from './causal-tags.mjs'
+import { platformGivenUp } from './platform-fail.mjs'
 
 /** 全部配置缺省值（装配层不传也能跑）。 */
 export const FOLD_ROUNDS_DEFAULTS = {
@@ -110,7 +112,12 @@ export const FOLD_ROUNDS_DEFAULTS = {
   foldMaxSentences: 8,      // 每轮最多保留几句关键句
   foldCardMaxChars: 600,    // 折叠卡片正文上限
   foldAbsolutePct: 85,      // 平台压不动的绝对线：到这儿即使没见过平台压缩也折叠
-  allowModelSummary: false, // 默认不调模型（不花钱）
+  allowModelSummary: false, // 默认不调模型（不花钱）；打开后用本机 ollama 写摘要（2026-12-13）
+  localSummaryModel: 'qwen2.5:3b', // 本机 ollama 模型名；连不上就退回规则卡片
+  localSummaryTimeoutMs: 25000,    // 本机 3b 在 4G 显存上会慢，给足时间；超时直接放弃
+  allowCloudSummaryFallback: false, // 2026-12-14 master 定：本地 ollama 摘要失败就走云端免费通道兜底
+  cloudSummaryModel: 'xing4.1-preview', // 与 jit.mjs 同一份本地凭据（天翼 MaaS 免费）
+  cloudSummaryTimeoutMs: 60000,
   archiveDir: '',           // 空 = 走 cfg.archiveDir / ~/.dsh/slim-context
   foldArchiveSubdir: 'folds', // 归档子目录（沿用 archive.mjs 的日期分法）
 }
@@ -136,6 +143,15 @@ export function normalizeFoldRounds(config = {}) {
   cfg.foldCardMaxChars = num(src.foldCardMaxChars, FOLD_ROUNDS_DEFAULTS.foldCardMaxChars, 200, 2000)
   cfg.foldAbsolutePct = Math.max(cfg.foldTriggerPct, num(src.foldAbsolutePct, FOLD_ROUNDS_DEFAULTS.foldAbsolutePct, 1, 100))
   cfg.allowModelSummary = src.allowModelSummary === true
+  cfg.localSummaryModel = typeof src.localSummaryModel === 'string' && src.localSummaryModel.trim()
+    ? src.localSummaryModel.trim()
+    : FOLD_ROUNDS_DEFAULTS.localSummaryModel
+  cfg.localSummaryTimeoutMs = num(src.localSummaryTimeoutMs, FOLD_ROUNDS_DEFAULTS.localSummaryTimeoutMs, 3000, 120000)
+  cfg.allowCloudSummaryFallback = src.allowCloudSummaryFallback === true
+  cfg.cloudSummaryModel = typeof src.cloudSummaryModel === 'string' && src.cloudSummaryModel.trim()
+    ? src.cloudSummaryModel.trim()
+    : FOLD_ROUNDS_DEFAULTS.cloudSummaryModel
+  cfg.cloudSummaryTimeoutMs = num(src.cloudSummaryTimeoutMs, FOLD_ROUNDS_DEFAULTS.cloudSummaryTimeoutMs, 3000, 180000)
   cfg.archiveDir = typeof src.archiveDir === 'string' ? src.archiveDir.trim() : ''
   cfg.foldArchiveSubdir = typeof src.foldArchiveSubdir === 'string' && src.foldArchiveSubdir.trim()
     ? src.foldArchiveSubdir.trim().replace(/^[\\/]+/, '')
@@ -677,13 +693,235 @@ export function buildFoldNodeText({ plan, file = '', at = Date.now() } = {}) {
   ].join('\n')
 }
 
+/* ==== 本机小模型写摘要（2026-12-13 master 定）=========================
+ * 只在一段活干完、真要折叠时调一次，不每轮调。
+ * 走本机 ollama（默认 qwen2.5:3b），不联网、不花钱；连不上/超时/输出不像话
+ * 一律 fail-soft 返回 ok:false，调用处退回规则卡片，绝不影响折叠。
+ * =================================================================== */
+const LOCAL_BASE = () => process.env.OLLAMA_BASE || 'http://127.0.0.1:11434'
+const CLOUD_SUMMARY_DEFAULT_ENDPOINT = 'https://api-maas.teleai.com.cn/v1/chat/completions'
+const SUMMARY_SYSTEM_PROMPT =
+  '你是压缩助手。把下面这段对话压成中文摘要，只写原文有的事实。' +
+  '要求：3–5 句；写清「要做什么、怎么做的、结果如何、还有什么没做完」；' +
+  '结论、数字、文件名、路径、命令、是谁说的，原样保留、不许省；' +
+  '原文没有的信息写 (none)，不许猜、不许编。' +
+  '摘要末尾加一行「原文：fold-<会话短id>-<起>-<止>.md」。' +
+  '只输出摘要正文，不要标题、不要解释、不要 markdown。'
+
+/** 读云端摘要凭据（与 jit.mjs 同一份 ~/.dsh/credentials/teleai.json；不写进代码/日志）。 */
+export function readCloudSummaryCred() {
+  try {
+    const file = process.env.DSH_TELEAI_CRED || path.join(process.env.USERPROFILE || process.env.HOME || '', '.dsh', 'credentials', 'teleai.json')
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (!j?.key) return null
+    return {
+      key: String(j.key),
+      endpoint: j.endpoint || CLOUD_SUMMARY_DEFAULT_ENDPOINT,
+      model: j.model || FOLD_ROUNDS_DEFAULTS.cloudSummaryModel,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 本地 ollama 不行时走云端免费摘要（xing4.1-preview）。失败一律 fail-soft。 */
+export async function summarizeWithCloud(text, options = {}) {
+  const src = String(text || '').trim()
+  if (src.length < 40) return { ok: false, reason: '内容太短，不值得调模型' }
+  const cred = options.cred === undefined ? readCloudSummaryCred() : options.cred
+  if (!cred?.key) return { ok: false, reason: '没有云端凭据' }
+  const model = options.model || cred.model || FOLD_ROUNDS_DEFAULTS.cloudSummaryModel
+  const timeoutMs = Math.max(3000, Number(options.timeoutMs) || FOLD_ROUNDS_DEFAULTS.cloudSummaryTimeoutMs)
+  const maxChars = Math.max(600, Number(options.maxChars) || 8000)
+  const input = src.length > maxChars ? src.slice(0, maxChars) + '\n…（后略）' : src
+  const fetchImpl = options.fetchImpl || fetch
+  // 2026-12-14：xing4.1-preview 会先耗推理 token；800 会被推理吃光、content 返回空
+  const maxTokens = Math.max(200, Number(options.maxTokens) || 4000)
+  const at = Date.now()
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), timeoutMs)
+    try {
+      const r = await fetchImpl(cred.endpoint, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cred.key}`, 'Content-Type': 'application/json' },
+        signal: ac.signal,
+        body: JSON.stringify({
+          model,
+          stream: false,
+          max_tokens: maxTokens,
+          messages: [
+            { role: 'system', content: SUMMARY_SYSTEM_PROMPT },
+            { role: 'user', content: input },
+          ],
+        }),
+      })
+      clearTimeout(timer)
+      if (!r.ok) return { ok: false, reason: `云端返回 ${r.status}` }
+      const j = await r.json()
+      let out = String(j?.choices?.[0]?.message?.content || '').trim()
+      out = out.replace(/^```[a-z]*\n?/i, '').replace(/```$/, '').trim()
+      if (!out) continue // 空回 → 再试一次
+      if (out.length > 1200) return { ok: false, reason: `输出太长（${out.length} 字）` }
+      return { ok: true, text: out, model, ms: Date.now() - at, source: 'cloud' }
+    } catch (error) {
+      clearTimeout(timer)
+      return { ok: false, reason: String(error?.message || error) }
+    }
+  }
+  return { ok: false, reason: '模型返回空' }
+}
+
+/** 本机模型在不在：不在就整段跳过，别白等超时。 */
+export async function localSummaryReady({ base = LOCAL_BASE(), timeoutMs = 1200 } = {}) {
+  try {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), timeoutMs)
+    const r = await fetch(`${base}/api/tags`, { signal: ac.signal })
+    clearTimeout(timer)
+    if (!r.ok) return false
+    const j = await r.json()
+    return Array.isArray(j.models) && j.models.length > 0
+  } catch {
+    return false
+  }
+}
+
+function roundToText(round) {
+  const parts = []
+  if (round?.userText) parts.push('用户：' + String(round.userText))
+  for (const t of round?.assistantTexts || []) if (t) parts.push('助手：' + String(t))
+  return parts.join('\n')
+}
+
 /**
- * 模型总结接口（本次不实现，默认不调用）。
- * 打开 allowModelSummary 时：system prompt = FILTER-RULES.md 全文，输入 = 本轮原文，
- * 输出必须严格是 8 个区块（缺信息写 (none)），不许编造。
+ * 用本机小模型给一轮对话写摘要。
+ * @returns {Promise<{ok:boolean,text?:string,model?:string,ms?:number,reason?:string}>}
  */
-export async function summarizeRoundWithModel(_round, _options = {}) {
-  throw new Error('allowModelSummary 的模型调用本次未实现（默认 false，不花钱）')
+export async function summarizeRoundWithModel(round, options = {}) {
+  const text = String(options.text || roundToText(round)).trim()
+  if (text.length < 40) return { ok: false, reason: '内容太短，不值得调模型' }
+  const model = options.model || FOLD_ROUNDS_DEFAULTS.localSummaryModel
+  const timeoutMs = Math.max(3000, Number(options.timeoutMs) || FOLD_ROUNDS_DEFAULTS.localSummaryTimeoutMs)
+  const maxChars = Math.max(600, Number(options.maxChars) || 8000)
+  const src = text.length > maxChars ? text.slice(0, maxChars) + '\n…（后略）' : text
+  const at = Date.now()
+  try {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), timeoutMs)
+    const r = await fetch(`${LOCAL_BASE()}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      signal: ac.signal,
+      body: JSON.stringify({
+        model,
+        stream: false,
+        options: { temperature: 0, seed: 0, num_predict: 400 },
+        messages: [
+          {
+            role: 'system',
+            content: SUMMARY_SYSTEM_PROMPT,
+          },
+          { role: 'user', content: src },
+        ],
+      }),
+    })
+    clearTimeout(timer)
+    if (!r.ok) return { ok: false, reason: `ollama 返回 ${r.status}` }
+    const j = await r.json()
+    let out = String(j?.message?.content || j?.response || '').trim()
+    out = out.replace(/^```[a-z]*\n?/i, '').replace(/```$/,'').trim()
+    if (!out) return { ok: false, reason: '模型返回空' }
+    // 明显不像摘要（太长/整段抄原文）就不要，宁可退回规则卡片
+    if (out.length > 1200) return { ok: false, reason: `输出太长（${out.length} 字）` }
+    return { ok: true, text: out, model, ms: Date.now() - at }
+  } catch (error) {
+    return { ok: false, reason: String(error?.message || error) }
+  }
+}
+
+/**
+ * 给「一次折叠」写一份摘要（整段活干完调一次，不是每轮调）。
+ * plan.selected 里的轮次拼起来喂给模型。
+ */
+export async function summarizePlanWithModel(plan, options = {}) {
+  const rounds = Array.isArray(plan?.selected) ? plan.selected : []
+  if (!rounds.length) return { ok: false, reason: '没有可折的轮次' }
+  const cfg = options.config || {}
+  const text = rounds.map(roundToText).filter(Boolean).join('\n\n')
+  if (text.trim().length < 40) return { ok: false, reason: '内容太短，不值得调模型' }
+  const ready = await localSummaryReady()
+  const cloudOpts = {
+    model: cfg.cloudSummaryModel,
+    timeoutMs: cfg.cloudSummaryTimeoutMs,
+    cred: options.cloudCred,
+    fetchImpl: options.fetchImpl,
+  }
+  let localFail = ''
+  if (ready) {
+    const local = await summarizeRoundWithModel(
+      { texts: [text] },
+      {
+        text,
+        model: cfg.localSummaryModel,
+        timeoutMs: cfg.localSummaryTimeoutMs,
+      },
+    )
+    if (local?.ok) return { ...local, source: 'local' }
+    localFail = local?.reason || '本地摘要失败'
+  } else {
+    localFail = '本机 ollama 没起'
+  }
+  if (!cfg.allowCloudSummaryFallback) return { ok: false, reason: localFail }
+  const cloud = await summarizeWithCloud(text, cloudOpts)
+  if (cloud.ok) return cloud
+  return { ...cloud, reason: `本地摘要失败（${localFail}），云端也失败（${cloud.reason || '未知'}）` }
+}
+
+/** 同一会话同时只预热一次，别每步都起一个请求。 */
+const warmInflight = new Set()
+
+/**
+ * 本机模型摘要「预热」：快到折叠线（距 foldTriggerPct 差 8 个点以内）时，
+ * 后台用本机小模型写一份摘要存成 jit 草稿；真折叠时直接拿来用，不卡当轮。
+ * 全程 fail-soft：模型没起、超时、写盘失败，都只记日志。
+ */
+export function maybeWarmLocalDraft({ session, entries = [], pctBody = 0, cfg = {}, log = () => {} } = {}) {
+  try {
+    if (!cfg.allowModelSummary) return false
+    const id = String(session?.id || '')
+    if (!id || warmInflight.has(id)) return false
+    const dir = cfg.archiveDir || ''
+    if (!dir) return false
+    const trigger = Number(cfg.foldTriggerPct) || 78
+    if (!Number.isFinite(pctBody) || pctBody < trigger - 8) return false
+    const lastSeq = Number(entries[entries.length - 1]?.seq) || 0
+    if (!lastSeq) return false
+    const d = readDraft(dir, id)
+    if (d?.text && (Number(d.watermark) || 0) >= lastSeq) return false // 已有够新的草稿
+    warmInflight.add(id)
+    void (async () => {
+      try {
+        const rounds = buildRounds(entries).slice(-12) // 只喂最近 12 轮，够写摘要
+        const r = await summarizePlanWithModel({ selected: rounds }, { config: cfg })
+        if (!r.ok || !r.text) {
+          log(`[本地摘要] 没写出来：${r.reason || '没结果'}`)
+          return
+        }
+        const label = r.source === 'cloud' ? '云端摘要' : '本机模型摘要'
+        const payload = { at: Date.now(), watermark: lastSeq, text: `[${label} ${r.model}]\n${r.text}`, model: r.model }
+        fsx.writeFileSync(draftFile(dir, id), JSON.stringify(payload), 'utf8')
+        log(`[本地摘要] 预热好了：${r.ms}ms / ${r.model} / ${r.text.length} 字`)
+      } catch (error) {
+        log(`[本地摘要] 失败（不影响折叠）：${error?.message || error}`)
+      } finally {
+        warmInflight.delete(id)
+      }
+    })()
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** 平台压过没有：看会话日志里有没有 compaction 事务的结束标记。 */
@@ -699,8 +937,27 @@ export function hasPlatformCompaction(session) {
 }
 
 /**
+ * 折叠门控（纯函数，方便自测）：返回 '' 表示放行，否则是跳过原因。
+ * 平台压过 → 到触发线就折；平台连续失败判废（30 分钟内 ≥2 次）→ 也到触发线就折，
+ * 不再死等平台 compact（2026-12-13 master 定）；别的没压过的，必须先撞绝对线。
+ */
+export function foldGateReason(opts = {}) {
+  const pct = Number(opts.pctBody)
+  if (!Number.isFinite(pct)) return '读不到正文占用'
+  if (opts.force === true) return ''
+  const trigger = Number(opts.foldTriggerPct)
+  const absolute = Number(opts.foldAbsolutePct)
+  if (pct < trigger) return `正文 ${pct}% < 触发线 ${trigger}%`
+  if (!opts.hasCompaction && !opts.givenUp && pct < absolute) {
+    return `平台还没压过，正文 ${pct}% 未到绝对线 ${absolute}%`
+  }
+  return ''
+}
+
+/**
  * 挂上「对话轮次折叠」。只注册一个 agent/pre-step，跟平台 compact 的先后关系靠门控保证：
  *   - 平台压过（会话里有 compaction/end|summary）且占用仍 ≥ foldTriggerPct → 折叠；
+ *   - 平台连续失败 ≥2 次（30 分钟内，platform-fail 记账）→ 当平台裁不动，到 foldTriggerPct 就折；
  *   - 还没压过但占用已撞 foldAbsolutePct（默认 72%）→ 也折叠（平台压不动了，接上）。
  */
 export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
@@ -743,21 +1000,41 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
       const totalChars = entries.reduce((sum, e) => sum + messageChars(e.message), 0)
       const templateUrl = Number(m.templateRatio) > 0 && Number(m.templateRatio) < 1 ? Number(m.templateRatio) : 0
       const bodyChars = Math.max(0, Math.round(totalChars * (1 - templateUrl)))
+      // 2026-12-15 修（微信/QQ 躯体撞满事故）：正文过绝对线、平台已放弃、或溢出抢救时，
+      // 「最近 8 轮永不折」会把候选全挡掉——日志天天报「老轮次都被保留规则挡住了」，
+      // 结果 100% 也一个字折不掉。这种时候只留最近 2 轮，剩下的都能折。
+      // 2026-12-17 修（15:45 又撞 CONTEXT_WINDOW_EXCEEDED）：触发线比的是「正文 pctBody」（扣掉固定模板），
+      // 可接口上限算的是「总输入 + 预留输出 256k」。总输入 794k 时正文还没到 70% 线，就没折，
+      // 再加 256k 输出直接顶穿窗口。这里加一条按总 token 的硬线：总输入 + 预留输出 > 窗口 97% 就强制折。
+      const maxOutTokens = 256000
+      const totalTokens = Number(m.tokens) || 0
+      const winTokens = Number(m.window) || 0
+      const reserveTight = winTokens > 0 && totalTokens > 0 && totalTokens + maxOutTokens > winTokens * 0.97
+      const hardLine = (Number.isFinite(pctBody) && pctBody >= cfg.foldAbsolutePct) || reserveTight
+      const emergency = force === true || hardLine || platformGivenUp(session?.id)
+      const keepRecent = emergency ? Math.min(cfg.keepRecentRounds, 2) : cfg.keepRecentRounds
       const plan = planFoldRounds(entries, {
-        ...cfg, pct: pctBody, tokens: m.tokensBody ?? m.tokens, window: m.windowBody ?? m.window,
+        ...cfg, keepRecentRounds: keepRecent, pct: pctBody, tokens: m.tokensBody ?? m.tokens, window: m.windowBody ?? m.window,
         bodyChars, minSeq: st.foldedSeq,
       })
-      const gate = !Number.isFinite(pctBody) ? '读不到正文占用'
-        : force ? '' // 强制（溢出抢救）：跳过触发线和平台前置，配对闸和归档检查照旧
-          : pctBody < cfg.foldTriggerPct ? `正文 ${pctBody}% < 触发线 ${cfg.foldTriggerPct}%`
-          : (!hasPlatformCompaction(session) && pctBody < cfg.foldAbsolutePct)
-            ? `平台还没压过，正文 ${pctBody}% 未到绝对线 ${cfg.foldAbsolutePct}%`
-            : ''
+      // 强制（溢出抢救）：跳过触发线和平台前置，配对闸和归档检查照旧
+      const givenUp = platformGivenUp(session?.id)
+      const gate = reserveTight ? '' : foldGateReason({
+        pctBody,
+        force,
+        hasCompaction: hasPlatformCompaction(session),
+        givenUp,
+        foldTriggerPct: cfg.foldTriggerPct,
+        foldAbsolutePct: cfg.foldAbsolutePct,
+      })
       // 缓存账（学 CCI 2026-12-02）：折叠改写历史前段，从折叠点往后整段都要按全价重算。
       // 省下的 token 不够 3 轮补回来就先不折；正文过 85% 是硬顶，无视成本强行折。
+      // 2026-12-15 修：force（溢出抢救）不看缓存账——接口已经超限，这会儿多省一个字都是赚的，
+      // 再拿「回本期」拦它等于见死不救（昨晚 00:16 三次硬压全吐 folded:false，根子就在这）。
       let cacheGate = ''
       const tokensNow = Number(m.tokensBody ?? m.tokens) || 0
-      if (!gate && plan?.qualified && Number.isFinite(pctBody) && pctBody < FOLD_FORCE_ABOVE_PCT && tokensNow > 0) {
+      // 2026-12-15 补：平台已经连续压不动（givenUp）也不看缓存账——再等就是撞上限。
+      if (!force && !givenUp && !reserveTight && !gate && plan?.qualified && Number.isFinite(pctBody) && pctBody < FOLD_FORCE_ABOVE_PCT && tokensNow > 0) {
         const perTok = estimateCharsPerToken(entries, tokensNow) || 2
         const freedTokens = Math.ceil((Number(plan.freedChars) || 0) / perTok)
         const recalcTokens = Math.max(0, tokensNow - freedTokens)
@@ -774,28 +1051,43 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
   function run(agent, opts = {}) {
   const force = opts?.force === true
     const out = { folded: false, rounds: 0, file: '', reason: '' }
+    // 2026-12-15 master 定：跳过/失败的原因要落日志，别让人只能猜。
+    // force（溢出抢救）每次必记；平时只在正文到线（≥ foldTriggerPct）或原因变了才记，5 分钟同因去重，免刷屏。
+    const lastSkip = new Map()
+    const logSkip = (sid, reason, pctVal) => {
+      const key = String(sid || '')
+      const now = Date.now()
+      const prev = lastSkip.get(key) || { reason: '', at: 0 }
+      if (!force && prev.reason === reason && now - prev.at < 5 * 60 * 1000) return
+      if (!force && !(Number.isFinite(pctVal) && pctVal >= cfg.foldTriggerPct)) return
+      lastSkip.set(key, { reason, at: now })
+      const pctTxt = Number.isFinite(pctVal) ? `${Math.round(pctVal * 10) / 10}%` : '?'
+      log(`${force ? '溢出抢救' : '折叠跳过'}（${key.slice(-8) || '?'} 正文 ${pctTxt}）：${reason}`)
+    }
     const session = agent && agent.session
     if (!session || typeof session.append !== 'function' || typeof session.deriveEventMessage !== 'function') {
-      out.reason = '没有可用会话'; return out
+      out.reason = '没有可用会话'; if (force) log(`溢出抢救失败：${out.reason}`); return out
     }
-    if (!cfg.enabled) { out.reason = 'enabled=false'; return out }
+    if (!cfg.enabled) { out.reason = 'enabled=false'; if (force) log(`溢出抢救失败：${out.reason}`); return out }
     const st = stateFor(session.id)
     stats.checks += 1
     const { entries, pct, pctBody, tokens, window: win, plan, gate } = planFor(session, 1, force)
     stats.lastPct = Number.isFinite(pctBody) ? pctBody : stats.lastPct
     stats.lastTotalPct = Number.isFinite(pct) ? pct : stats.lastTotalPct
-    if (gate) { stats.skipped += 1; stats.lastReason = gate; out.reason = gate; return out }
-    if (!plan.qualified) { stats.skipped += 1; stats.lastReason = plan.reason; out.reason = plan.reason; return out }
+    // 快到折叠线就把本机摘要先热上（后台跑，不阻塞这一轮；到线时草稿已经在了）
+    maybeWarmLocalDraft({ session, entries, pctBody, cfg, log })
+    if (gate) { stats.skipped += 1; stats.lastReason = gate; out.reason = gate; logSkip(session.id, gate, pctBody); return out }
+    if (!plan.qualified) { stats.skipped += 1; stats.lastReason = plan.reason; out.reason = plan.reason; logSkip(session.id, plan.reason, pctBody); return out }
     // 配对闸：折叠区间必须成对（assistant tool-call + 同 callId 的 tool/result）。
     // 宁可这一轮不折，也绝不把 tool/result 单独折掉，否则下一条请求会被接口整包拒收
     // （2026-11-30 微信会话 INTERNAL_UNKNOWN 事故）。
     const pair = pairCoverage(entries, plan.selected[0].startIdx, plan.selected[plan.selected.length - 1].endIdx)
-    if (!pair.ok) { stats.skipped += 1; stats.lastReason = pair.reason; log(pair.reason); out.reason = pair.reason; return out }
+    if (!pair.ok) { stats.skipped += 1; stats.lastReason = pair.reason; logSkip(session.id, pair.reason, pctBody); out.reason = pair.reason; return out }
 
     const written = writeFoldArchive({ plan, entries, sessionId: session.id, config: cfg })
     if (!written.ok) {
       stats.errors += 1
-      log(`折叠归档没写成：${written.reason}`)
+      logSkip(session.id, `折叠归档没写成：${written.reason}`, pctBody)
       out.reason = `归档失败：${written.reason}`
       return out
     }
@@ -883,6 +1175,11 @@ export function installFoldRounds(ctx = {}, config = {}, deps = {}) {
         log(`jit 草稿水位不够（${Number(d.watermark) || 0} < ${lastSeq}），这轮不用草稿`)
       }
     } catch { /* 没草稿就按规则卡片走 */ }
+    // 本机模型摘要不在这里现算：run() 是同步的，等模型会把 pre-step 卡住。
+    // 摘要靠「预热」——快到折叠线时后台调一次，写好存成草稿，到线时上面那段直接取（2026-12-13）。
+    if (!modelDraft && cfg.allowModelSummary) {
+      log('这轮没草稿，用规则卡片；本机摘要会在下次到线前预热')
+    }
     const cardText = renderCard({ plan, file: written.file, rawFile: written.rawFile, config: cfg, causalPairs: cardPairs, cardReasons, modelDraft })
     const card = makePlaceholderMessage(cardText)
     const first = plan.selected[0]

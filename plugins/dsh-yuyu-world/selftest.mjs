@@ -367,9 +367,11 @@ test('出行 by：目的地是家 → 不先取车', () => {
   const d = resolveTravelBy({ nowText: '电动车：停在家楼下（电还有 90%）', requestedBy: '', place: 'home' })
   assert.equal(d.fetchFirst, false)
 })
-test('出行 by：电不够 → 不骑车', () => {
+// 2026-12-13 master 定：电不够不是不能走——说明书说「只能推着走」，车在身边就照发 ebike
+test('出行 by：电不够 + 车在身边 → 推着走（不降步行）', () => {
   const d = resolveTravelBy({ nowText: '电动车：停在你身边（电还有 12%）', requestedBy: 'ebike', place: 'canteen' })
-  assert.equal(d.by, 'walk')
+  assert.equal(d.by, 'ebike')
+  assert.equal(d.pushing, true)
 })
 test('出行 by：车在别处拿不准 → 要了骑车也改走', () => {
   const d = resolveTravelBy({ nowText: '电动车：停在海边北堤（电还有 70%）', requestedBy: 'ebike', place: 'canteen' })

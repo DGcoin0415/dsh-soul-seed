@@ -1,5 +1,6 @@
 // 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
 // 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { compactNews } from './remind.mjs'
 import { silent } from '../../_shared/silent.mjs'
 
 import { recordEnergy } from './energy-log.mjs'
@@ -96,10 +97,17 @@ export function absorbNow(wake, nowText, now = Date.now()) {
     if (locM) {
       const loc = locM[1].trim()
       if (w.lastLoc && w.lastLoc !== loc && !/在路上|的路上/.test(loc)) {
-        w.news = Array.isArray(w.news) ? w.news : []
-        w.news.push(`到达：${loc}（发个到店动作）`)
-        if (w.news.length > 40) w.news = w.news.slice(-40)
-        wrote.push('到达推送')
+        // 2026-12-18 master 定（今晚同一处到达被推了 3 遍）：同一地点 5 分钟内只推一次
+        const ap = w.arrivePushed || {}
+        if (ap.loc === loc && now - Number(ap.at || 0) < 5 * 60_000) {
+          wrote.push('到达推送（5 分钟内重复，跳过）')
+        } else {
+          w.news = Array.isArray(w.news) ? w.news : []
+          w.news.push(`到达：${loc}（发个到店动作）`)
+          if (w.news.length > 40) w.news = compactNews(w, 40)
+          w.arrivePushed = { loc, at: now }
+          wrote.push('到达推送')
+        }
       }
       w.lastLoc = loc
     }

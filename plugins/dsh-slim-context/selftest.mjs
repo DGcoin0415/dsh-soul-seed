@@ -500,6 +500,7 @@ check('首轮 · 有待办', brief.includes('〔待办〕') && brief.includes('�
 check('首轮 · 不包含做完的', !brief.includes('做完的不该出现'))
 check('首轮 · 标题', brief.includes('## 新会话 · 手头没完的活'))
 check('首轮 · 每行 ≤ 90 字 + 省略号', briefBullets.every(l => l.length <= 6 + 90 + 1))
+check('首轮 · 任务非空时也带最近对话接续', brief.includes('〔最近对话〕最近对话兜底'))
 
 writeText(bcfg.bootTasksFile, '# 任务\n\n## 进行中\n\n（暂无）\n')
 const brief2 = buildBrief({ tasksFile: bcfg.bootTasksFile, continuityFile: bcfg.bootContinuityFile, maxLines: 6 })

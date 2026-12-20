@@ -68,6 +68,7 @@ export function canInterrupt({ nowText = '', urgent = false } = {}) {
 /** 发呆判定：距上次动静多少分钟算发呆（说明书：10 分钟）。 */
 export const IDLE_MINUTES = 10
 
+
 /** 现在是不是已经发呆了（按上次动静算）。 */
 export function isDozing({ lastActionAt = 0, now = Date.now() } = {}) {
   const gap = (Number(now) - Number(lastActionAt || 0)) / 60_000

@@ -19,6 +19,36 @@ export const RUN_TIMEOUT = 10 * 60 * 1000
 
 export const CHECKS = [
   {
+    target: 'backup',
+    script: 'backup-check.mjs',
+    desc: '备份体检',
+    note: '近 7 天改过的关键文件有没有 .bak 或 ~/.dsh/backups 备份',
+  },
+  {
+    target: 'automation',
+    script: 'automation-check.mjs',
+    desc: '全自动体检',
+    note: '按底表 shared/资料/全自动清单.md 逐项查有没有做/接上',
+  },
+  {
+    target: 'pending',
+    script: 'pending-check.mjs',
+    desc: '挂账体检',
+    note: '任务/手头没完/过期承诺：答应自动做的有没有没做完',
+  },
+  {
+    target: 'health',
+    script: 'health-check.mjs',
+    desc: '生效性体检',
+    note: '因果覆盖/自进化/文件新鲜度/核心自测',
+  },
+  {
+    target: 'wiring',
+    script: 'wiring-check.mjs',
+    desc: '接线体检',
+    note: '死模块（lib 里没人引用的 mjs）+ 动作闸认真实入口 tool 名',
+  },
+  {
     target: 'crop',
     script: 'crop-check.mjs',
     desc: '裁剪健康',
@@ -54,6 +84,31 @@ export const CHECKS = [
     script: 'path-check.mjs',
     desc: '路径体检',
     note: '根页/AGENTS 里的反引号路径逐个走一遍',
+  },
+  // 2026-12-17 新增四类：原来只查「自己的 65 项」，系统级健康（分身活跃/插件齐/仪表有数/注入没刷屏）没人查
+  {
+    target: 'wake',
+    script: 'wake-check.mjs',
+    desc: '分身活跃',
+    note: 'wake.json 10 分钟内更新、wake.log 30 分钟内、plugin-load 有内容',
+  },
+  {
+    target: 'plugin',
+    script: 'plugin-check.mjs',
+    desc: '插件清单对账',
+    note: '模板 ↔ package.json ↔ 本体侧 plugin-load.json 三处一致',
+  },
+  {
+    target: 'cost',
+    script: 'cost-check.mjs',
+    desc: '花费/上下文读数',
+    note: 'avgCny 是数字；pct 为空时区分「没开」与「真读不到」',
+  },
+  {
+    target: 'inject',
+    script: 'inject-check.mjs',
+    desc: '注入闸',
+    note: '今天被摘行数（>200 算刷屏）、摘过哪些段、自定义名单规模',
   },
 ]
 

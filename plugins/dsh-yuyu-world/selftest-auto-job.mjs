@@ -75,8 +75,9 @@ ok(pickOpenEatingPlace(FIND, { hours: H, nowMin: 20 * 60 }) === null, '20:00 都
 //   16:25 起每 45 秒「挑零工失败：YUYU_DIR is not defined」—— YUYU_DIR 只在对象字面量里出现过。
 //   还要保证：人在店里就当场 world_do work（别发 world_go 撞「你已经在这里了」）、
 //   正在班上的时候别再按上班。
-// 固定在北京 16:30：零工窗口（09:00–21:00）内、外卖窗口外，专门验零工分支
-const FAKE_WORK_T = Date.parse('2026-12-09T08:30:00Z')
+// 固定在北京 10:45：零工窗口内、外卖空档（2026-12-12 加了 14:00–17:00 下午外卖段，
+// 原先固定的 16:30 落到外卖段里了，零工分支自然不触发——测试时间跟着新日程挪）
+const FAKE_WORK_T = Date.parse('2026-12-09T02:45:00Z')
 const realNowW = Date.now
 Date.now = () => FAKE_WORK_T
 const WORK_NOW = '你在：海鲜排档\n身体：没感到饿\n电动车：停在铁马修车铺（电还有 93%，在充电）'
@@ -110,6 +111,9 @@ await mkWork(callsOnShift, '你在：海鲜排档\n在做：在海鲜排档打�
 ok(!callsOnShift.some((c) => /world_do.*"work"/.test(c)), '正在班上：不再重复按上班')
 
 // ⑤ 店里有单先接（别转身去下一家）
+// 2026-12-15 修：四段制里 7:30–11:00 是早上块（只洗漱/早饭/不出门），10:45 会先被
+// 「早晨块人不在家，先回家」拦下——⑤ 要测的是午段有单先接，假时间挪到 11:20（午段 + 外卖窗口内）。
+Date.now = () => Date.parse('2026-12-09T03:20:00Z')
 const callsOrd = []
 const FIND_ORD = '你在：海鲜排档\n身体：没感到饿\n电动车：停在你身边（电 80%）\n外卖单：\n· 一份炒花甲 order-2825，送到银杏里，19:00 前送到给 31 贝'
 await makeAutoJob({

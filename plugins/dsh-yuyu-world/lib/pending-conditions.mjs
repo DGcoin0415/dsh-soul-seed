@@ -1,6 +1,7 @@
 // 等条件的命令（2026-12-07 从 index.js 拆出）
 import fs from 'node:fs'
 import path from 'node:path'
+import { baitAndChumStock } from './bait-stock.mjs'
 
 export function createPendingConditions({ stateFile, max = 5, ttl = 10 * 60_000, log, silent, readWake, saveWake, enqueueWorldCall, noteTrace }) {
   let pending = []
@@ -60,9 +61,9 @@ function bikeMismatch(nowText) {
   return { here: h, bike: b }
 }
 function baitLeftNum(text) {
-  const nums = [...String(text || '').matchAll(/cast-bait-[a-z-]+[^\n]*?还剩\s*(\d+)/g)].map((m) => Number(m[1]))
-  if (!nums.length) return null
-  return nums.reduce((a, b) => a + b, 0)
+  const stock = baitAndChumStock(text)
+  if (!stock.hasBaitList) return null
+  return stock.bait
 }
 function eatPortionBlock(nowText, id) {
   const t = String(nowText || '')

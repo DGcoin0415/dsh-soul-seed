@@ -6,6 +6,8 @@
  * 执行后标记 doing（冷却内不重复），避免一轮一轮地猛发命令。
  */
 import { silent } from './silent.mjs'
+import { isShut } from './closed-shop.mjs'
+import { BAT } from '../../../im/shared/lib/thresholds.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -59,7 +61,9 @@ export function pickOpenEatingPlace(findText, opts = {}) {
     try { if (hours && typeof hours.isOpen === 'function') h = hours.isOpen(id, nowMin) } catch {}
     if (h === false) return 'closed'
     if (h === true) return 'open'
-    if (!/到的时候[^。；;]*关着门|到了[^。；;]*关着门/.test(l) && /暂停营业|关着门|还没开门|已打烊/.test(l)) return 'closed'
+    // 2026-12-16（改动单 1-3）：和三处走同一个判据（lib/closed-shop.mjs），
+    // 原来这里少认「已关门/休息」，跟 bike-fetch / transport-pick 不是一套。
+    if (isShut(l)) return 'closed'
     if (/24 小时|全天/.test(l)) return 'open'
     // 2026-12-09 修：行尾「营业到 10:30」原来一律当开着——14 点也把包子铺当候选，
     // 结果挑了家早关门的。现在拿营业时间和现在比。
@@ -92,7 +96,7 @@ export function pickTransport(place, urgent = 1, wallet = null, ebikePct = null)
   const poor = Number.isFinite(wallet) && wallet < 100
   const ebike = by('ebike')
   // 1. 有电的电动车先骑（不到两成电就别骑）
-  if (ebike && (!Number.isFinite(ebikePct) || ebikePct >= 20)) return ebike
+  if (ebike && (!Number.isFinite(ebikePct) || ebikePct >= BAT.MIN_RIDE)) return ebike
   // 2. 没车：近就走路（急的时候只认特别近的）
   const walk = by('walk')
   if (walk && walk.minutes <= (urgent >= 2 ? 10 : 20)) return walk

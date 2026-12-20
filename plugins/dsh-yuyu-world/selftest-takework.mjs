@@ -39,7 +39,7 @@ const aj = makeAutoJob({
   saveWake: (w) => { saved = JSON.parse(JSON.stringify(w)) },
   autoSellStep: async () => null, autoScrapStep: async () => null, funStep: async () => null,
   harvestChargePoints: () => {}, bootLog: () => {}, pickOrderSpot: () => ({ place: '', skipped: 'out-of-window' }),
-  yuyuDir: TMP, nowMinOverride: 20 * 60 + 30,
+  yuyuDir: TMP, nowMinOverride: 20 * 60 + 30, todayOverride: D,
 })
 
 await aj.autoJobCycle({ log: (m) => logs.push(m) })

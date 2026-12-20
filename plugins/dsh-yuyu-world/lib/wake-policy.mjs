@@ -7,6 +7,13 @@
  * ③ 额度到顶降级：不叫醒，但事件留着，攒一条「积压」提示，下次唤醒带出来。
  */
 
+/** 2-3（12-16 改动单）：news 队列的两条线收到这里一份，别各处写数字。
+ *  NEWS_MAX：队列最多留多少条（index.js 的入库裁剪用它）；
+ *  NEWS_BACKLOG：积压到多少条就提示「额度用完、攒着」（wake-tick 用它判）。
+ */
+export const NEWS_MAX = 60
+export const NEWS_BACKLOG = 30
+
 /** 32 位 FNV-1a。 */
 export function fnv1a(text) {
   let hash = 0x811c9dc5

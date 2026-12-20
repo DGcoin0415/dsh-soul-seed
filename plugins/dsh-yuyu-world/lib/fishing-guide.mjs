@@ -13,6 +13,8 @@
  *   ③ 一种饵用完就换另一种，别死磕同一个 id（以前补甩写死一份饵，用完只会报「需要买」）。
  */
 
+import { stockOf } from './bait-stock.mjs'
+
 /** 一竿最多等 5 分钟（说明书）。 */
 export const CAST_WAIT_MIN = 5
 
@@ -40,16 +42,11 @@ export function castWaiting(nowText) {
  * @returns {Array<{id:string,left:number}>} 按剩余份数从多到少
  */
 export function baitsOf(text) {
-  const t = String(text || '')
-  const out = []
-  const re = /cast-(bait-[a-z0-9-]+)[^\n]{0,24}?剩\s*(\d+)\s*份/g
-  let m
-  while ((m = re.exec(t)) !== null) {
-    const id = `cast-${m[1]}`
-    const left = Number(m[2])
-    if (!out.some((x) => x.id === id)) out.push({ id, left })
-  }
-  return out.sort((a, b) => b.left - a.left)
+  // 2026-12-15 修：饵数口径并到 lib/bait-stock.mjs（原来只认「还剩 N」，没拆封的整盒算 0）
+  return stockOf(text)
+    .filter((x) => x.id.startsWith('cast-bait-'))
+    .map((x) => ({ id: x.id, left: x.count }))
+    .sort((a, b) => b.left - a.left)
 }
 
 /**

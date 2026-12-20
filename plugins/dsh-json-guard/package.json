@@ -1,0 +1,34 @@
+{
+  "name": "dsh-json-guard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "会话事件写入兜底：payload 不是无损 JSON 时先归一化再写，不让整轮报错。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "selftest.mjs",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "JSON Guard",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-json-guard",
+    "deepseek-harness"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

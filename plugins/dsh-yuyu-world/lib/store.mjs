@@ -55,7 +55,9 @@ export function makeStore({ CONFIG_FILE, STATE_FILE, LOG_DIR, DEFAULT_AUTO_RECAS
     return {
       enabled: src.enabled === undefined ? DEFAULT_AUTO_RECAST.enabled : Boolean(src.enabled),
       baitId: baitId || DEFAULT_AUTO_RECAST.baitId,
-      minGapMs: num(src.minGapMs, DEFAULT_AUTO_RECAST.minGapMs, 0),
+    minGapMs: num(src.minGapMs, DEFAULT_AUTO_RECAST.minGapMs, 0),
+    // 2026-12-17 master 定：收竿后延后多久再甩下一竿（0 = 不延；wake-tick 传 20000）
+    delayAfterReelMs: num(src.delayAfterReelMs, 0, 0),
       // 小数或 0 一律抬到至少 1 竿；乱值（NaN/负）回落默认 40
       maxCastsPerHour: Number.isFinite(rawMax) && rawMax > -1
         ? Math.max(1, Math.floor(rawMax))

@@ -895,6 +895,35 @@ export function apply(ctx) {
   // 改插件源码后自动跑一遍 check-done（这功能以前做过没），结果塞回会话，不等谁提醒。
   // 注意：DSH 只有 tool/call 事件（事后），没有执行前拦截，所以是「改完立刻提示」，
   // 不假装能在写之前拦住。
+  // 2026-12-18 master 定：不是「只查一次」，是「一次查完」——
+  // 同一会话里连续改的多个插件文件先攒着，停手 2 秒后一起查（每个文件各查一遍、全部词命中），
+  // 结果并成一条注入；同一个文件隔多久再改都照查，只是同批里的重复 path 合并。
+  const _doneBatches = new Map()
+  const _injectDone = (session, text) => {
+    const msg = {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'tracks-check-done', form: 'notice', summary: text.slice(0, 120) },
+    }
+    try {
+      // 2026-12-12：新版 Session 上没有 inject/followup/status，这些在 Agent 上
+      // （agent.followup = 下一轮，agent.inject = 下一步，不唤醒）。先找 Agent，再留旧 API 兜底。
+      let agent = null
+      try {
+        if (session && session.agent && typeof session.agent === 'object') agent = session.agent
+        if (!agent && typeof ctx.get === 'function') {
+          const agents = ctx.get('agents')
+          if (agents && typeof agents.get === 'function') agent = agents.get(String(session?.id || ''))
+        }
+      } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
+      if (agent && agent.status === 'idle' && typeof agent.followup === 'function') agent.followup(msg)
+      else if (agent && typeof agent.inject === 'function') agent.inject(msg)
+      else if (typeof session?.inject === 'function') session.inject(msg)
+      else if (typeof session?.followup === 'function') session.followup(msg)
+      else throw new Error('找不到可投递的 agent（agent.inject 与 session.inject 都不可用）')
+    } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
+  }
   try {
     ctx.on('session/event', (session, event) => {
       try {
@@ -911,30 +940,39 @@ export function apply(ctx) {
         if (!pluginName) return
         const script = path.join(workspaceDir(), 'check-done.mjs')
         if (!fs.existsSync(script)) return
-        const query = [pluginName.replace(/^dsh-/, ''), path.basename(filePath).replace(/\.[^.]+$/, '')]
-          .filter(Boolean).join(' ')
-        execFile(
-          process.execPath,
-          [script, query],
-          { cwd: workspaceDir(), timeout: 20000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
-          (err, stdout) => {
-            try {
-              const out = String(stdout || '').trim()
-              if (!out || /没查到/.test(out)) return
-              const text = `[轨道·先查做过没] 刚改了 ${pluginName}/${path.basename(filePath)}，自动查了一遍「以前做过没」：\n\n${out.slice(0, 1400)}\n\n命中的话：该补的补、该改的改，别重做。`
-              const msg = {
-                id: randomUUID(),
-                role: 'user',
-                content: [{ type: 'text', text }],
-                source: { kind: 'tracks-check-done', form: 'notice', summary: text.slice(0, 120) },
-              }
-              try {
-                if (session?.status === 'idle') session.followup(msg)
-                else session.inject(msg)
-              } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
-            } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
-          },
-        )
+        const sid = String(session?.id || 'x')
+        let b = _doneBatches.get(sid)
+        if (!b) { b = { timer: null, files: new Map() }; _doneBatches.set(sid, b) }
+        b.files.set(`${pluginName}/${path.basename(filePath)}`, { pluginName, filePath })
+        if (b.timer) clearTimeout(b.timer)
+        b.timer = setTimeout(() => {
+          _doneBatches.delete(sid)
+          const list = [...b.files.values()]
+          const blocks = new Array(list.length).fill('')
+          let pending = list.length
+          list.forEach((f, i) => {
+            const query = [f.pluginName.replace(/^dsh-/, ''), path.basename(f.filePath).replace(/\.[^.]+$/, '')]
+              .filter(Boolean).join(' ')
+            execFile(
+              process.execPath,
+              [script, query, `--exclude=${f.filePath}`],
+              { cwd: workspaceDir(), timeout: 20000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+              (err, stdout) => {
+                try {
+                  const out = String(stdout || '').trim()
+                  if (out && !/没查到/.test(out)) blocks[i] = `—— ${f.pluginName}/${path.basename(f.filePath)} ——\n${out.slice(0, 1400)}`
+                } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
+                pending -= 1
+                if (pending > 0) return
+                const body = blocks.filter(Boolean).join('\n\n')
+                if (!body) return
+                const names = list.map((f) => `${f.pluginName}/${path.basename(f.filePath)}`).join('、')
+                const text = `[轨道·先查做过没] 刚改了 ${names}，自动一次查完「以前做过没」：\n\n${body}\n\n命中的话：该补的补、该改的改，别重做。\n\n[轨道·扫同类] 刚改的是插件代码：把这次的假设写成 A（如「停在家楼下但没看是不是在充电」）/B（如「在充电」），跑 node "${path.join(workspaceDir(), 'scan-assume.mjs')}" "<A>" "<B>"（默认扫 ~/.dsh/plugins 全部插件）——输出里 [缺闸] 的地方就是同一个假设还在别处的；一条条过完再报完成，别只修眼前那一处。\n\n[轨道·改完四样] 报完成前过一遍：①改的代码/插件位置 ②规则里对应那条要不要同步 ③selftest 加不加用例 ④causes.mjs 补一条因果边——缺哪样补哪样，别只改代码就报好了。`
+                _injectDone(session, text)
+              },
+            )
+          })
+        }, 2000)
       } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
     })
   } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-tracks/index.js", e) }
@@ -966,6 +1004,7 @@ export function apply(ctx) {
           required: ['action']
         },
         output: {
+          schema: { type: 'object', additionalProperties: true },
           render: (_a, value) => [{ type: 'text', text: shortText(value) }]
         },
         async execute(args) {

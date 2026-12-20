@@ -21,7 +21,8 @@ t('60 秒内换目的地被拒', () => {
   const r = checkAndMarkGo('home', T0 + 10_000)
   assert.equal(r.ok, false)
   assert.ok(r.leftMs > 0)
-  assert.match(r.message, /不换目的地/)
+  // 2026-12-12 起拒换文案改成「刚定了目的地，先别来回改…（防来回改道）」；口径没变，旧正则过期。
+  assert.match(r.message, /先别来回改/)
 })
 t('拒了之后目的地不变', () => {
   resetGoLock(); checkAndMarkGo('canteen', T0); checkAndMarkGo('home', T0 + 1000)

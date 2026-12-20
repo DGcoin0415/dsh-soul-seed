@@ -14,8 +14,15 @@ import path from 'node:path'
 export const ACCURACY_FILE = 'trim-accuracy.jsonl'
 const MAX_LINES = 1000
 const CALIB_SAMPLES = 6
-const FACTOR_MIN = 0.2
-const FACTOR_MAX = 5
+// 2026-12-13 master 定（按精确裁剪的实测结果修）：校准样本先过「物理带」——
+// 只认这一刀裁剪自己能解释的省幅。实测 12-13 凌晨：一条 1537 字的工具结果估省 0.3 点、
+// settle 却记成 8.2 点，多出来的是入口压缩/系统提示副本/平台压缩混进来的；
+// 这种样本会把 factor 抬到上限 5，反过来让强制压的 needChars 少算、压不到位。
+// 倍数落在 [0.25, 4] 之外的样本直接丢掉，不算校准。
+const CALIB_TRUST_MIN = 0.25
+const CALIB_TRUST_MAX = 4
+const FACTOR_MIN = 0.5
+const FACTOR_MAX = 3
 
 function round1(v) {
   const n = Number(v)
@@ -127,11 +134,15 @@ export function calibration(dir, session = '') {
   if (!session) use = settles
   const lastN = use.slice(-CALIB_SAMPLES)
   const factors = []
+  let dirty = 0
   for (const r of lastN) {
     const est = Number(r.savedPctRaw)
     const act = Number(r.savedPctActual)
     if (!(est > 0.3) || !(act > 0.3)) continue
-    factors.push(act / est)
+    const ratio = act / est
+    // 2026-12-13 master 定：倍数超过物理带 → 说明省的不全是这一刀裁的，丢掉当噪声
+    if (ratio < CALIB_TRUST_MIN || ratio > CALIB_TRUST_MAX) { dirty += 1; continue }
+    factors.push(ratio)
   }
   let factor = 1
   if (factors.length >= 2) {

@@ -21,11 +21,12 @@ export const YUYU_PARAMETERS = {
   properties: {
     action: {
       type: 'string',
-      enum: ['now', 'history', 'find', 'profile', 'go', 'do', 'say', 'friends', 'feed', 'update', 'guide', 'journal', 'raw'],
+      enum: ['now', 'history', 'find', 'profile', 'go', 'do', 'say', 'friends', 'feed', 'update', 'guide', 'journal', 'raw', 'owner', 'claim'],
       description:
         'now 看当前状态（在哪/在做什么）；history 看历史动态；find 找地方；profile 看自己资料；' +
         'go 去某地；do 做事；say 说话；friends 看朋友；feed 喂食；update 更新状态；guide 看玩法说明；' +
         'journal 出某一天的行程复盘（args 可填 {date:"昨天"|"前天"|"MM-DD", save:true}，写了 shared/今日行程.md）；' +
+        'owner 看谁占着游戏（锁在哪个会话、代码是否落后）；claim 把这个会话设为操作者（master 说「接手」时才用）；' +
         'raw 直接指定 MCP 工具名（配合 tool 参数）。',
     },
     args: {

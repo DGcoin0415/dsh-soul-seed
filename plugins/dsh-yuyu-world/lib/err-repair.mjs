@@ -24,28 +24,12 @@ export function parseUnknownCandidates(msg) {
 }
 
 /**
- * 2026-12-11 master 定（治「修到别处去」）：候选只是「名字有点像」，不能拿第一个就用。
- * 只有跟原 id 真的像（一方包含另一方、或前缀重合 ≥4 位）才认；不像就返回 ''，让人去问。
+ * 2026-12-15 master 定（「不要用猜的」）：世界给候选只当线索，**一律不自动挑、不重发**。
+ * 候选要让人拿 world_find / world_now 核对，或直接问 master；这里永远返回 ''。
+ * 保留导出只为兼容调用方，别再加「像不像」的打分。
  */
 export function pickRepairCandidate(requested, cands) {
-  const req = String(requested || '').toLowerCase().replace(/[^a-z0-9-]/g, '')
-  if (!req || !Array.isArray(cands) || !cands.length) return ''
-  let best = ''
-  let bestScore = 0
-  for (const c of cands) {
-    const cand = String(c || '').toLowerCase().replace(/[^a-z0-9-]/g, '')
-    if (!cand) continue
-    let score = 0
-    if (cand === req) score = 99
-    else if (cand.includes(req) || req.includes(cand)) score = 50
-    else {
-      let i = 0
-      while (i < req.length && i < cand.length && req[i] === cand[i]) i++
-      score = i >= 4 ? i : 0
-    }
-    if (score > bestScore) { bestScore = score; best = c }
-  }
-  return bestScore > 0 ? best : ''
+  return ''
 }
 
 /** 世界说「已经都放在…了 / 已经是…了」= 这步本来就做完了，按成功收。 */

@@ -49,7 +49,14 @@ export async function pollYuyu({ cursor = '', envFiles = [] } = {}) {
     throw new Error(`连不上鱼的世界：${e?.message || e}`)
   }
   const text = await res.text().catch(() => '')
-  if (!res.ok) throw new Error(`鱼的世界 HTTP ${res.status}`)
+  if (!res.ok) {
+    // 2026-12-18：按状态分流——410 是通道下线（不可重试），401/403 是 key 失效，5xx 才是可重试
+    const err = new Error(res.status === 410 ? '鱼的世界通知通道已下线（HTTP 410 Gone）'
+      : res.status === 401 || res.status === 403 ? `鱼的世界 key 失效（HTTP ${res.status}）`
+      : `鱼的世界 HTTP ${res.status}`)
+    err.status = res.status
+    throw err
+  }
   let data
   try {
     data = JSON.parse(text)

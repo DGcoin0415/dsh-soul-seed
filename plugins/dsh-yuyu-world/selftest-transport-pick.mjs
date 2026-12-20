@@ -78,5 +78,9 @@ ok(planTransport('').by === '', '空串不炸')
 ok(WALK_MAX_MIN === 10, '走路上限 10 分钟（走路别排那么前）')
 ok(TOTAL_MAX_MIN === 60, '总时长上限 60 分钟')
 
+// ⑫ 2026-12-16（改动单 1-3）：同上，走的是同一份 isShut
+ok(parseRoutes('到食堂 步行 6 分钟；到了可能关着门').shut === false, '「到了可能关着门」不算现在关门')
+ok(parseRoutes('食堂 暂停营业 步行 6 分钟').shut === true, '「暂停营业」算现在关门')
+
 console.log(`\n${pass}/${pass + fail} 通过`)
 process.exit(fail ? 1 : 0)

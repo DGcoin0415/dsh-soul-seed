@@ -1,0 +1,4 @@
+# dsh-no-local-wait bundle patch
+- insert:
+    - id: no-local-wait
+      name: 'dsh-no-local-wait'

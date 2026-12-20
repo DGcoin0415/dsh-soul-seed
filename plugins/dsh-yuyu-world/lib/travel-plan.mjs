@@ -19,7 +19,9 @@
  */
 
 const DEFAULT_DEADLINE_MIN = 23 * 60 // 23:00 睡觉是硬点
-const BIKE_MIN_PCT = 20 // 不到两成不骑（2026-12-02 定）
+// 2026-12-13 master 定：阈值收口到 shared/lib/thresholds.mjs（原来和 travel-by.mjs 各定义一份）
+import { BAT } from '../../../im/shared/lib/thresholds.mjs'
+const BIKE_MIN_PCT = BAT.MIN_RIDE
 
 /** 「23:00」「23:00 结束」→ 当天第几分钟；解析不出返回 null。 */
 export function parseDeadlineMin(text) {
@@ -74,7 +76,15 @@ export function pickBestTravel({
   const list = (Array.isArray(options) ? options : []).filter(
     (o) => o && typeof o.by === 'string' && Number.isFinite(Number(o.minutes)),
   )
-  if (!list.length) return { by: null, minutes: 0, cost: 0, why: '没拿到走法', dropped }
+  // 2026-12-19 补（causes#40 travel-nolist-fetch，12-14 定）：选项列表为空时不许提前 return——
+  // 车停在别处、走过去 ≤10 分钟，就「先取车再骑」（needFetch），别让下面那段取车判定被跳过。
+  // 没车信息/车太远才回 by=null（不猜）。
+  if (!list.length) {
+    const leg = fetchLegMinutes == null ? NaN : Number(fetchLegMinutes)
+    if (!(bike && bike.here === false) || !String(bikeWhere || '').trim() || !Number.isFinite(leg) || leg > 10) {
+      return { by: null, minutes: 0, cost: 0, why: '没拿到走法', dropped }
+    }
+  }
 
   const bikeHere = bike.here === true
   const bikePct = Number.isFinite(bike.battery) ? Number(bike.battery) : null
@@ -164,10 +174,12 @@ export function pickBestTravel({
   }
   // 2026-12-06 master 定（交通优先级）：电动车 > 公交/地铁 > 走路 > 打车；
   // 很累、或者赶不及的时候，打车直接升到第二（排在电动车后面，公交走路都退一格）。
+  // 2026-12-20 master 定：累了/赶时间也不能把「不远的路」一律换成打车——
+  // 步行 ≤8 分钟就走路（排在电动车之后、打车之前）；>15 分钟才按原规则把打车升第二。
   const RANK = tired || urgent
     ? { ebike: 0, taxi: 1, bus: 2, subway: 2, walk: 3 }
     : { ebike: 0, bus: 1, subway: 1, walk: 2, taxi: 3 }
-  const rank = (o) => (RANK[o.by] == null ? 2 : RANK[o.by])
+  const rank = (o) => ((tired || urgent) && o.by === 'walk' && o.minutes <= 8 ? 0.5 : (RANK[o.by] == null ? 2 : RANK[o.by]))
   alive.sort((a, b) => rank(a) - rank(b) || a.minutes - b.minutes || a.cost - b.cost)
   const best = alive[0]
   return { ...best, why: best.why || `按优先级选：${best.by}，${best.minutes} 分钟、${best.cost} 贝${tired ? '（累了，打车升第二）' : urgent ? '（赶时间，打车升第二）' : ''}`, dropped }

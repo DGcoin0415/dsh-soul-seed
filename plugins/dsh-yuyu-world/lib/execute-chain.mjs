@@ -8,6 +8,7 @@
  */
 
 import { bikeIsHere } from './travel-by.mjs'
+import { BAT } from '../../../im/shared/lib/thresholds.mjs'
 
 /** 从 world_now 文本里取「你在」，取不到返回 ''。 */
 export function placeOf(text) {
@@ -122,7 +123,7 @@ export function outsideChainSteps({ nowText = '', target = '', errand = '' } = {
         args: { place: bike.where },
       })
     }
-  } else if (needBike && bike && bike.here && bike.battery != null && bike.battery < 20) {
+  } else if (needBike && bike && bike.here && bike.battery != null && bike.battery < BAT.MIN_RIDE) {
     // ② 车在身边但电量太低：先充电（充电点顺路/就近）
     steps.push({
       kind: 'low-battery',
@@ -194,7 +195,7 @@ export function withBikeBy({ args = {}, nowText = '', target = '' } = {}) {
   if (a.by) return a
   if (!target || target === 'home') return a
   const bike = bikeStateOf(nowText)
-  if (bike && bike.here && (bike.battery == null || bike.battery >= 10)) {
+  if (bike && bike.here && (bike.battery == null || bike.battery >= BAT.MIN_UNPLUG)) {
     a.by = 'ebike'
   }
   return a

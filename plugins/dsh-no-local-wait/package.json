@@ -1,0 +1,32 @@
+{
+  "name": "dsh-no-local-wait",
+  "version": "0.1.0",
+  "description": "拦本地硬等：命令里 Start-Sleep 超过 20 秒直接拒，改用定时/通知回来。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "category": "extension",
+    "displayName": "No Local Wait",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "guard",
+    "sleep"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -45,7 +45,7 @@
         # 其余原位换成一行指针（内容每轮重新拼，不用归档）。
         systemCopyPrune: true
         systemCopyKeep: 1
-        systemCopyPruneMax: 12    # 一次最多收 12 条；老会话攒了几百份时每轮收一批，几轮追平
+        systemCopyPruneMax: 40    # 一次最多收 40 条（2026-12-13 调 12→40，甩掉旧副本更快）；老会话攒了几百份时每轮收一批，几轮追平
         # 压不动时的重试（2026-12-04 master 定）：压完没落回起裁线，最多再重试 3 次；
         # 还压不动就停手（每压一次都动前缀、缓存全废，不能每轮都压），
         # 等占用再涨 10 个点再给一轮，免得一路涨到超窗。
@@ -104,7 +104,7 @@
         # 一个真人轮里工具链太长（只有 1 个真人轮的长任务）时，按「工具批次」归档：
         # 当前轮里跑完的工具调用 ≥ toolBatchMinCalls 次，或工具输出累计 ≥ toolBatchMinChars 字，
         # 就把较老的那段（assistant tool-call + tool 结果成对）归档，保留最近 toolBatchKeep 对。
-        enableToolBatchArchive: false   # 工具批次归档总开关（2026-12-02 关掉：工具结果压缩交给 CCI，避免两边抢同一批内容；enableTrim 留作 70% 兜底）
+        enableToolBatchArchive: true   # 工具批次归档总开关（2026-12-02 关掉：工具结果压缩交给 CCI，避免两边抢同一批内容；enableTrim 留作 70% 兜底）
         toolBatchMinCalls: 8           # 跑完的工具调用够几次就动手
         toolBatchMinChars: 30000       # 或工具输出累计够多少字也动手；0 = 只按次数
         toolBatchKeep: 3               # 最近几对「tool-call + 结果」完整保留
@@ -121,11 +121,16 @@
         foldKeepOldestPct: 25        # 折完只留最新 25% 正文，旧边折掉 75%
         foldTargetPct: 25            # 一次折到 25% 以下就停（foldKeepOldestPct 的兼容别名）
         keepRecentRounds: 8          # 永远保留最近 8 轮 + 最后一条 user
-        foldMaxRounds: 8             # 一次最多折 8 轮
+        foldMaxRounds: 24            # 一次最多折 24 轮（2026-12-13 调 8→24：会话一路涨到 1M 时 8 轮不够，得一次折到底）
         foldMaxSentences: 8          # 每轮最多留 8 句关键句
         foldCardMaxChars: 600        # 折叠卡片正文上限
         foldAbsolutePct: 70          # 平台压不动的绝对线（2026-12-06 master 定：平台 compact 在我们这套里从没发生过，
-        allowModelSummary: false     # 默认 false：全程本地、不调模型、不联网、不花钱
+        allowModelSummary: true      # 2026-12-13 master 定：折叠前用本机 ollama 写摘要（不联网、不花钱），连不上退回规则卡片
+        allowCloudSummaryFallback: true   # 2026-12-14 master 定：本机摘要失败就走云端免费摘要通道（xing4.1-preview）
+        cloudSummaryModel: 'xing4.1-preview'
+        cloudSummaryTimeoutMs: 60000
+        localSummaryModel: 'qwen2.5:3b'   # 本机模型名
+        localSummaryTimeoutMs: 25000      # 3b 在 4G 显存上慢，给足时间
 
         # ---------------- 测量（lib/meter.mjs） ----------------
         windowTokens: 1048576     # 窗口 token；会话里有 request/context 时优先用会话的

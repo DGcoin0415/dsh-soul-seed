@@ -7,6 +7,8 @@
  *
  * 纯函数，sim-suite 直接测。
  */
+import { BAT } from '../../../im/shared/lib/thresholds.mjs'
+
 export function nextStep({ reason = '', nowText = '' } = {}) {
   const r = String(reason || '')
   const t = String(nowText || '')
@@ -37,7 +39,7 @@ export function nextStep({ reason = '', nowText = '' } = {}) {
   }
   // 4) 车不在身边 / 没电
   if (/电动车不在身边/.test(r)) return { kind: 'fetch-bike', text: '先回家/去停车点把车骑上，再回来接单' }
-  if (/(电动车|车).{0,10}(没电|电量|不到两成|只剩)/.test(r) || (Number.isFinite(battery) && battery < 20)) {
+  if (/(电动车|车).{0,10}(没电|电量|不到两成|只剩)/.test(r) || (Number.isFinite(battery) && battery < BAT.CHARGE_NUDGE)) {
     return { kind: 'charge', text: '就近找车行/修车铺充电，等两成以上再跑远的' }
   }
   // 5) 菜园

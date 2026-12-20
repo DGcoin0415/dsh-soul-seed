@@ -1,12 +1,12 @@
-﻿// 2026-12-10 master 定：股票行情/快讯/因果从外部脚本搬进插件，接到鱼世界身上。
-// 行情接口照旧走 api.yuyuworld.app（每个 IP 每分钟 60 次）；周末不开盘直接跳过。
+// 2026-12-10 master 定：股票行情/快讯/因果从外部脚本搬进插件，接到鱼世界身上。
+// 行情接口照旧走 api.yuyuworld.com（每个 IP 每分钟 60 次）；周末不开盘直接跳过。
 // 用法（由 index.js 的例行步骤调用）：
 //   { "market": "open" }  → 抓行情 + 快讯，存 state/market-<日期>.csv / news-<日期>.csv
 //   { "market": "close" } → 同上，再给快讯对因果（state/stock-causals-<日期>.csv）+ 开盘→收盘变动表
 import fs from 'node:fs'
 import path from 'node:path'
 
-const API = 'https://api.yuyuworld.app/v1/public/market'
+const API = 'https://api.yuyuworld.com/v1/public/market'
 
 // 快讯判定：按词给个方向。澄清/否认/没定→偏空（砸盘），签约/中标/涨价→偏多。
 const BEAR_WORDS = ['澄清', '尚未确定', '未确定', '否认', '框架协议', '辟谣', '没有实质', '暂不', '低于预期', '下滑', '亏损', '处罚', '投诉', '延期', '补偿']

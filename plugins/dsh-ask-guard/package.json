@@ -1,0 +1,16 @@
+{
+  "name": "dsh-ask-guard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "按问句类型（方案/根因/事实）每轮注入一条对应的硬要求，句子从会话里读，不靠规则页",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/"
+  ]
+}

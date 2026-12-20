@@ -1,6 +1,20 @@
 // 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
 // 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
-import { silent } from '../../_shared/silent.mjs'
+// 客户端 bundle 是当普通脚本加载的（没有 module 标识），不能出现 import/export，
+// 否则渲染器直接 SyntaxError: Cannot use import statement outside a module。
+// 这里按 _shared/silent.mjs 的同款实现内联一份（同一条 60 秒内只打一次）。
+const __silentSeen = new Map()
+function silent(file, err) {
+  try {
+    const msg = String((err && (err.message || err.stack)) || err || '').slice(0, 200)
+    const key = file + '|' + msg
+    const now = Date.now()
+    const prev = __silentSeen.get(key) || 0
+    if (now - prev < 60000) return
+    __silentSeen.set(key, now)
+    console.error('[silent] ' + file + ' :: ' + msg)
+  } catch {}
+}
 
 /**
  * dsh-slim-context — 客户端滑条（conversation.composer.dock）

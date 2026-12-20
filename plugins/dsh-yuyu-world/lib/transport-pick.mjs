@@ -15,6 +15,8 @@
  */
 
 /** 走路上限（分钟）：2026-12-11 master 定「走路优先级不要排那么前」——只认 10 分钟内的短腿。 */
+import { isShut } from './closed-shop.mjs'
+
 export const WALK_MAX_MIN = 10
 /** 总时长上限（分钟）：超过就打车。 */
 export const TOTAL_MAX_MIN = 60
@@ -42,7 +44,8 @@ export function parseRoutes(findText, place = '') {
     subwayCost: num(/地铁\s*\d+\s*分钟\s*(\d+)\s*贝/),
     taxiMin: num(/打车\s*(\d+)\s*分钟/),
     taxiCost: num(/打车\s*\d+\s*分钟\s*(\d+)\s*贝/),
-    shut: !/到的时候[^。；;]*关着门|到了[^。；;]*关着门/.test(line) && /关着门|已关门|休息/.test(line),
+    // 2026-12-16（改动单 1-3）：判据收进 lib/closed-shop.mjs 一份。
+    shut: isShut(line),
   }
 }
 
@@ -68,7 +71,7 @@ export function pickTransport(routes = {}) {
   }
 
   if (walkMin == null && busMin == null && subwayMin == null && taxiMin == null) {
-    return { by: '', why: '看不出有哪几种走法，先按走路', minutes: null }
+    return { by: '', why: '看不出有哪几种走法，不默认走路', minutes: null }
   }
 
   // 最快的那条有多快（判断「整体超过一小时」）

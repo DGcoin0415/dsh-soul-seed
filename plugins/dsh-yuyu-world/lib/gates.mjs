@@ -1,3 +1,4 @@
+import { remind, PRI } from './remind.mjs'
 // 限速 + 格式错停手（2026-12-07 从 index.js 拆出）
 export function createGates({ log, silent, truncate, readWake, saveWake }) {
   const state = { rateUntil: 0, rateText: '' }
@@ -39,7 +40,7 @@ function noteFormatStop(tool, args, detail) {
     const w = readWake()
     w.news = Array.isArray(w.news) ? w.news : []
     const hint = '命令格式/规则不对：先查世界说明书对应那节，或问身边的人怎么弄，别原样重发'
-    if (!w.news.some((n) => String(n).includes('命令格式/规则不对'))) w.news.push(hint)
+    remind(w, { kind: 'gate', pri: PRI.HIGH, key: 'gate-format', text: hint, cooldownMs: 5 * 60 * 1000 })
     saveWake(w)
   } catch (e) { silent('index.js', e) }
 }

@@ -9,41 +9,50 @@
 const HOME_RE = /你在：(家(?![·\w])|银杏里)/
 const FAR_PLACES = /海边|码头|菜园|山上|水库|江边|河边|北堤|湾仔/
 import { loadPlaceIds } from './place-ids.mjs'
-import { bikeIsHere } from './travel-by.mjs'
+import { bikeIsHere, chargeState } from './travel-by.mjs'
 import { inDeliveryWindow } from './delivery-window.mjs'
+import { baitAndChumStock } from './bait-stock.mjs'
 
 export function guardCall(toolName, args, ctx = {}) {
-  const { now = Date.now(), lastNowText = '', lastNowAt = 0, lastCastAt = 0 } = ctx
+  const { now = Date.now(), lastNowText = '', lastNowAt = 0, lastCastAt = 0, lastGoAt = 0, lastChumAt = 0 } = ctx
   const bj = new Date(now + 8 * 3600e3)
   const hour = bj.getUTCHours()
   const min = hour * 60 + bj.getUTCMinutes()
   const late = hour >= 22 || hour < 6
   const evening = min >= 21 * 60 + 30 && min < 22 * 60 // 21:30–22:00 收工时段
   const text = String(lastNowText || '')
-  const atHome = HOME_RE.test(text)
+  // 2026-12-12 master 定（治「人都到店里了还说他在家换衣」）：状态超过 15 分钟没刷新，
+  // 位置/穿衣判断一律不认——不拿旧快照拦人，也不拿它作理由。
+  const snapFresh = now - Number(lastNowAt || 0) < 5 * 60_000
+  const atHome = snapFresh && HOME_RE.test(text)
   const body = ((text.match(/身体：([^\n]+)/) || [])[1] || '')
   const tired = /累|困/.test(body) && !/不累|不困|没感到累/.test(body)
   const sick = /生病|起泡|头疼|发烧|不舒服|受伤/.test(body)
   const argsStr = JSON.stringify(args || {})
+  // 2026-12-16 master 定：手上有外卖单在送时，不拦地点和时间（21:30/22 点收工、电不够别跑远点都不拦送单）。
+  const carryingNow = /手上的外卖/.test(text)
 
   // 0) 21:30–22:00 收工时段：不接新单、不跑远点（2026-12-03 master 定）
   if (evening) {
     if (toolName === 'world_do' && /order-/.test(argsStr)) {
       return { blocked: true, message: '21:30 后不接新单了，收工回家' }
     }
-    if (toolName === 'world_go' && FAR_PLACES.test(argsStr)) {
+    if (toolName === 'world_go' && FAR_PLACES.test(argsStr) && !carryingNow) {
       return { blocked: true, message: '21:30 后别往远点跑，收工回家' }
     }
   }
   // 0.5) 2026-12-07 master 定（堵「饵没补够就下竿」）：下竿前先数手上饵+窝料，不够 20 竿先拦，
   //      先去渔具店补三种不同钓饵再钓——别钓两竿就断饵。
   if (toolName === 'world_do' && /^cast-/.test(String((args && args.id) || ''))) {
-    const baitNums = [...text.matchAll(/cast-bait-[a-z-]+[^\n]*?还剩\s*(\d+)/g)].map((m) => Number(m[1]))
-    const chumNums = [...text.matchAll(/chum-[a-z-]+[^\n]*?还剩\s*(\d+)/g)].map((m) => Number(m[1]))
-    const total = baitNums.reduce((a, b) => a + b, 0) + chumNums.reduce((a, b) => a + b, 0)
+    const stock = baitAndChumStock(text)
+    const total = stock.total
     const atTackle = /你在：潮信渔具/.test(text)
-    if (baitNums.length && total < 20 && !atTackle) {
+    if (stock.hasBaitList && total < 20 && !atTackle) {
       return { blocked: true, message: `手上饵+窝料只够 ${total} 竿，不够 20 竿：先去潮信渔具补三种不同钓饵再下竿` }
+    }
+    // 2026-12-17 master 定：只要走动过（离开钓位换了地方），回来钓鱼前必须先重新打窝再下竿。
+    if (lastGoAt && Number(lastGoAt) > Number(lastChumAt || 0)) {
+      return { blocked: true, message: '刚走动过：先重新打窝（world_do chum-窝料）再下竿' }
     }
   }
   // 0.6) 2026-12-07 master 定：竿刚甩下去（5 分钟内），先把这竿钓完再走——除非手上有外卖单。
@@ -58,10 +67,46 @@ export function guardCall(toolName, args, ctx = {}) {
       return { blocked: true, message: '手上有外卖单，别点 30–40 分钟的长饭：点 20 分钟能打包的烧烤或 5 分钟的汽水，先送单' }
     }
   }
+  // 0.9) 2026-12-12 master 定（出门做成轨道）：从家里出门、身上还是睡衣/居家服 → 先换出门那套，
+  //      别穿着睡衣上街（今天凌晨又犯一次）。
+  if (toolName === 'world_go' && atHome && !/家|银杏里/.test(argsStr)) {
+    const wearing = ((text.match(/穿着：([^\n]+)/) || [])[1] || '')
+    if (snapFresh && /睡衣|居家服/.test(wearing)) {
+      return {
+        blocked: true,
+        message: '身上还是睡衣/居家服，先换出门那套：world_update 填 outfit=wear-cotton-coat-black（或 wear-hoodie），换好再走'
+      }
+    }
+  }
+  // 0.8) 2026-12-12 master 定（任务衔接留痕）：上一件事刚结束（结束时刻起 10 秒内），
+  //      先别立刻派下一步——同一秒接上容易被当成打断，留 10 秒缓冲。
+  if (snapFresh && (toolName === 'world_go' || toolName === 'world_do')) {
+    const em = text.match(/（(\d{1,2}):(\d{2})\s*(?:结束|下班|到家|喝完|做好|吃完|完成|好|到)）/)
+    if (em) {
+      const bjN = new Date(now + 8 * 3600e3)
+      const curN = bjN.getUTCHours() * 60 + bjN.getUTCMinutes()
+      const endN = Number(em[1]) * 60 + Number(em[2])
+      const sinceEnd = (curN - endN) * 60 + bjN.getUTCSeconds()
+      if (sinceEnd >= 0 && sinceEnd < 10) {
+        const left = 10 - sinceEnd
+        return { blocked: true, message: `上一件刚做完，留 10 秒衔接再派下一步（还剩 ${left} 秒）` }
+      }
+    }
+  }
+
   // 1) 22 点后人在家：不出门、不接单、不干活
-  if (late && atHome) {
-    if (toolName === 'world_go' && !/家|银杏里/.test(argsStr)) {
-      return { blocked: true, message: '22 点后在家，别出门了；要出门先跟 master 说' }
+  // 2026-12-12 master 定：规则保留，但「他亲口说走」算例外——会话跑 node night-out.mjs 写
+  // wake.nightOutPass={at}，30 分钟内有效（他一晚说几次都能过），不按「一天一次」卡。
+  const pass = ctx.nightOutPass || {}
+  const today = bj.toISOString().slice(0, 10)
+  // 2026-12-12 master 定：不按分钟卡——他说走，这一晚都放行（次日自动失效）。
+  const nightOutOk = String(pass.date || '') === today
+  if (late && atHome && !nightOutOk && !carryingNow) {
+    const destLate = String((args && args.place) || '').trim()
+    // 2026-12-16 master 定：放开出门吃饭的拦截——22 点后在家也允许去吃饭的地方（23:04 去红汤记被这道闸硬拦）
+    const eatOutOk = /^(canteen|snack-street|hongtang-mlt|rongxia-rice|wanli|oldtown-noodles|street-coffee|yuhuo|seafood|milk-tea|zaochun-buns|beipo-buns|res-kitchen|shili-res)/.test(destLate)
+    if (toolName === 'world_go' && !/家|银杏里/.test(argsStr) && !eatOutOk) {
+      return { blocked: true, message: '22 点后在家，别出门了；master 说走就放行（这会儿他还没说）' }
     }
     if (toolName === 'world_do' && /order-|task-|work-|fish-|gather-/.test(argsStr)) {
       return { blocked: true, message: '22 点后在家，不接单不干活，今晚收工' }
@@ -73,12 +118,75 @@ export function guardCall(toolName, args, ctx = {}) {
   // 必须排在地点闸前面：人在路上时 world_now 不列附近地点，地点闸会先拦下再放行，轮不到这条。
   if (toolName === 'world_go') {
     const place = String((args && args.place) || '').trim()
-    const DELIVERY_SPOTS = /^(zaochun-buns|canteen|snack-street|hongtang-mlt|rongxia-rice|res-kitchen)/
+    const DELIVERY_SPOTS = /^(zaochun-buns|beipo-buns|canteen|snack-street|hongtang-mlt|rongxia-rice|wanli|oldtown-noodles|street-coffee|yuhuo|seafood|milk-tea)/
     const byWalk = String((args && args.by) || '') === 'walk'
     const mealWindow = inDeliveryWindow(min)
     const carMsg = carNotAround(text)
-    if (DELIVERY_SPOTS.test(place) && !byWalk && !/手上的外卖/.test(text) && carMsg && mealWindow) {
-      return { blocked: true, message: `去 ${place} 看外卖单前先取车：电动车${carMsg}——先 world_go 回家楼下骑车，真走路就在 by 里填 walk` }
+    // 2026-12-20 master 定（改口径）：「先取车」只拦**拿去送外卖**且（电 <20% 或电不够跑）的情况；
+    // 电够跑（≥20%）就放行，不再按「不到六成不能拔电」卡着（20% 以下是送外卖兜不住的最低线）。
+    const csH = chargeState(text)
+    const pctH = csH.pct
+    // 2026-12-20 master 纠：20% 是底线不是放行线——电要够这趟外卖才放行（21% 也不放）。
+    // 逐趟算：这趟往返 = 去店 + 回程，骑车耗电按 0.85%/分钟（今天回执实测：18:27 电 59% 骑 13 分钟到集西大棚剩 48%，
+    // 耗 11% ÷ 13 分钟 ≈ 0.85%/分钟；比 pick-work 的 0.63 保守，宁严勿松），
+    // 到店分钟数从 world_now 附近列表里该店的「步行 N 分钟」折算（骑车 ≈ 步行/4，最少 3 分钟）；
+    // 查不到就用 8 分钟单程兜底。再加 20% 保底（送完兜里还得剩点电回家/找充电点）。
+    const fmtNeed = (() => {
+      let oneWayMin = 8
+      try {
+        const esc = place.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const m = text.match(new RegExp(esc + '[^\\n]{0,40}?步行\\s*(\\d+)\\s*分钟'))
+        if (m) oneWayMin = Math.max(3, Math.round(Number(m[1]) / 4))
+      } catch {}
+      const roundTripPct = Math.round(oneWayMin * 2 * 0.85)
+      return { oneWayMin, roundTripPct, needPct: roundTripPct + 20 }
+    })()
+    const NEED_DELIVERY_PCT = fmtNeed.needPct
+    const lowForDelivery = pctH !== null && pctH < NEED_DELIVERY_PCT
+    if (DELIVERY_SPOTS.test(place) && !byWalk && !/手上的外卖/.test(text) && carMsg && mealWindow && (csH.broken || lowForDelivery)) {
+      const how = csH.broken
+        ? '车在家楼下在修——先走路/坐车办事（走路明写 by=walk）'
+        : pctH !== null
+          ? `电 ${pctH}% 不够送一趟外卖（单程约 ${fmtNeed.oneWayMin} 分钟，往返约耗 ${fmtNeed.roundTripPct}% + 20% 保底 = 要 ≥${NEED_DELIVERY_PCT}%）——先就近插电/上零工充电，走路办事（走路明写 by=walk）`
+          : '先 world_go 回家楼下骑车，真走路就在 by 里填 walk'
+      return { blocked: true, message: `去 ${place} 看外卖单前先取车：电动车${carMsg}——${how}` }
+    }
+  }
+  // 2026-12-15 master 定（别拿「去车行/去充电点」当取车借口）：车就停在家楼下、人也在家，
+  // 电 ≥60% 直接骑出门就完事——别发去 bike-shop 的 world_go（步行 36 分钟），
+  // 那是 12-15 走岔路的直接原因；电 <60% 车留着充，走路明写 by=walk。
+  if (toolName === 'world_go') {
+    const place = String((args && args.place) || '').trim()
+    const atHomeNow = /你在：(家(?![·\w])|家 ·|银杏里)/.test(text)
+    if (place === 'bike-shop' && atHomeNow) {
+      const cs = chargeState(text)
+      if (/停在家楼下/.test(cs.line)) {
+        const pctNow = cs.pct
+        // 2026-12-20 master 定：取车只按 20% 底线卡（送外卖）——电够（≥20%）就别拦取车/骑走；
+        // 不够 20% 才劝先充。
+        const NEED_GETBIKE_PCT = 30
+        if (pctNow === null || pctNow >= NEED_GETBIKE_PCT) {
+          return {
+            blocked: true,
+            message: `车就在家楼下，不用专程去车行：直接 world_go 目的地、by 填 ebike（电 ${pctNow !== null ? pctNow + '%' : '够'}，够跑一趟）`,
+          }
+        }
+        return {
+          blocked: true,
+          message: `车就在家楼下，不用去车行取车：电 ${cs.pct !== null ? cs.pct + '%' : '不够'}——不到 30% 不够跑一趟，先充；走路就明写 by=walk`,
+        }
+      }
+    }
+  }
+  // 2026-12-16 master 定（硬闸，不只靠日程文字）：电不到六成不去海边——先就近插电、就近打工，尽可能充满再跑远路。
+  // 14:57 鱼世界那边电 45% 还答「去海边」，master 说「根本没跟着规则来」。
+  if (toolName === 'world_go' && FAR_PLACES.test(argsStr) && !carryingNow) {
+    const csFar = chargeState(text)
+    if (csFar.pct !== null && csFar.pct < 60) {
+      return {
+        blocked: true,
+        message: `电 ${csFar.pct}% 不到六成，别跑远点（${String((args && args.place) || '')}）：先就近插电（充电点/车行），就近打工/办事，尽可能充满（到六成）再出门`,
+      }
     }
   }
   // 2.4) 人在屋里，跨区 world_go：不在这儿拦——由 mcp-call 先补一步 downstairs 再发（2026-12-08 master 定）。
@@ -140,20 +248,34 @@ export function guardCall(toolName, args, ctx = {}) {
   function carNotAround(worldText) {
     let staleCar = false
     if (Number(lastNowAt) > 0) {
-      staleCar = now - Number(lastNowAt) > 5 * 60_000
+      // 2026-12-20 master 定（有时效的当场看）：位置/车在哪/电量这类变得快，
+      // 快照超过 90 秒就不再拿来拦人——宁可放行让世界自己判，也不拿旧位置误拦。
+      staleCar = now - Number(lastNowAt) > 90_000
     } else {
       const mtG = String(worldText || '').match(/^\s*\d{2}-\d{2}\s*周.\s*(\d{1,2}):(\d{2})/)
       if (mtG) {
         const bjG = new Date(now + 8 * 3600e3)
         const agoG = bjG.getUTCHours() * 60 + bjG.getUTCMinutes() - (Number(mtG[1]) * 60 + Number(mtG[2]))
-        if (agoG > 5 && agoG < 24 * 60) staleCar = true
+        if (agoG > 1 && agoG < 24 * 60) staleCar = true
       }
     }
     const carLine = (String(worldText || '').match(/电动车：[^\n]*/) || [''])[0]
+    // 2026-12-20 修（master 抓）：人正骑着车、或者在路上时，车就在胯下——先放行。
+    // 原来拿上一条 world_now 的「停在 X（在充电）」判，骑车途中想改道会被拦成「车在充电不能拔电骑走」。
+    if (/电动车：[^\n]*正骑着|在去[^\n]*路上|准备出发/.test(String(worldText || ''))) return ''
+    // 快照过期就别判了（同上：时效性的当场看，不拿旧的拦人）
+    if (staleCar) return ''
     // 2026-12-07 修：人在家（客厅/楼下）都算「车就在脚边」——出去顺手就骑，不拦。
     // 10:19 人在银杏里楼下、车就在旁边，却因为 lastNowText 还停在上一条「家·客厅」被拦。
     const atHomeNow = /你在：(家(?![·\w])|家 ·|银杏里)/.test(String(worldText || ''))
-    if (atHomeNow) return ''
+    // 2026-12-15 修（扫同类，跟 travel-by 一个坑）：人在家不等于车能用——车在家楼下在充电、
+    // 电不到六成时才按「不在身边」算；电 ≥60% 直接拔电骑走（跟 travel-by 的 chargeState 同一口径）。
+    if (atHomeNow) {
+      const cs = chargeState(String(worldText || ''))
+      if (cs.broken) return carLine.replace('电动车：', '').slice(0, 16)
+      if (cs.charging && !cs.canRideCharging) return carLine.replace('电动车：', '').slice(0, 16)
+      return ''
+    }
     // 2026-12-08 修（全库统一）：车在不在身边用 bikeIsHere——车停在当前这家店就算在身边；
     // 原来只认「停在家/别/学校/公司」，车停店里也被当成没带。
     if (!staleCar && carLine && !bikeIsHere(String(worldText || ''))) {
@@ -164,9 +286,17 @@ export function guardCall(toolName, args, ctx = {}) {
   if (toolName === 'world_do' && /"id"\s*:\s*"order-/.test(argsStr)) {
     // 2026-12-08 master 定：车在家楼下（电够）可以正常接单，接完先回家取车再送；
     // 以前一律拦「没车别接」，结果漏单。只有车停在别处、拿不准时才算没车。
+    // 2026-12-15 修（扫同类）：车在家楼下**在充电**时不能算「电够」——接完也得回家等着充，
+    // 等于没车跑不了；一律拦下，等拔电再接。
     const carMsg = carNotAround(text)
     const carAtHome = /电动车[：:][^\n]*停在家楼下/.test(String(text || ''))
-    if (carMsg && !carAtHome) {
+    const carCharging = /电动车[：:][^\n]*在充电/.test(String(text || ''))
+    const cs0 = chargeState(String(text || ''))
+    // 2026-12-15 master 定：电 ≥60% 在充电不算「没车」——接了单拔电骑走就行（carNotAround 已经放行）。
+    if (carMsg && (!carAtHome || (carCharging && !cs0.canRideCharging))) {
+      if (carAtHome && carCharging) {
+        return { blocked: true, message: `电动车停在家楼下在充电（电 ${cs0.pct !== null ? cs0.pct + '%' : '不到六成'}，不到六成）——先就近上零工/走路办事（走路明写 by=walk），等电到六成拔电再接单` }
+      }
       return { blocked: true, message: '电动车不在身边（' + carMsg + '），先回家骑上车再接外卖' }
     }
   }

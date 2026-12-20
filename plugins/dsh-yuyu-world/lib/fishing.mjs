@@ -17,7 +17,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { recordSellSample } from './sell-sample.mjs'
 
-export const FISHING_KEYWORDS = ['钓鱼', '咬钩', '钓上来', '空竿', '收竿']
+export const FISHING_KEYWORDS = ['钓鱼', '咬钩', '钓上来', '空竿', '收竿', '上鱼', '钓到了']
 /** 这段回执/通知是不是钓鱼类 */
 export function isFishingText(text) {
   const t = String(text || '')

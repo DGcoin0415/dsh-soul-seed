@@ -52,10 +52,14 @@ export function makeWakeAgent({ readWake, saveWake, LOG_DIR }) {
   
   /** 子代理会话不能当唤醒对象：既不该叫醒它，也不该挑它当目标。 */
   function agentIsSubagent(agent) {
+    // 先看 origin（不碰 cordis 的注入守卫，正常情况下根本不报错）
     try {
-      if (agent && agent.parent !== undefined && agent.parent !== null) return true
       if (String(agent?.session?.header?.origin || '') === 'subagent') return true
     } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/wake-agent.mjs", e) }
+    // 再兜一层 parent：新版没 inject 时读 parent 会抛，单独吞掉、不写日志（不是错，是权限守卫）
+    try {
+      if (agent && agent.parent !== undefined && agent.parent !== null) return true
+    } catch { /* 没注入 agents 时读不了 parent，按 origin 判就够 */ }
     return false
   }
   
@@ -158,15 +162,14 @@ export function makeWakeAgent({ readWake, saveWake, LOG_DIR }) {
         if (a && !agentIsSubagent(a)) return a
       }
       const recent = pruneRecentAgents(wake?.recentAgents, now)
-      let bestId = ''
-      let bestAt = 0
-      for (const [id, at] of Object.entries(recent || {})) {
-        const ts = Number(at)
-        if (!Number.isFinite(ts) || now - ts > WAKE_TARGET_TTL_MS) continue
-        if (ts > bestAt) { bestAt = ts; bestId = id }
-      }
-      if (bestId) {
-        const a = lookupAgent(agents, bestId)
+      // 2026-12-17 修：以前只取 recent 里最新的那个 id，它要是不在了就直接 null（owner 空转）。
+      // 现在按时间从新到旧逐个试，找到第一个还活着的普通会话为止。
+      const ordered = Object.entries(recent || {})
+        .map(([id, at]) => ({ id, ts: Number(at) }))
+        .filter((x) => Number.isFinite(x.ts) && now - x.ts <= WAKE_TARGET_TTL_MS)
+        .sort((a, b) => b.ts - a.ts)
+      for (const { id } of ordered) {
+        const a = lookupAgent(agents, id)
         if (a && !agentIsSubagent(a)) return a
       }
     } catch { /* 挑不出来就不叫 */ }
@@ -191,10 +194,10 @@ export function makeWakeAgent({ readWake, saveWake, LOG_DIR }) {
       if (owner && owner.sessionId) {
         const agent = lookupAgent(agents, owner.sessionId)
         if (agent && !agentIsSubagent(agent)) return { agent, source: 'owner', reason: '' }
-        // 2026-12-10 修：owner 会话不在了 → 回落到最近活跃的普通会话叫一次（锁不换，还是 owner 的）；
-        // 找不到才不叫。以前直接 return null，消息只能攒着、空转。
+        // 2026-12-20 master 定（治 owner-offline 消息只能攒着）：owner 会话不在了就回落到最近活跃的普通会话
+        // 叫一次，只回落唤醒目标、不改 owner.json（锁还在原来的会话上）。
         const fb = pickActiveFallback(agents, wake, now)
-        if (fb) return { agent: fb, source: 'owner-offline-fallback', reason: 'owner-offline' }
+        if (fb) return { agent: fb, source: 'owner-fallback', reason: 'owner-offline' }
         return { agent: null, source: '', reason: 'owner-offline' }
       }
     } catch { /* 锁文件坏了就按下面老逻辑 */ }
@@ -281,6 +284,7 @@ export function makeWakeAgent({ readWake, saveWake, LOG_DIR }) {
     touchRecentAgents,
     noteWakeTarget,
     pickWakeTarget,
+    pickActiveFallback,
     resolveWakeAgent,
     appendWakeLog,
     bootLog,

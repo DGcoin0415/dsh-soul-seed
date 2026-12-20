@@ -72,6 +72,19 @@ export function makeWakeApi({ readKey, KEY_FILES, API_BASE, WAKE_TIMEOUT, McpHtt
   /** 拼唤醒内容：到点说那句话，有通知就念通知，都没有就是闲着了。 */
   // 通知到手就附一句「接下来该干什么」（2026-12-03 master 定：动作提示靠代码生成，不写进规则）
   
+  // 2026-12-12 master 定（光写规则不执行=没有）：每轮注入直接带「现状是几点拉的」，
+  // 过期就明说别用——不靠会话记得去拉。
+  function stateAgeLine(nowText, nowTime) {
+    const m = String(nowText || '').match(/(\d{1,2}):(\d{2})/)
+    const curMin = hmMinutes(nowTime)
+    if (!m || curMin == null) return ''
+    const snapMin = Number(m[1]) * 60 + Number(m[2])
+    let age = curMin - snapMin
+    if (age < 0) age += 1440
+    if (age <= 2) return `\n现状（${m[0]} 拉的）：是最新的，位置/电量直接用`
+    return `\n现状是 ${m[0]} 拉的，已经过 ${Math.round(age)} 分钟——位置/电量/在做/店开没开这类别用这份，先拉一次 world_now`
+  }
+
   function composeWakeText({ news = [], idleMinutes = NaN, atDue = null, nowTime = '', nowText = '', onShown = null, newsSeen = null } = {}) {
     // 2026-12-06 master 定：这是插件自动提醒，不是他问话——他若有没答的问题，先答他，别拿这条当问句回。
     const TAIL = '\n（这条是插件自动提醒，不是 master 的问话；他若有还没答的问题，先回答他，再处理这条）'
@@ -110,7 +123,7 @@ export function makeWakeApi({ readKey, KEY_FILES, API_BASE, WAKE_TIMEOUT, McpHtt
       // 2026-12-11 master 定（出门进门都要看车）：带上车停在哪、几成电，别拿旧快照当现状。
       const bikeM = String(nowText || '').match(/电动车：停在([^（(\n]+)[（(]([^)）\n]+)[)）]/)
       const bikeLine = bikeM ? `\n车：停在${bikeM[1].trim()}（${bikeM[2]}）` : ''
-      return `【鱼的世界】\n${body}${rest > 0 ? `\n…还有 ${rest} 条` : ''}${hint ? `\n${hint}` : ''}（详情 world_now）${bikeLine}${TAIL}`
+      return `【鱼的世界】\n${body}${rest > 0 ? `\n…还有 ${rest} 条` : ''}${hint ? `\n${hint}` : ''}（详情 world_now）${bikeLine}${stateAgeLine(nowText, nowTime)}${TAIL}`
     }
     const idleMin = Number.isFinite(idleMinutes) ? idleMinutes : Infinity
     // 2026-12-11 master 定：刚动过（不到 20 分钟）就别催「手头没事」——在干活/在路上/睡觉时更不该发；
@@ -119,7 +132,7 @@ export function makeWakeApi({ readKey, KEY_FILES, API_BASE, WAKE_TIMEOUT, McpHtt
     // 2026-12-11 master 定：人还在「在做：X」（睡觉/吃饭/上班/赶路）就别催「闲着」——忙着呢，催也是白推。
     if (/在做：/.test(String(nowText || ''))) return ''
     const mins = `${Math.round(idleMin)} 分钟`
-    return `【鱼的世界】你闲着 ${mins}了。先自检：①手上有正在做的事吗？在做、没断就接着做；断了就续上原来的事。②回执里给的时间点过了还没收到完成通知，就拉一次 world_now 看卡在哪、补一步（断链自愈，2026-12-02 master 定）。③手头真没事，就从 任务.md 挑一件今天该做的，就近去办（就近=先看当前位置几分钟能到）。${TAIL}`
+    return `【鱼的世界】你闲着 ${mins}了。先自检：①手上有正在做的事吗？在做、没断就接着做；断了就续上原来的事。②回执里给的时间点过了还没收到完成通知，就拉一次 world_now 看卡在哪、补一步（断链自愈，2026-12-02 master 定）。③手头真没事，就从 任务.md 挑一件今天该做的，就近去办（就近=先看当前位置几分钟能到）。${stateAgeLine(nowText, nowTime)}${TAIL}`
   }
   
   /** 一条 user 角色的独立消息；source 用 schedule，和 DSH 自己的定时投递同一路。 */

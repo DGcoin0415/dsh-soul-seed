@@ -1,0 +1,4 @@
+# dsh-content-guard bundle patch：一条 insert 行。
+- insert:
+    - id: content-guard
+      name: 'dsh-content-guard'

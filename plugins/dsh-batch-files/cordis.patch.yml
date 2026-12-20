@@ -1,0 +1,4 @@
+# dsh-batch-files bundle patch
+- insert:
+    - id: batch-files
+      name: 'dsh-batch-files'

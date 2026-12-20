@@ -9,8 +9,11 @@ import { silent } from '../../_shared/silent.mjs'
  *   怎么收证据、哪些参数能自动调、固定点有哪些、待批清单写哪。
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { runEvolution, rollbackLast as engineRollback } from '../../dsh-evolve/lib/engine.mjs'
+import { runBoundedEvolution } from '../../dsh-evolve/lib/auto-apply.mjs'
+import { fileURLToPath } from 'node:url'
 import { countSignals, diagnose, proposeParams, applyParams } from '../../dsh-evolve/lib/engine.mjs'
 import { PARAM_BOUNDS as BOUNDS } from './param-bounds.mjs'
 
@@ -137,16 +140,21 @@ export function evolveOnce({ yuyuDir, day, now = Date.now(), dryRun = false, for
   const statePath = path.join(yuyuDir, 'wake.json')
   const state = readJsonSafe(statePath, {})
   const subject = makeSubject(yuyuDir)
-  const r = runEvolution({
+  // 2026-12-17 接有界闸：夜间这趟也走「白名单调参 → selftest → 绿写因果边 / 红回滚」，
+  // 与 dsh-evolve 工具入口同一条路（auto-apply.mjs），不再绕过 selftest 和回滚。
+  const pluginDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  return runBoundedEvolution({
     subject,
     state,
     day,
     now,
     dryRun,
     force,
-    save: (s) => fs.writeFileSync(statePath, JSON.stringify(s, null, 2), 'utf8'),
+    stateFile: statePath,
+    selftest: { command: process.execPath, args: [path.join(pluginDir, 'selftest.mjs')], cwd: pluginDir },
+    causalFile: path.join(os.homedir(), '.dsh', 'memory-index', 'causal.jsonl'),
+    failuresFile: path.join(os.homedir(), '.dsh', 'evolve', 'failures.jsonl'),
   })
-  return r
 }
 
 /** 回滚最近一次参数调整。 */

@@ -113,7 +113,7 @@ export function fromContinuity(continuityFile, cap) {
     .split(/\r?\n/)
     .filter((l) => /^\s*-\s+/.test(l))
     .map((l) => l.replace(/^\s*-\s+/, '').trim())
-    .filter(Boolean)
+    .filter((item) => item && !/^（?(?:没有|暂无)/.test(item))
   return items.slice(-cap).map((item) => ({ src: '最近对话', text: item }))
 }
 
@@ -228,10 +228,25 @@ export function claimsStatus(ws) {
 export function buildBrief(opts = {}) {
   const cfg = normalizeBoot({ bootMaxLines: opts.maxLines, bootLineChars: opts.lineChars })
   let rows = fromTasks(opts.tasksFile || '', cfg.bootMaxLines)
-  // 任务账是空的，才拿最近对话兜底，免得没活时注入一堆闲聊
-  if (!rows.length) rows = fromContinuity(opts.continuityFile || '', 2)
+  // 2026-12-15：不管任务账空不空，都带上 shared/接续.md 最近 2 条（标〔最近对话〕），
+  // 免得新会话只看到旧待办、看不到刚聊完的事；任务行让出位置，总行数仍受 bootMaxLines 限制。
+  const cont = fromContinuity(opts.continuityFile || '', 2)
+  if (cont.length) {
+    const contRows = cont.slice(-cfg.bootMaxLines)
+    const taskRoom = Math.max(0, cfg.bootMaxLines - contRows.length)
+    rows = [...rows.slice(0, taskRoom), ...contRows]
+  }
   const picked = rows.slice(0, cfg.bootMaxLines)
-  if (!picked.length) {
+  // 2026-12-17 master 定：防失忆回填库（shared/资料/回填库.md）最近几条自动进首轮简报，不靠模型自觉去读
+  const refillLines = (() => {
+    try {
+      if (!opts.refillFile) return []
+      const txt = fs.readFileSync(opts.refillFile, 'utf8')
+      const items = txt.split('\n').map((l) => l.trim()).filter((l) => /^- /.test(l))
+      return items.slice(-8).map((l) => l.slice(0, 200))
+    } catch { return [] }
+  })()
+  if (!picked.length && !refillLines.length) {
     return ['## 新会话 · 手头没完的活', '', '现在没有挂着的活（任务.md 与接续.md 都是空的）。'].join('\n')
   }
   const claims = opts.claims || {}
@@ -244,6 +259,7 @@ export function buildBrief(opts = {}) {
     '',
     ...lines,
     '',
+    ...(refillLines.length ? ['## 回填库 · 最近关键事（防失忆，全文 shared/资料/回填库.md）', '', ...refillLines, ''] : []),
     '接着干：调 `task_claim` 认领一条【未认领】的，再看它卡在哪一步接着做；【已认领】的别重复接。',
   ].join('\n')
 }
@@ -308,7 +324,7 @@ export function installBoot(ctx = {}, config = {}) {
 
   const brief = (maxLines, session) => {
     const p = pathsFor(session)
-    return buildBrief({ tasksFile: p.tasksFile, continuityFile: p.continuityFile, maxLines: maxLines || cfg.bootMaxLines, lineChars: cfg.bootLineChars })
+    return buildBrief({ tasksFile: p.tasksFile, continuityFile: p.continuityFile, refillFile: path.join(p.workspace || '', 'shared', '资料', '回填库.md'), maxLines: maxLines || cfg.bootMaxLines, lineChars: cfg.bootLineChars })
   }
 
   try {

@@ -16,12 +16,14 @@ function silent(file, err) {
  * 鱼世界 · 自动干活（电/单/卖货/娱乐的轮询判断）2026-12-03 从 index.js 拆出
  * 依赖（callMcpTool、充电点、唤醒读写、各 step）全部由 index.js 注入。
  */
+import { compactNews } from './remind.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { loadPlaceIds } from './place-ids.mjs'
 import { loadBlocks, composeBlocks } from './track-blocks.mjs'
-import { dueManualTasks, markManualDone, expireStaleManual, isOffDuty } from './manual-tasks.mjs'
+import { chargeState } from './travel-by.mjs'
+import { dueManualTasks, markManualDone, markManualGo, readyManual, expireStaleManual, isOffDuty } from './manual-tasks.mjs'
 import { gardenWindow } from './task-gates.mjs'
 import { recordTurnCost } from './cost-turn.mjs'
 import { parseWorkPlaces, pickBestWork, workWhy } from './work-place.mjs'
@@ -35,7 +37,7 @@ import { inDeliveryWindow } from './delivery-window.mjs'
 import { remainingCapacity } from './quota-feasible.mjs'
 import { canDoHeavy } from './energy.mjs'
 import { actPlay } from './play-actions.mjs'
-import { parseOrders, pickOrder, isOnTime } from './order-pick.mjs'
+import { parseOrders, pickOrder, isOnTime, canTakeOrder } from './order-pick.mjs'
 import { shouldFetchBike } from './bike-fetch.mjs'
 import { bikeRescue, RESCUE } from './bike-rescue.mjs'
 
@@ -92,9 +94,12 @@ export function makeAutoJob({
   yuyuDir = YUYU_DIR,
   // 2026-12-09 加：自测用——能注入「现在几点」，默认按真实北京时间
   nowMinOverride = null,
+  // 2026-12-17 自测用：注入「今天几号」(YYYY-MM-DD)，线上不传=按真实北京时间
+  todayOverride = null,
 }) {
   // 账本目录（自测传临时目录；线上就是 ~/.dsh/yuyu）
   const YD = yuyuDir
+  const todayKey = () => todayOverride || new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
   async function runAutoJobCycle({ log = bootLog } = {}) {
     try {
       // 2026-12-09 master 定：先把「手动派的活」做掉——突发的事塞进 wake.manualTasks，
@@ -107,10 +112,15 @@ export function makeAutoJob({
             const nExp = expireStaleManual(wMT, Date.now())
             if (nExp) { saveWake(wMT); log(`手动派活过期作废：${nExp} 条`) }
           } catch (eExp) { silent('auto-job/expire', eExp) }
-          const dueMT = dueManualTasks(wMT, Date.now(), false)
-          // 2026-12-11 master 定（治「八条命令挤在同一秒」）：一拍只做一条手动待办，
-          // 后面的等下一拍（30 秒）——一次全发只会互相打断、还撞限速。
-          for (const t of dueMT.slice(0, 1)) {
+          // 2026-12-13 修（提交 ≠ 发生）：两段式真正接线——
+          // 以前这里是 dueManualTasks 一把梭：go 和 do 同一秒连发、发完立刻标 done，
+          // 就算 go 卡在队列里也算「办完了」。现在：
+          //   goReady → 只发 go，标 stage=goSent、记 eta（默认 8 分钟）
+          //   doReady → 过了 eta 才发 do，拿到回执再标 done
+          const readyMT = readyManual(wMT, Date.now(), false, String(wMT.lastNowText || ''))
+          const goList = readyMT.goReady.slice(0, 1)
+          const doList = goList.length ? [] : readyMT.doReady.slice(0, 1)
+          for (const t of [...goList, ...doList]) {
             try {
               // 2026-12-10 master 定：重试项最多试 3 次，别无限空转（跟 world-queue 那条同一个口径）
               if (Number(t.tries || 0) >= 3) {
@@ -121,15 +131,23 @@ export function makeAutoJob({
                 continue
               }
               t.tries = Number(t.tries || 0) + 1
-              if (t.place) await callMcpTool('world_go', { place: t.place })
-              if (t.do) await callMcpTool('world_do', { id: t.do })
-              markManualDone(wMT, t.id, Date.now())
-              log(`手动派活：${t.text || t.id} → ${t.place || '原地'}${t.do ? ` / ${t.do}` : ''}`)
+              if (goList.length) {
+                // 只发 go；到站、办事留到下一拍（doReady）
+                await callMcpTool('world_go', { place: t.place })
+                markManualGo(wMT, t.id, Date.now(), Date.now() + 8 * 60_000)
+                log(`手动派活·出发：${t.text || t.id} → ${t.place}（到站在下一拍办）`)
+              } else {
+                if (t.do) await callMcpTool('world_do', { id: t.do })
+                markManualDone(wMT, t.id, Date.now())
+                log(`手动派活·到站办完：${t.text || t.id} / ${t.do || '无动作'}`)
+              }
             } catch (eMT1) {
               log(`手动派活失败：${t.text || t.id}（${eMT1?.message || eMT1}）`)
+              // 失败当场把 tries 记回去，别在同一拍里再撞一次
+              try { saveWake(wMT) } catch {}
             }
           }
-          if (dueMT.length) { saveWake(wMT); return null }
+          if (goList.length || doList.length) { saveWake(wMT); return null }
         }
       } catch (eMT) { log(`手动派活检查失败：${eMT?.message || eMT}`) }
 
@@ -169,7 +187,7 @@ export function makeAutoJob({
           // 2026-12-12 master 定（倒金字塔·实证验证那一层）：每天收工后自动跑一次「规则有效性」，
           // 出 shared/资料/规则有效性.md——哪些规则出过事却还只靠文字、哪些近期没踩过，一眼看得见。
           try {
-            const todayR = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+            const todayR = todayKey()
             const wR = readWake()
             if (String(wR.lastRuleScore || '') !== todayR) {
               const imDir = String(wR.imDir || '').trim() || path.join(os.homedir(), '.dsh', 'im')
@@ -219,7 +237,7 @@ export function makeAutoJob({
             // 任务.md 还有几条待办、日程第一块是什么，写成一条 news，后面按它走。
             try {
               const wBr = readWake()
-              const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+              const today = todayKey()
               if (String(wBr.lastMorningBrief || '') !== today) {
                 let todoN = 0
                 try {
@@ -230,7 +248,7 @@ export function makeAutoJob({
                 const line = `今日启程（${today}）：任务.md 还有 ${todoN} 条待办；今天先跑外卖 6 单，再零工 4 班，剩下按电量排菜园/钓鱼（日程：${curB ? curB.text.slice(0, 40) : '见注入'}）`
                 wBr.news = Array.isArray(wBr.news) ? wBr.news : []
                 wBr.news.push(line)
-                if (wBr.news.length > 40) wBr.news = wBr.news.slice(-40)
+                if (wBr.news.length > 40) wBr.news = compactNews(wBr, 40)
                 wBr.lastMorningBrief = today
                 saveWake(wBr)
                 log(`每日启程：${line.slice(0, 60)}`)
@@ -247,12 +265,11 @@ export function makeAutoJob({
                 return null
               } catch (eM) { log(`早晨洗漱没成（${eM?.message || eM}）`) }
             }
-            log('自动干活：早晨块，在家洗漱/吃早饭/看报，不出门玩')
-            return null
+            log('自动干活：早晨块，在家先洗漱了')
           }
-          // 人不在家：先回家（早晨不该在外面）
-          log('自动干活：早晨块人不在家，先回家')
-          return await callMcpTool('world_go', { place: 'home' })
+          // 2026-12-15 修（四段制 12-14 定的）：早上这一段是「先去菜园看看 → 顺路瞄贴单店」，
+          // 不是整个早上都不出门——旧代码在这儿 return null / 人不在家先赶回家，
+          // 跟四段制正相反（人也可能已经在菜园）。洗漱做完就放行，让轨道/下面按段干活。
         }
       } catch (eMorn) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/auto-job.mjs", eMorn) }
       // 2026-12-11 master 定（交通优先级 + 跑单先有车）：日程到了外卖窗口、车又不在身边，
@@ -261,7 +278,7 @@ export function makeAutoJob({
         const dpB = ensureDayPlan(Date.now(), YUYU_DIR)
         const blkB = currentBlock(dpB, Date.now())
         if (blkB && blkB.kind === 'order' && !/饿了/.test(text)
-          && !/准备出发|正在路上|在去[^\n]*的路上|等车/.test(text)) {
+          && !/准备出发|正在路上|去[^\n]*的路上|等车/.test(text)) {
           const bikeM = text.match(/电动车：停在([^\n（(]+)/)
           const bikeWhere = bikeM ? String(bikeM[1] || '').trim() : ''
           const bikeNear = /身边|身上|骑着/.test(bikeWhere) || !bikeWhere
@@ -333,16 +350,22 @@ export function makeAutoJob({
           : bjT.getUTCHours() * 60 + bjT.getUTCMinutes()
         // 2026-12-09：把车况一起传进去——车在充电/在修时轨道会自己把 fish 降下去、work 提上来。
         // 以前这里不传，轨道按写死的 priority 把钓鱼排第一，人饿着被拉到海堤（13:31 实录）。
-        const charging = /电动车[^\n]*在充电|充电中|在修|顾师傅在/.test(text)
+        // 2026-12-15 修（同 chargeState）：在充电且电 ≥60% 算能骑，挨算成车不能用了；<60%/在修才算
+        const _csA = chargeState(text)
+        const charging = (_csA.charging && !_csA.canRideCharging) || _csA.broken || /在修|顾师傅在/.test(text)
         // 2026-12-09 修：这里原来没传 doneToday——wake-tick 传了、auto-job 没传，
         // 于是 auto-job 眼里「今天什么都没做过」，轨道第一站永远是同一个（打工打完还排打工）。
         const wTD = readWake()
-        const doneTD = Array.isArray(wTD.trackDone?.kinds) ? wTD.trackDone.kinds.slice() : []
+        // 1-7（12-16 改动单）：trackDone 按日读——不是今天的记录一律不算，跨天自动回到「什么都没做过」。
+        const _dayReadTD = todayKey()
+        const doneTD = (Array.isArray(wTD.trackDone?.kinds) && String(wTD.trackDone.day || '') === _dayReadTD)
+          ? wTD.trackDone.kinds.slice()
+          : []
         // 2026-12-09 加：额度清了就等于那一站办完了——轨道别再排。
         // 以前只有 tripQueue 到站才写 trackDone，auto-job 自己走的路（看单/零工）从不写，
         // 于是「外卖满 6 单了」轨道还在排看单、「4 班打完了」还在排打工。
         try {
-          const dkT = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+          const dkT = todayKey()
           const remT = dayStatsRemaining(dkT, YD)
           if (remT.orderLeft === 0) for (const k of ['order-check', 'delivery']) if (!doneTD.includes(k)) doneTD.push(k)
           if (remT.workLeft === 0 && !doneTD.includes('work')) doneTD.push('work')
@@ -423,7 +446,12 @@ export function makeAutoJob({
               dk1.setUTCHours(Math.floor(nowM / 60), nowM % 60, 0, 0)
               const rem1 = dayStatsRemaining(dk1.toISOString().slice(0, 10), YD)
               const pending = /班上有活|班上来活了|待处理|还没处理|没顾上/.test(text)
-              allowLeave = rem1.orderLeft > 0 && inDeliveryWindow(nowM) && !pending
+              // 2026-12-20 master 定：车在充电就别为看单早退——人去了也送不了单。
+              const bikeCharging = /在充电/.test(text) || /电动车[^\n]*在充电/.test(text)
+              allowLeave = rem1.orderLeft > 0 && inDeliveryWindow(nowM) && !pending && !bikeCharging
+              if (rem1.orderLeft > 0 && inDeliveryWindow(nowM) && !pending && bikeCharging) {
+                log('自动干活：班外有单窗口，但车在充电——送不了单，留在班上')
+              }
             } catch (e2) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/auto-job.mjs", e2) }
             if (allowLeave) log('自动干活：正在上班，但外面卖窗口开着——先去看单（早退按分钟算）')
             else {
@@ -456,6 +484,19 @@ export function makeAutoJob({
               const hereCar = String((text.match(/你在：([^\n（(]+)/) || [])[1] || '').trim()
               const carAway = nowCar && !/停在你身边|就在你身边|身边/.test(nowCar) && !nowCar.includes(hereCar)
               const fit = allO.filter((o) => {
+                // 2026-12-20 master 定（硬闸，不是规则）：车在充电/车不在身边/电不够/专程去海边 → 一律不接
+                const gate = canTakeOrder({
+                  order: o,
+                  bikeAtHand: !carAway,
+                  bikeCharging: /在充电/.test(nowCar),
+                  bikePct: Number((nowCar.match(/(\d+)%/) || [])[1] || NaN),
+                  headingSeaside: /去海边|海边.*办事|钓鱼/.test(text),
+                  here: hereCar,
+                })
+                if (!gate.ok) {
+                  try { log(`自动干活：不接 ${o.id}——${gate.why}`) } catch {}
+                  return false
+                }
                 if (!o.walkMin || !o.minutes) return true
                 return isOnTime(o, o.walkMin).ok || carAway
               })
@@ -466,7 +507,7 @@ export function makeAutoJob({
           // 2026-12-09 修（20:15 空转）：今天已经判过「车取不回来」，就别每拍重查一遍。
           {
             const wSkip = readWake()
-            const todayBJ = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+            const todayBJ = todayKey()
             if (wSkip.bikeSkipDay === todayBJ) {
               // 一天只提一次，别再刷屏
               if (wSkip.bikeSkipQuiet !== todayBJ) {
@@ -509,7 +550,7 @@ export function makeAutoJob({
               // 不能只算眼前这一单——今天后面还剩几单外卖 + 几班零工，都要用车。
               let tripsLeft = 1
               try {
-                const dkP = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+                const dkP = todayKey()
                 const remP = dayStatsRemaining(dkP, YD)
                 tripsLeft = Math.max(0, remP.orderLeft) + Math.max(0, remP.workLeft)
               } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/auto-job.mjs", e) }
@@ -537,15 +578,24 @@ export function makeAutoJob({
               const verdict = shouldFetchBike(whereB, String(findB || ''), {
                 orderPay: payNow || undefined,
                 tripsLeft,
+                // 2026-12-17：取车要先按「现在几点 + 最快走法几分钟」对营业时段，别拿此刻挑店的口径判到达。
+                nowMin: Number.isFinite(nowMinOverride)
+                  ? Number(nowMinOverride)
+                  : (() => { const bj = new Date(Date.now() + 8 * 3600e3); return bj.getUTCHours() * 60 + bj.getUTCMinutes() })(),
               })
               if (!verdict.go) {
                 // 2026-12-09 修：原来只 log + return null，说「就地打零工」但一件没干。
                 // master 的原话是取不了车就打零工——那就真去，不是嘴上说说。
                 log(`自动干活：${verdict.why}`)
-                wPk.bikeSkipDay = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+                wPk.bikeSkipDay = todayKey()
                 wPk.bikeSkipWhy = verdict.why
                 // 车取不回来 = 送不了外卖，把外卖整条线标成 done，让轨道直接排零工
-                if (!Array.isArray(wPk.trackDone?.kinds)) wPk.trackDone = { day: '', kinds: [] }
+                // 1-7（12-16 改动单）：写 trackDone 必须带当天日期——原来写 day:'' ，读的时候又不比日期，
+                // 于是昨天标 done 的外卖线今天就再也排不出来。
+                const _dayWriteTD = todayKey()
+                if (!Array.isArray(wPk.trackDone?.kinds) || String(wPk.trackDone.day || '') !== _dayWriteTD) {
+                  wPk.trackDone = { day: _dayWriteTD, kinds: [] }
+                }
                 for (const k of ['order-check', 'delivery']) {
                   if (!wPk.trackDone.kinds.includes(k)) wPk.trackDone.kinds.push(k)
                 }
@@ -557,7 +607,7 @@ export function makeAutoJob({
                   const notTooTired = canDoHeavy({ nowText: text, kind: 'work' }).can
                   const workLeftNow = (() => {
                     try {
-                      const dk = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+                      const dk = todayKey()
                       return Number(dayStatsRemaining(dk, YD).workLeft) || 0
                     } catch { return 0 }
                   })()
@@ -749,7 +799,7 @@ export function makeAutoJob({
       // 娱乐站：活干完了就自由活动（电影/摆摊/小游戏 → 再轮到刮刮乐等七种玩法）
       if (trackKind === 'fun' || trackKind === 'home') {
         try {
-          const dkF = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+          const dkF = todayKey()
           const remF = dayStatsRemaining(dkF, YD)
           if (remF.orderLeft === 0 && remF.workLeft === 0) {
             const doneF = await funStep({ text })

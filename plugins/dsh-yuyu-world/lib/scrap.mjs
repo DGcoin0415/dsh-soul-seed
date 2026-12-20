@@ -1,6 +1,7 @@
 // 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
 // 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
 import { silent } from '../../_shared/silent.mjs'
+import { BAT } from '../../../im/shared/lib/thresholds.mjs'
 
 /**
  * 鱼世界 · 废品模块（2026-12-03 master 定：插件按「钓鱼/工作/生活/社交/娱乐」分模块）
@@ -80,7 +81,7 @@ export function makeAutoScrap({ callMcpTool, log = () => {}, now = () => Date.no
       // 还没扫过接单点（rounds=0）就先找活，赚钱排最前
       if (Number(rounds) < 1) return null
       const bat = readBattery(t)
-      if (bat != null && bat < 30) {
+      if (bat != null && bat < BAT.MIN_CHORE) {
         log(`自动卖废品：电 ${bat}%，先不跑回收站`)
         return null
       }

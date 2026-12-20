@@ -1,0 +1,4 @@
+# dsh-guest-gate bundle patch: one additive insert row.
+- insert:
+    - id: guest-gate
+      name: 'dsh-guest-gate'

@@ -20,6 +20,8 @@
  */
 
 /** 基准时薪（贝/小时）：不干这趟时这段时间本来能挣多少。 */
+import { isShut } from './closed-shop.mjs'
+
 export const BASE_RATE = 35
 
 /** 一趟外卖平均挣多少、花多久。 */
@@ -37,11 +39,20 @@ export function parseRoute(where, findText) {
   const name = String(where || '').trim()
   const t = String(findText || '')
   const line = t.split(/\r?\n/).find((l) => name && l.includes(name)) || t
+  // 2026-12-17 修：取车要看「我到的时候店还开不开」——find 里带（09:00–19:00）
+  // 的营业时段要真拿来算到达时刻，不能只信 isShut（isShut 把「到的时候关着门」
+  // 当成「到达时的假设」不拦，对此刻挑店是对的，对去不去取车就会白跑）。
+  const hm = String(line).match(/(\d{1,2}):(\d{2})\s*[–\-~至]\s*(\d{1,2}):(\d{2})/)
+  const openMin = hm ? Number(hm[1]) * 60 + Number(hm[2]) : null
+  const closeMin = hm ? Number(hm[3]) * 60 + Number(hm[4]) : null
   return {
     walkMin: Number((line.match(/步行\s*(\d+)\s*分钟/) || [])[1] || 0) || null,
     taxiMin: Number((line.match(/打车\s*(\d+)\s*分钟/) || [])[1] || 0) || null,
     taxiCost: Number((line.match(/打车\s*\d+\s*分钟\s*(\d+)\s*贝/) || [])[1] || 0) || null,
-    shut: !/到的时候[^。；;]*关着门|到了[^。；;]*关着门/.test(line) && /关着门|已关门|休息/.test(line),
+    // 2026-12-16（改动单 1-3）：判据收进 lib/closed-shop.mjs 一份，别各处自己写。
+    shut: isShut(line),
+    openMin, closeMin,
+    arriveClosed: /到的时候[^。；;]*关着门|到了[^。；;]*关着门/.test(String(line)),
   }
 }
 
@@ -55,13 +66,17 @@ export function parseRoute(where, findText) {
  * @param {boolean} p.shut          到那儿关不关门
  * @param {number} p.orderPay       眼前这单能挣多少（不给用平均）
  * @param {number} p.tripsLeft      今天后面还要跑几趟（外卖剩几单 + 零工剩几班，不给按 1）
- * @param {boolean} p.mustHome      车今天必须回（默认 true：master 说「电动车也要拿回家」）
+ * @param {boolean} p.mustHome      车今天必须回（默认 true：master 说「电动车也要拿回家」）。
+ *                                  语义写清：mustHome=true 就是「这趟非去不可」——不参与划不划算的计算，
+ *                                  只看关门/看不出距离；mustHome=false 才按「省下的时间+这单工钱 vs 去取的成本」算。
+ *                                  所以别拿 mustHome 当「顺手去一下」的软偏好。
  * @param {number} p.rate           基准时薪
  * @returns {{go:boolean, minutes:number|null, cost:number, gain:number, why:string}}
  */
 export function worthFetching({
   walkMin = null, taxiMin = null, taxiCost = null, shut = false,
   orderPay = ORDER_AVG_PAY, tripsLeft = 1, mustHome = true, rate = BASE_RATE,
+  nowMin = null, openMin = null, closeMin = null, arriveClosed = false,
 } = {}) {
   if (shut) {
     return { go: false, minutes: null, cost: 0, gain: 0, why: '那个点关着门，去了也进不去' }
@@ -74,6 +89,20 @@ export function worthFetching({
   const byWalk = walkMin != null ? { minutes: walkMin, cost: 0 } : null
   const byTaxi = taxiMin != null ? { minutes: taxiMin, cost: Number(taxiCost) || 0 } : null
   const route = [byWalk, byTaxi].filter(Boolean).sort((a, b) => a.minutes - b.minutes)[0]
+
+  // 2026-12-17：按最快走法算到达时刻，跟营业时段对——到点已关门就不去（白跑）。
+  if (Number.isFinite(nowMin) && openMin != null && closeMin != null) {
+    const arr = nowMin + route.minutes
+    const closeAdj = closeMin <= openMin ? closeMin + 1440 : closeMin
+    if (arr > closeAdj) {
+      return { go: false, minutes: route.minutes, cost: 0, gain: 0, why: `最快 ${route.minutes} 分钟到，已经过了 ${String(Math.floor(closeMin / 60)).padStart(2, '0')}:${String(closeMin % 60).padStart(2, '0')} 关门点，去了也进不去` }
+    }
+    if (arr < openMin) {
+      return { go: false, minutes: route.minutes, cost: 0, gain: 0, why: `最快 ${route.minutes} 分钟到，还没开门，不去等` }
+    }
+  } else if (arriveClosed) {
+    return { go: false, minutes: route.minutes, cost: 0, gain: 0, why: 'find 说到的时候关着门（没给营业时段对不上），不去冒险' }
+  }
 
   // 成本：去取的路上（单程）+ 打车费
   const costMin = route.minutes

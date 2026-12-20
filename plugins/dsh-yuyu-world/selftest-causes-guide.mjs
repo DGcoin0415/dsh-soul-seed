@@ -37,7 +37,8 @@ const find = (re) => CAUSES.find((c) => String(c.when).includes(re))
 
 // ③ 营养：是「吃上一顿就好」，不是「补几天」
 {
-  const c = find('起泡')
+  // 2026-12-14 加了「起泡=缺肉、不是上火」那条因果（排在前）；这里要找的是荤素营养那条。
+  const c = CAUSES.find((x) => /荤素|没吃到.{0,8}(蔬菜|水果|肉蛋|鱼豆)/.test(String(x.when)))
   ok(c, '有营养那条')
   ok(!/就补几天|要补几天/.test(c.advice), '不再主张「要补几天」')
   ok(/吃上一顿/.test(c.advice), '按说明书说「吃上一顿就好」')

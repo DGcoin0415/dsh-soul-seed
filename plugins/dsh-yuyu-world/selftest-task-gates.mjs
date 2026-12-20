@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {
   sellDecision, gardenWindow, needAskMaster, lotteryAllowed,
-  newspaperPlaceOk, preflight, marketOrder, MARKET
+  newspaperPlaceOk, preflight, marketOrder, MARKET, shouldWorkNow
 } from './lib/task-gates.mjs'
 
 let pass = 0, fail = 0
@@ -34,6 +34,13 @@ t('备条件齐 → ok', () => assert.equal(preflight({ batteryPct: 60, placeOpe
 t('买菜顺序：菜市场 → 露水集 → 超市', () => {
   assert.deepEqual(marketOrder([MARKET.mart, MARKET.res, MARKET.lushui]), [MARKET.res, MARKET.lushui, MARKET.mart])
 })
+
+t('上工闸：窗口内 0 单 → 拦', () => assert.ok(shouldWorkNow({ nowMin: 900, delivered: 0, inWindow: true })))
+t('上工闸：刚看过单 → 放行（确实没单）', () => assert.equal(shouldWorkNow({ nowMin: 900, delivered: 0, lastSpotMissedAt: Date.now(), inWindow: true }), null))
+t('上工闸：单跑满 6 → 放行', () => assert.equal(shouldWorkNow({ nowMin: 900, delivered: 6, inWindow: true }), null))
+t('上工闸：窗口外 → 放行', () => assert.equal(shouldWorkNow({ nowMin: 600, delivered: 0, inWindow: false }), null))
+t('上工闸：车在充电（bikeUnavailable）→ 放行去上工', () => assert.equal(shouldWorkNow({ nowMin: 900, delivered: 0, inWindow: true, bikeUnavailable: true }), null))
+t('上工闸：电 45%（不到六成，没车送外卖）→ 放行', () => assert.equal(shouldWorkNow({ nowMin: 900, delivered: 0, inWindow: true, battery: 45 }), null))
 
 console.log(`\n${pass}/${pass + fail} 通过`)
 process.exit(fail ? 1 : 0)

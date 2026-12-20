@@ -108,9 +108,9 @@ export function makePlaceHours({ YUYU_DIR, log = () => {} } = {}) {
       // 从此永久判关门，11 点窗口开着也去不了。现在 closed 只在当天有效（记的时间跨天就作废）。
       if (v.closed) {
         const at = Number(v.at || 0)
-        const day = (t) => new Date(t + 8 * 3600e3).toISOString().slice(0, 10)
-        if (!at || day(at) === day(Date.now())) return false
-        // 跨天了：这条 closed 作废，往下按营业时段算
+        // 2026-12-12 master 定（治「二食堂中午又被锁死」）：closed 只在记下后 30 分钟内有效——
+        // 之前按「当天有效」，早上看到没开门就锁一整天，11 点窗口开着也去不了。
+        if (at && Date.now() - at < 30 * 60e3) return false
       }
       if (v.allDay) return true
       const m = Number(nowMin)

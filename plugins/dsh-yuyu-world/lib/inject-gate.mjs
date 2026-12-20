@@ -58,16 +58,33 @@ export function shouldDrop(name, cfg = readConfig()) {
   return [...BUILTIN_DENY, ...cfg.deny].some((x) => matches(x, n))
 }
 
+// 2026-12-17 修：这是「按设计摘掉出图说明」，不是故障；但每轮 assemble 都写一行，
+// 一天能刷上万行（12-17 已 11786 行），反而让人以为注入出了毛病。
+// 同一组段名 10 分钟内只记一条，期间的重复合并成次数。
+let lastDropKey = ''
+let lastDropAt = 0
+let dropRepeat = 0
+
 function logDropped(names) {
   if (!names.length) return
   // 自测跑的时候别往正式日志里灌（selftest 里设 DSH_YUYU_GATE_LOG=0）
   if (String(process.env.DSH_YUYU_GATE_LOG ?? '') === '0') return
   try {
+    const key = names.slice().sort().join('|')
+    const now = Date.now()
+    if (key === lastDropKey && now - lastDropAt < 10 * 60 * 1000) {
+      dropRepeat += 1
+      return
+    }
+    const repeatNote = dropRepeat > 0 ? `（期间重复 ${dropRepeat} 轮，已合并）` : ''
+    lastDropKey = key
+    lastDropAt = now
+    dropRepeat = 0
     fs.mkdirSync(YUYU_DIR, { recursive: true })
     const stamp = new Date().toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
     fs.appendFileSync(
       path.join(YUYU_DIR, 'inject-dropped.log'),
-      `- ${stamp} 摘掉 ${names.length} 段：${names.join('、')}\n`,
+      `- ${stamp} 摘掉 ${names.length} 段：${names.join('、')}${repeatNote}\n`,
       'utf8',
     )
   } catch (e) { silent("C:/Users/Administrator/.dsh/plugins/dsh-yuyu-world/lib/inject-gate.mjs", e) }

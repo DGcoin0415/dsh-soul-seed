@@ -9,6 +9,7 @@ import { silent } from '../../_shared/silent.mjs'
  * 输出是「留哪些、扔哪些、每一段被扔的连续区间」。真正的落盘/改 surface 在 index.js。
  */
 
+import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
@@ -204,11 +205,13 @@ export function buildToolDigest(droppedMessages, limit = 20) {
   for (const message of list) {
     if (classify(message) !== 'tool') continue
     const name = (message.source && (message.source.toolName || message.source.tool)) || 'tool'
-    const head = flatText(message, 80)
     const chars = messageChars(message)
     // save-token 压过的输出：摘要里留 id，归档后仍能 save_token_expand 取回原文
     const content = Array.isArray(message?.content) ? message.content : []
     const full = content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('')
+    // 摘要行取「关键行」而不是前 80 字（2026-12-13）：前 80 字常是标题或分隔线，没信息
+    const keyHead = full.length >= 600 ? pickKeyLines(full, { maxChars: 240, maxPick: 2 }).split('\n')[0] : ''
+    const head = keyHead || flatText(message, 80)
     const notice = saveTokenNotices(full)[0] || ''
     const id = (notice.match(/^\[save-token #([^\s\]]+)/) || [])[1]
     const hint = id ? `，save_token_expand id="${id}" 可取回` : ''
@@ -420,7 +423,7 @@ export function planTrim(messages, options = {}) {
 
 export const PRUNE_MARKER = (droppedChars, keepChars) =>
   `\n…[已兜底压缩：这条工具输出原有 ${droppedChars + keepChars} 字，保留头 ${Math.floor(keepChars * 0.65)} 字 + 尾 ${keepChars - Math.floor(keepChars * 0.65)} 字；`
-  + `原文在归档，需要可让 master 取回]`
+  + `原文在归档（要原话用 slim_search 搜 / slim_retrieve 取全文）]`
 
 /**
  * 捞 save-token 插件挂在工具输出末尾的展开标记（`[save-token #id ...]`）。
@@ -510,6 +513,76 @@ export function tfidfTopLines(lines, maxPick = 6, maxChars = 300) {
   return picked.map((r) => r.line)
 }
 
+/* ==== 关键行摘要（2026-12-13 master 定）=================================
+ * 缺口：receipt / error / log 已有专用压法，但「没归类的」（JSON、表格、长列表）
+ * 仍走 prunePlainBlocks 的「头 65% + 尾 35%」原样切——切出来的不是摘要，是半截
+ * 原文，模型看了也读不出结论。这里补一条：按行打分挑关键行（报错、路径、数字
+ * 结论、首尾），按原顺序拼回去。纯本地规则、确定性（同一输入同一输出，保住前缀
+ * 缓存）、不调模型、不花钱。
+ * ======================================================================= */
+const KEY_HINT_RE = /(错误|失败|异常|报错|超时|拒绝|找不到|警告|注意|不匹配|冲突|already exists|denied|cannot|unable|not found|timeout|refused|invalid)/i
+const KEY_PATH_RE = /([A-Za-z]:\\|\/(?:[\w.-]+\/)+|\.(?:m?js|ts|json|md|ps1|py|log|png|zst)\b)/
+const KEY_RESULT_RE = /(结论|结果|总计|合计|一共|完成|成功|剩余|从.*到|→|=>)/
+
+/**
+ * 把一段长文本压成「关键行」摘要。
+ * @param {string} text 原文
+ * @param {{maxChars?:number,maxPick?:number}} opts
+ * @returns {string} 关键行 + 一行说明；原文太短或挑不出来时返回 ''
+ */
+export function pickKeyLines(text, opts = {}) {
+  const s = typeof text === 'string' ? text : ''
+  if (!s) return ''
+  const maxChars = Math.max(200, Number(opts.maxChars) || 600)
+  const maxPick = Math.max(3, Number(opts.maxPick) || 12)
+  // 行太少但很长（压缩成一行的 JSON、单行长表格）：先按 }, { ; 。 切成段，再挑
+  let raw = s.split('\n')
+  if (raw.filter((l) => String(l || '').trim()).length < 6) {
+    const segs = []
+    for (const l of raw) for (const seg of String(l || '').split(/},{|\},|;|。/)) segs.push(seg)
+    raw = segs
+  }
+  const rows = []
+  for (let i = 0; i < raw.length; i++) {
+    const t = String(raw[i] || '').trim()
+    if (!t) continue
+    if (/^[-=_*~#\s]{3,}$/.test(t)) continue // 分隔线
+    if (t.length < 4) continue
+    let score = 0
+    if (ERROR_RE.test(t)) score += 3
+    if (KEY_HINT_RE.test(t)) score += 2
+    if (KEY_PATH_RE.test(t)) score += 1.5
+    if (KEY_RESULT_RE.test(t)) score += 1.2
+    if (/\d/.test(t)) score += 0.6
+    if (i === 0) score += 1.5
+    if (i === raw.length - 1) score += 1
+    score += Math.min(1, t.length / 200)
+    rows.push({ line: t, score, at: i })
+  }
+  if (!rows.length) return ''
+  // 只有一行/两三行、又切不开（比如一整坨重复字符）：挑不出「关键行」，交回老路
+  if (rows.length < 6) return ''
+  rows.sort((a, b) => b.score - a.score || a.at - b.at)
+  const picked = []
+  const seen = new Set()
+  let used = 0
+  for (const r of rows) {
+    if (picked.length >= maxPick) break
+    const key = r.line.slice(0, 120)
+    if (seen.has(key)) continue
+    const add = Math.min(r.line.length, 160)
+    if (used + add > maxChars) continue
+    seen.add(key)
+    picked.push(r)
+    used += add
+  }
+  if (!picked.length) return ''
+  picked.sort((a, b) => a.at - b.at)
+  const body = picked.map((r) => (r.line.length > 160 ? r.line.slice(0, 160) + '…' : r.line)).join('\n')
+  const note = `…[关键行摘要：原文 ${raw.length} 行 / ${s.length} 字，留 ${picked.length} 行；原文在归档（要原话用 slim_search 搜 / slim_retrieve 取全文）]`
+  return body + '\n' + note
+}
+
 /** 按类压：回执只留头、报错只留错行、日志留头尾（中段按 TF-IDF 挑重点）。压不小就返回 null，交回老路。 */
 export function pruneByKind(text, kind, keepChars = 200) {
   const s = typeof text === 'string' ? text : ''
@@ -519,8 +592,11 @@ export function pruneByKind(text, kind, keepChars = 200) {
   let kept = ''
   let note = ''
   if (kind === 'receipt') {
+    // 回执是「几行短话」；一大坨单行数据（压缩过的 JSON）命中 RECEIPT_RE 也不算回执，
+    // 交回去走关键行摘要，否则只留前 2 行等于把数据扔了（2026-12-13）
+    if (lines.filter((l) => String(l || '').trim()).length <= 2 && total > 800) return null
     kept = lines.slice(0, 2).join('\n').slice(0, Math.max(120, keepChars))
-    note = `…[回执已无损压缩：原文 ${total} 字，只留前 2 行；原文在归档，需要可取回]`
+    note = `…[回执已无损压缩：原文 ${total} 字，只留前 2 行；原文在归档（要原话用 slim_search 搜 / slim_retrieve 取全文）]`
   } else if (kind === 'error') {
     const head = lines.slice(0, 3)
     const tail = lines.slice(-2)
@@ -534,7 +610,7 @@ export function pruneByKind(text, kind, keepChars = 200) {
       picked.push(l)
     }
     kept = picked.join('\n').slice(0, Math.max(400, keepChars * 2))
-    note = `…[报错已无损压缩：原文 ${lines.length} 行 / ${total} 字，只留头部 3 行 + 错误行 ${errLines.length} 条 + 尾部 2 行；原文在归档]`
+    note = `…[报错已无损压缩：原文 ${lines.length} 行 / ${total} 字，只留头部 3 行 + 错误行 ${errLines.length} 条 + 尾部 2 行；原文在归档（要原话用 slim_search 搜 / slim_retrieve 取全文）]`
   } else if (kind === 'log') {
     const headN = Math.max(4, Math.min(10, Math.floor(keepChars / 50)))
     const tailN = headN
@@ -544,8 +620,8 @@ export function pruneByKind(text, kind, keepChars = 200) {
     // DSPC 粗粒度：中段按 TF-IDF 挑重点，不是整段省略
     const picked = mid.length > 12 ? tfidfTopLines(mid, 6, Math.max(200, Math.min(keepChars, 300))) : []
     const midPart = picked.length
-      ? `\n…[中段 ${mid.length} 行，按重要性留 ${picked.length} 行]…\n${picked.join('\n')}\n…[其余中段省略；原文在归档]…\n`
-      : `\n…[日志已无损压缩：原文 ${lines.length} 行 / ${total} 字，中间 ${mid.length} 行省略；原文在归档]…\n`
+      ? `\n…[中段 ${mid.length} 行，按重要性留 ${picked.length} 行]…\n${picked.join('\n')}\n…[其余中段省略；原文在归档（要原话用 slim_search 搜 / slim_retrieve 取全文）]…\n`
+      : `\n…[日志已无损压缩：原文 ${lines.length} 行 / ${total} 字，中间 ${mid.length} 行省略；原文在归档（要原话用 slim_search 搜 / slim_retrieve 取全文）]…\n`
     kept = head.join('\n') + midPart + tail.join('\n')
   } else {
     return null
@@ -625,6 +701,18 @@ function pruneToolMessageCore(message, keepChars = 200, opts = {}) {
       const after = messageChars({ content: [{ type: 'text', text: byKind }] })
       if (after > 0 && after < before) {
         return { content: [{ type: 'text', text: byKind }], charsBefore: before, charsAfter: after, kind }
+      }
+    }
+  }
+
+  // 没归类的（JSON / 表格 / 长列表）：按关键行挑，别原样切头尾（2026-12-13）
+  if (opts.classify !== false && total >= 1200) {
+    const key = pickKeyLines(joinedAll, { maxChars: Math.max(400, keepChars * 2), maxPick: 12 })
+    if (key) {
+      const before = messageChars({ content: blocks })
+      const after = messageChars({ content: [{ type: 'text', text: key }] })
+      if (after > 0 && after < before * 0.92) {
+        return { content: [{ type: 'text', text: key }], charsBefore: before, charsAfter: after, kind: 'keylines' }
       }
     }
   }

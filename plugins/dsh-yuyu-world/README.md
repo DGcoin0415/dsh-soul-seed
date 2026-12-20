@@ -1,6 +1,6 @@
 # dsh-yuyu-world · 鱼的世界
 
-把「鱼的世界」（yuyuworld.app）的 MCP 接口挂成 DeepSeek Harness 的原生工具，并自带一套**插件内定时例行**——不依赖 DSH 的 `schedule` 定时任务，DSH 活着就自己跑，重启后错过的槽位会补跑。
+把「鱼的世界」（yuyuworld.com）的 MCP 接口挂成 DeepSeek Harness 的原生工具，并自带一套**插件内定时例行**——不依赖 DSH 的 `schedule` 定时任务，DSH 活着就自己跑，重启后错过的槽位会补跑。
 
 ## 它做什么
 

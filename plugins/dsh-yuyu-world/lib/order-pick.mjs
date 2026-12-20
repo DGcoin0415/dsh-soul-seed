@@ -96,4 +96,70 @@ export function pickOrderWithWhy(orders, opts = {}) {
   return { order: pick, why: `给 ${pick.pay} 贝（时限 ${pick.minutes} 分钟），时间够`, skipped }
 }
 
-export default { BUFFER_MIN, parseOrders, isOnTime, pickOrder, pickOrderWithWhy }
+/** 海边/岛上这些地方（id 或中文名都认）：去这些方向的单要额外判「是不是本来就要去」。 */
+export const SEASIDE_HINTS = [
+  'seaside', 'island', 'beach', 'lighthouse', 'wharf', 'tide', 'sea-food', 'milk-tea',
+  '海边', '沙滩', '灯塔', '渡口', '鱼市', '渔具', '青螺屿', '浅滩', '听澜', '海鲜', '潮汐', '螺口',
+]
+
+/** 目的地是不是海边方向（给 canTakeOrder 判「顺不顺路」用）。 */
+export function isSeasideDirection(toText) {
+  const s = String(toText || '').toLowerCase()
+  if (!s) return false
+  return SEASIDE_HINTS.some((k) => s.includes(String(k).toLowerCase()))
+}
+
+/**
+ * 接单前的硬前提（2026-12-20 master 定）。
+ *
+ * master 原话：「你在充电 就只能打工了 车在充电你看单了怎么送？」
+ * 以及「去海边的单和海边回来的单只在需要的时候再接……到了海边也只送海边附近的单，不然太耗电」；
+ * 「海边的事做完了要回家了，你就可以接一个回来的单啊对不对」——回程顺路要接，别把空档堵死。
+ *
+ * 四条：
+ *  ① 车必须在本人在的地方（不然接单也跑不了）；
+ *  ② 车在充电就不接单（插着电骑不走）；
+ *  ③ 电不够跑这单就不接（默认低于 25% 不接远单）；
+ *  ④ 海边方向的单：只在「本来就要去海边」时接；从海边回来的单（方向朝城里）顺路就接，不空车。
+ *
+ * @param {object} o
+ * @param {boolean} o.bikeAtHand    车在不在身边
+ * @param {boolean} o.charging      车是不是在充电
+ * @param {number} o.batteryPct     电量
+ * @param {string} o.fromArea       现在所在的区/地方（可空）
+ * @param {string} o.toText         这单送哪儿（可空）
+ * @param {boolean} o.goingHome     这单是不是朝回家/回城方向（可空，空着就按「从海边出发＝回程」推）
+ * @param {boolean} o.purposeToSea  本次出门本来就要去海边（钓鱼/送货/办事）
+ * @param {number} o.minBatteryPct  电低于这个数不接，默认 25
+ * @returns {{ok:boolean, code:string, why:string}}
+ */
+export function canTakeOrder(o = {}) {
+  const minBattery = Number(o.minBatteryPct) || 25
+  const battery = o.batteryPct == null ? null : Number(o.batteryPct)
+  const toSea = isSeasideDirection(o.toText)
+  const fromSea = isSeasideDirection(o.fromArea)
+  const goingHome = o.goingHome === true || (o.goingHome == null && fromSea)
+  const purpose = o.purposeToSea === true
+
+  if (o.bikeAtHand === false) {
+    return { ok: false, code: 'no-bike', why: '车不在身边，接了也送不了' }
+  }
+  if (o.charging === true) {
+    return { ok: false, code: 'charging', why: '车在充电（插着电骑不走），这会儿只能打工或办不用车的事' }
+  }
+  if (battery != null && battery < minBattery) {
+    return { ok: false, code: 'low-battery', why: `电只剩 ${battery}%（低于 ${minBattery}%），先充电别接单` }
+  }
+  // 海边方向的单：本来就要去海边才接；但「从海边回城」的顺路单放行。
+  if (toSea) {
+    if (purpose) return { ok: true, code: 'to-sea-on-purpose', why: '本来就要去海边，顺路接这单' }
+    if (fromSea && goingHome) return { ok: true, code: 'sea-back-home', why: '人到海边了，回程顺路，不空车' }
+    return { ok: false, code: 'to-sea-not-needed', why: '这单往海边跑，这次不本来就去海边，太耗电，不接' }
+  }
+  if (fromSea && goingHome) {
+    return { ok: true, code: 'sea-back-home', why: '从海边回城，顺路接，别空车跑回去' }
+  }
+  return { ok: true, code: 'ok', why: '车在手、电够、方向顺，能接' }
+}
+
+export default { BUFFER_MIN, SEASIDE_HINTS, parseOrders, isOnTime, isSeasideDirection, pickOrder, pickOrderWithWhy, canTakeOrder }

@@ -1,5 +1,6 @@
 // 2026-12-10：空 catch 统一走这里，出错至少留痕（节流：同一条 60 秒内只打一次）
 // 2026-12-10 修（体检报告第 3 条）：定义收进 _shared/silent.mjs，不再每个文件复制一份
+import { textOf } from './remind.mjs'
 import { silent } from '../../_shared/silent.mjs'
 
 /**
@@ -110,7 +111,7 @@ export function makeWakeConfig({ WAKE_FILE, DEFAULT_WAKE_AT, DEFAULT_WAKE_CONFIG
       day: String(src.day || ''),
       dayCount: Number(src.dayCount) || 0,
       fired: Array.isArray(src.fired) ? src.fired.map((x) => String(x)) : [],
-      news: Array.isArray(src.news) ? src.news.map((x) => String(x)).slice(-30) : [],
+      news: Array.isArray(src.news) ? src.news.map(textOf).slice(-30) : [],
       // 事件指纹（2026-12-03 并入 fishworld-reminder 去重）：服务端重推同一事件不再重复进队列
       seen: Array.isArray(src.seen) ? src.seen.map((x) => String(x)).slice(-500) : [],
       // 唤醒对象落盘（2026-11-28 修：以前只存内存，重启就丢，target 空时多会话直接不叫）

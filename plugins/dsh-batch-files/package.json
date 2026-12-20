@@ -1,0 +1,27 @@
+{
+  "name": "dsh-batch-files",
+  "version": "0.1.0",
+  "description": "批量读文件：一次调用读多个文件，省轮数（学 dsh-ops 的 PTC 批处理，自己写的最小版）。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "category": "extension",
+    "displayName": "Batch Files",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "files",
+    "batch"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

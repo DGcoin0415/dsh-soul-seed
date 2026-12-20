@@ -25,17 +25,17 @@ reset()
 
 // ① 认得出游戏自己的话
 ok(statKindOf('好的，你接了一单外卖：红汤记麻辣烫的两碗麻辣烫，送到松园小区 二期 1 栋 401') === 'order', '认接单')
-ok(statKindOf('11:53 外卖按时送到了北坡菜园，交了青屿大学二食堂的一份炒饭，拿到 30 贝') === 'delivered', '认送达')
+ok(statKindOf('11:53 外卖按时送到了北坡菜园，交了青屿大学二食堂的一份炒饭，拿到 30 贝') === null, '送达不再单独算一单（接单时已经记过）')
 ok(statKindOf('下班了：在海鲜排档打零工（16:00–17:00），处理了 4 件活，拿到 65 贝工钱') === 'workEnd', '认下班')
 ok(statKindOf('钓上一条小杂鱼') === 'fishCatch', '认上鱼')
 ok(statKindOf('你在：海鲜排档') === null, '普通状态不算事件')
 
-// ② 接单、送达各算一次
+// ② 2026-12-12 master 定：接了单就算一单，送达不再另加
 applyEventToStats(DAY, '好的，你接了一单外卖：A 的 B，送到 C', TMP)
 applyEventToStats(DAY, '外卖按时送到了 C，给了 8 贝', TMP)
 let r = remaining(DAY, TMP)
 ok(r.order === 1, '接单数 1')
-ok(r.delivered === 1, '送达数 1（以前永远是 0）')
+ok(r.delivered === 1, '接到就算 1 单（送达不重复加）')
 ok(r.orderLeft === 5, '还剩 5 单')
 
 // ③ 同一条不重复加（服务端会重推）

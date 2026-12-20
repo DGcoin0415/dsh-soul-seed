@@ -49,6 +49,12 @@ const TOOL_PARAMETERS = {
       type: 'string',
       description: 'action=push 可选：投到哪个会话 id；不填就用当前会话（在哪问的在哪回）。',
     },
+    priority: { type: 'number', description: '可选：优先级；>=3 算急件立即推，其余先进注意力池（非急件不抢当前小步）。' },
+    fromMaster: { type: 'boolean', description: '可选：master 亲自发话/点名 → 按急件立即推。' },
+    irreversible: { type: 'boolean', description: '可选：不可逆的事 → 按急件立即推。' },
+    missIfWait: { type: 'boolean', description: '可选：错过就没了 → 按急件立即推。' },
+    validUntil: { type: 'string', description: '可选：过期时间（毫秒时间戳或 ISO 时间）；过期的不推。' }, // scan-assume-ok：schema 描述
+    validFrom: { type: 'string', description: '可选：生效时间（毫秒时间戳或 ISO 时间）；还没到的不推。' },
   },
   required: ['action'],
   additionalProperties: false,
@@ -220,9 +226,24 @@ export function apply(ctx) {
             const text = String(input.text || '').trim()
             if (!text) return { message: 'push 需要 text。' }
             const sessionId = String(input.session || '').trim() || String(execution?.agent?.id || '')
-            if (sessionId) notify.noteSession(sessionId, text)
-            const r = await notify.push({ source: 'tool', text, sessionId })
-            if (r.ok) return { message: `已推送到${r.channel}。` }
+            // 2026-12-17 第 5 条：通知入口过注意力闸——急件立即推；非急件进池（当前回话这个小步还没做完）
+            const r = await notify.push({
+              source: 'tool',
+              text,
+              sessionId,
+              priority: input.priority,
+              fromMaster: input.fromMaster,
+              irreversible: input.irreversible,
+              missIfWait: input.missIfWait,
+              validUntil: input.validUntil, // scan-assume-ok：透传给 notify.push，由 attention-gate 判 isValidAt
+              validFrom: input.validFrom,
+              current: { label: '当前回话', startedAt: Date.now(), stepMaxMs: 300_000 },
+            })
+            if (r.queued) return { message: `已进注意力池（非急件，${r.reason}）；下轮 tick 或当前步超时后再推。急件请带 priority:3 / fromMaster:true。` }
+            if (r.ok) {
+              if (sessionId) notify.noteSession(sessionId, text)
+              return { message: `已推送到${r.channel}。` }
+            }
             return { message: `没推出去：${r.reason}（已记日志，下轮会重试）` }
           }
           return { message: `未知 action：${action || '(空)'}（push / status / on / off / news / news_draft / news_final）` }

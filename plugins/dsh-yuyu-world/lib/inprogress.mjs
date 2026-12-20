@@ -40,7 +40,9 @@ export function remainMinutesOf(nowText = '', now = Date.now()) {
 export function busyBlock({ nowText = '', toolName = '', id = '', freshMs = 10 * 60_000, lastNowAt = 0, now = Date.now() } = {}) {
   // 2026-12-06 master 定：手上有外卖单就是急事——吃饭、夹菜这类小动作也得让路（他说算突发事件）。
   // 2026-12-07 按说明书补（delivery 一节写明「一次只能带一单」）：手上有单时接第二单要拦。
-  if (/手上的外卖|送外卖|一单没送完/.test(String(nowText || ''))) {
+  // 2026-12-12 master 定（治「明明手上没单却拦着不让接单」）：判据只认「明确说手上有单」，
+  // 不能用泛泛的「送外卖」——店能力描述里就写「送外卖」，一出现就被当成手上有单，接单永远被拦。
+  if (/手上的外卖|手上有外卖|一单没送完|正在送外卖/.test(String(nowText || ''))) {
     if (toolName === 'world_do' && /^order-/.test(String(id || ''))) {
       return { blocked: true, message: '手上有外卖还没送到，说明书说一次只能带一单：先送完这单再接' }
     }
@@ -54,9 +56,8 @@ export function busyBlock({ nowText = '', toolName = '', id = '', freshMs = 10 *
   // 2026-12-06 修：班活（task-）、接单（order-）在上班/做事中也要能发，之前被「在做」挡了，
   // 17:09 那个汤勺的活就差点超时。
   if (/^(read-|cast-|task-|order-)/.test(String(id || ''))) return { blocked: false }
-  // 2026-12-06 master 定：插件自己试探/兜底的小动作（看海、伸展、远眺这类）可以被打断——
-  // 它们只是占位，不该把会话的正事挡在门外。会话自己发起的读书、吃饭还是照旧做完。
-  if (/看海|远眺|凭栏|伸展|发呆|晒太阳|看云|逛一逛|逛|转一圈|溜达/.test(doing)) return { blocked: false }
+  // 2026-12-12 master 定（不按名字列、只看时间）：有没有「（HH:MM 结束）」才是判据。
+  // 有结束时间、且剩 ≤6 分钟 → 等它做完；没写结束时间 → 一律放行，别把人钉在原地。
   // 2026-12-06 master 定：正在做的事要是 6 分钟内就完（吃完这口、刷完牙、读完这段），
   // world_go 也先别发——等它做完，别半碗饭就被拉走。
   // 2026-12-07 master 定：时间短就让着（等它完），时间长的等不及就打断——长的不拦。
@@ -103,8 +104,7 @@ export function busyBlock({ nowText = '', toolName = '', id = '', freshMs = 10 *
   // 2026-12-10 修：上班/打零工**不拦 world_go**——说明书明写「上班时离开就是早退，
   // 工钱按做了多久算」，离班是合法的选择（比如外卖窗口开了、优先去跑单）。
   // 早上就栽在：上了零工把早饭窗口占掉，想离班去跑单却被这里拦住，只能干等一小时。
-  if (/钓鱼|送外卖|读书|看书/.test(doing)) {
-    return { blocked: true, message: `正在${doing.slice(0, 12)}，先做完再说：这会儿不发 ${toolName}` }
-  }
+  // 2026-12-12 master 定（不按名字列）：钓鱼、读书、送外卖不再按名字拦——
+  // 它们有结束时间就按 remain 判，没写结束时间就放行；名字不再当判据。
   return { blocked: false }
 }

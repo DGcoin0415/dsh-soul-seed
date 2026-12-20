@@ -22,7 +22,9 @@ import path from 'node:path'
 /** 事件种类。 */
 export const STAT_KINDS = {
   order: /接了一单外卖|接下[了着]?.{0,8}单|你接了这单|订单到手|接单成功/,
-  delivered: /外卖按时送到了|外卖送到了|按时送到了|晚了.{0,6}送到|外卖.{0,8}送到了/,
+  // 2026-12-12 master 定：接了单就算一单——计数在 kind==='order' 那一支里同时加 order 和 delivered。
+  // 送达回执不再单独算（不然一单数两次）。
+  delivered: /$^/,
   // 2026-12-09 修：游戏**没有**「上班了」这种回执——真回执是状态里的
   // 「在做：在 X 打零工（09:31 下班；处理了 0 件活…）」。所以这里两种都认。
   workStart: /上班了|上工了|开始上班|开始打零工|在做：[^\n]*打零工（[^\n）]*下班/,
@@ -69,6 +71,17 @@ function saveStats(st, yuyuDir) {
     const f = statsFile(yuyuDir)
     fs.mkdirSync(path.dirname(f), { recursive: true })
     fs.writeFileSync(f, JSON.stringify(st), 'utf8')
+    // 2026-12-12 master 定（两套计数必须同步）：闸读的是 wake.dayStats，这里只写 day-stats.json，
+    // 两边一对不上闸就拿着旧数字拦人（那天 6/6 已满，闸还认为 4/6，把 work 拦了三次）。
+    // 所以在这个唯一写入口顺手把 wake.dayStats 也刷成同一份。
+    try {
+      const wakePath = path.join(yuyuDir, 'wake.json')
+      if (fs.existsSync(wakePath)) {
+        const wk = JSON.parse(fs.readFileSync(wakePath, 'utf8'))
+        wk.dayStats = { day: st.day, order: st.order, delivered: st.delivered, work: st.work, fish: st.fish, seen: [] }
+        fs.writeFileSync(wakePath, JSON.stringify(wk, null, 2))
+      }
+    } catch {}
     return true
   } catch {
     return false
@@ -96,8 +109,9 @@ export function applyEventToStats(dayKey, text, yuyuDir) {
   st.seen.push(sig)
   if (st.seen.length > 400) st.seen = st.seen.slice(-400)
 
-  if (kind === 'order') st.order += 1
-  else if (kind === 'delivered') st.delivered += 1
+  // 2026-12-12 master 定：接了单就算一单——order 和 delivered 一起加，送达不再另算。
+  if (kind === 'order') { st.order += 1; st.delivered += 1 }
+  else if (kind === 'delivered') { /* 送达不单独算，已在接单时记过 */ }
   else if (kind === 'workStart') { st.work += 1; st.workOpen = true }
   else if (kind === 'workEnd') {
     // 开始没通知、只有下班那条时补一班；开始记过了就不再加

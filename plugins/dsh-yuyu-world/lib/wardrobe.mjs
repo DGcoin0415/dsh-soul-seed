@@ -1,3 +1,4 @@
+import { remind, PRI } from './remind.mjs'
 /**
  * 鱼世界 · 衣柜清单（2026-12-03 master 定：衣服 id 要记进插件，买新的也记）
  *
@@ -140,7 +141,7 @@ export async function stateCheckTick(now, log = () => {}, deps = {}, opts = {}) 
         wake.lastBodyNewsAt = now
         if (!Array.isArray(wake.news)) wake.news = []
         if (!wake.news.includes(bodyMsg)) {
-          wake.news.push(bodyMsg)
+          remind(wake, { kind: 'wear', pri: PRI.LOW, key: 'wear', text: bodyMsg, cooldownMs: 60 * 60 * 1000 })
           wake.lastWakeAt = 0 // 立刻叫一次，不压到下一个间隔
         }
         log(`状态巡检：${bodyMsg}`)
@@ -196,7 +197,7 @@ export async function stateCheckTick(now, log = () => {}, deps = {}, opts = {}) 
         }
         if (acted) log(`状态巡检：到家换睡衣 → ${acted}`)
       }
-    } else if (/准备出发|正在路上|在去[^\n]*的路上|等车/.test(text)) {
+    } else if (/准备出发|正在路上|去[^\n]*的路上|等车/.test(text)) {
       // 2026-12-06 修：在路上游戏不让穿脱（[E_RULE] 路上戴不了、摘不了），
       // 以前每轮都发、每轮都失败——等到了（你在：某某，不在路上）再脱。
       log('状态巡检：在路上，穿脱等到了再说')
@@ -231,7 +232,7 @@ export async function stateCheckTick(now, log = () => {}, deps = {}, opts = {}) 
             wake.lastClothesAdvice = msg
             wake.lastClothesNewsAt = now
             if (!Array.isArray(wake.news)) wake.news = []
-            if (!wake.news.includes(msg)) wake.news.push(msg)
+            remind(wake, { kind: 'wear', pri: PRI.LOW, key: 'wear2', text: msg, cooldownMs: 60 * 60 * 1000 })
             wake.lastWakeAt = 0 // 立刻叫一次，不压到下一个间隔
             log(`状态巡检：${msg}`)
           }

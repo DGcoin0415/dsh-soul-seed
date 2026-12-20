@@ -60,11 +60,14 @@ ok(/eatOrGo\(\{ nowText, totalMin: menuMin/.test(SRC), '决策层：吃饭改走
 ok(/const isMeal = \/吃\|喝\|点一份\|点一桌\|尝\|夹一碗\//.test(fs.readFileSync('./lib/inprogress.mjs', 'utf8')), '两处都按吃饭判')
 ok(/const isMealDoing = \/吃\|喝\|点一份\|点一桌\|尝\|夹一碗\//.test(SRC), '两处判据一致')
 
-// ⑦ 上班/钓鱼/读书仍然不能打断（别为了吃饭把这几个也放开）
+// ⑦ 命令层：上班期间 world_go 放行（2026-12-10 master 定：上班时离开=早退，合法选择，不硬拦）；
+//    决策层（act.mjs）：上班/钓鱼/读书这类非吃饭正事仍然不自动打断。
 {
   const work = '12-09 周三 16:37 · 晴\n你在：海鲜排档\n在做：在海鲜排档打零工（17:34 下班；处理了 1 件活）'
   const r = busyBlock({ nowText: work, toolName: 'world_go', freshMs: 10 * 60_000, lastNowAt: NOW + 60_000, now: NOW + 60_000 })
-  ok(r.blocked === true, '上班期间仍然拦（不能为了吃饭规则把上班也放开）')
+  ok(r.blocked === false, '命令层：上班期间 world_go 放行（离班=早退，合法选择）')
+  ok(/if \(doingM && !\/\^\(发呆\|待着\|闲着\|等\)\/\.test\(doingM\[1\]\.trim\(\)\)\) \{/.test(SRC), '决策层：非吃饭正事不会走到吃饭判断')
+  ok(/if \(isMealDoing\) \{[\s\S]*?\} else \{\s*return null\s*\}/.test(SRC), '决策层：上班/钓鱼/读书不打断（非吃饭一律不动）')
 }
 
 fs.rmSync(TMP, { recursive: true, force: true })

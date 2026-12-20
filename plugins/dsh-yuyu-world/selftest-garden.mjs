@@ -1,9 +1,10 @@
 /**
- * 鱼世界 · 菜园固定点自测（2026-12-09 加）
+ * 鱼世界 · 菜园固定点自测（2026-12-09 加；2026-12-17 改口径）
  *
- * master 定：早上 8–10 点菜园还没打理，就插进轨道第一站。
- * 起因：auto-job 压根没有 garden 这一支，轨道第一站是菜园时只会 log「没有能直接做的事」，
- * 今天「做过」里一直没菜园（自进化 P2 报的就是这个）。
+ * 现行口径（task-gates.mjs 的 gardenWindow）：
+ *  菜园窗 = 10:30–11:00 上午空档 + 20:30–22:00 收尾；
+ *  auto-job 在窗口里把「去北坡菜园打理」排进手动待办（一天一次），下一拍由手动待办发 world_go garden。
+ * 旧用例还按「早上 8–10 点轨道第一站直接去菜园」断言，四段制/固定点改口径后已过期。
  */
 import { makeAutoJob } from './lib/auto-job.mjs'
 
@@ -11,13 +12,14 @@ let pass = 0
 let fail = 0
 const ok = (c, m) => { if (c) { pass++; console.log('PASS ' + m) } else { fail++; console.log('FAIL ' + m) } }
 
-// 把「现在」定在早上 09:00（北京时间）
-const FAKE_MS = Date.parse('2026-12-09T01:00:00Z') // UTC 01:00 = 北京 09:00
+const T_AM = Date.parse('2026-12-09T02:40:00Z')   // UTC 02:40 = 北京 10:40（上午菜园窗）
+const T_PM = Date.parse('2026-12-09T12:45:00Z')   // UTC 12:45 = 北京 20:45（收尾菜园窗）
+const T_1500 = Date.parse('2026-12-09T07:00:00Z') // UTC 07:00 = 北京 15:00（不在窗）
 const realNow = Date.now
-Date.now = () => FAKE_MS
 
-function mk(doneKinds, nowText) {
+function mk(nowText) {
   const calls = []
+  const wake = { trackDone: { day: '2026-12-09', kinds: [] }, manualTasks: [] }
   const aj = makeAutoJob({
     callMcpTool: async (name, args) => {
       calls.push(name + ' ' + ((args && args.place) || ''))
@@ -26,37 +28,44 @@ function mk(doneKinds, nowText) {
       return ''
     },
     AUTO_CHARGE: ['tie-ma'], AUTO_PICKUP: {}, ZONE_OF: {},
-    readWake: () => ({ trackDone: { day: '2026-12-09', kinds: doneKinds } }),
+    readWake: () => wake,
     saveWake: () => {},
     autoSellStep: async () => null, autoScrapStep: async () => null, funStep: async () => null,
     harvestChargePoints: () => {}, bootLog: () => {}, pickOrderSpot: () => null,
   })
-  return { calls, aj }
+  return { calls, aj, wake }
 }
 
 const NOWTXT = '你在：海边·北堤\n电动车：停在铁马修车铺（电还有 69%，在充电）'
 
-// ① 09:00、菜园没打理过 → 去菜园（哪怕车在充电、轨道把 work 提到第一）
-const a = mk([], NOWTXT)
+// ① 10:40 菜园窗、当天没排过 → 排进手动待办一条
+Date.now = () => T_AM
+const a = mk(NOWTXT)
 await a.aj.autoJobCycle({ log: () => {} })
-ok(a.calls.some((c) => /world_go garden/.test(c)), '早上 9 点、菜园没打理 → 去菜园')
+const seeded = (a.wake.manualTasks || []).filter((t) => t && t.place === 'garden')
+ok(seeded.length === 1 && a.wake.gardenSeeded === '2026-12-09', '上午菜园窗（10:40）→ 排进手动待办一条（place garden）')
 
-// ② 菜园打理过了 → 不再去
-const b = mk(['garden'], NOWTXT)
+// ② 下一拍：手动待办里的去菜园变成 world_go
+await a.aj.autoJobCycle({ log: () => {} })
+ok(a.calls.some((c) => /^world_go garden$/.test(c)), '下一拍发 world_go garden')
+
+// ③ 当天已经排过 → 不再重复排
+const b = mk(NOWTXT)
+b.wake.gardenSeeded = '2026-12-09'
 await b.aj.autoJobCycle({ log: () => {} })
-ok(!b.calls.some((c) => /world_go garden/.test(c)), '菜园打理过了 → 不去')
+ok(!(b.wake.manualTasks || []).some((t) => t && t.place === 'garden'), '当天已排过 → 不再重复排菜园')
 
-// ③ 人已经在菜园 → 不再发 go（去了就干活，由 places.mjs 接手）
-const c = mk([], '你在：北坡菜园\n电动车：停在铁马修车铺（电还有 69%，在充电）')
+// ④ 15:00 不在菜园窗口 → 不排、不发
+Date.now = () => T_1500
+const c = mk(NOWTXT)
 await c.aj.autoJobCycle({ log: () => {} })
-ok(!c.calls.some((x) => /world_go garden/.test(x)), '人已经在菜园 → 不重复发 go')
+ok(!(c.wake.manualTasks || []).some((t) => t && t.place === 'garden') && !c.calls.some((x) => /world_go garden/.test(x)), '下午 3 点不在菜园窗 → 不排、不硬去')
 
-// ④ 下午 15:00 → 不在菜园窗口，不硬去
-const FAKE_PM = Date.parse('2026-12-09T07:00:00Z') // UTC 07:00 = 北京 15:00
-Date.now = () => FAKE_PM
-const d = mk([], NOWTXT)
+// ⑤ 晚上收尾窗 20:45 → 也排
+Date.now = () => T_PM
+const d = mk(NOWTXT)
 await d.aj.autoJobCycle({ log: () => {} })
-ok(!d.calls.some((x) => /world_go garden/.test(x)), '下午 3 点 → 不在菜园窗口，不硬去')
+ok((d.wake.manualTasks || []).some((t) => t && t.place === 'garden'), '晚上收尾菜园窗（20:45）→ 排进手动待办')
 
 Date.now = realNow
 console.log(`\n${pass}/${pass + fail} 通过`)

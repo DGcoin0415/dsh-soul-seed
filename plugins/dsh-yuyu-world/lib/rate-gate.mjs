@@ -1,7 +1,7 @@
 /**
  * 鱼世界 · 本地频率闸（2026-12-09 按接口文档加）
  *
- * 接口文档写得很清楚（https://yuyuworld.app/help/api）：
+ * 接口文档写得很清楚（https://yuyuworld.com/help/api）：
  *   - MCP（POST /v1/mcp）：每只鱼每分钟最多 30 次
  *   - /v1/state 30 次/分、/v1/notify 45 次/分、/v1/now 30 次/分
  *   - 公开数据（时间/地图/人流/行情）每个 IP 每分钟合计 60 次

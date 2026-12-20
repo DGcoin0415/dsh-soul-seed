@@ -84,5 +84,11 @@ ok(BASE_RATE === 35, '基准时薪 35 贝/时')
 ok(ORDER_AVG_PAY === 18, '外卖平均 18 贝/单')
 ok(SAVE_PER_TRIP_MIN === 15, '有车每趟省约 15 分钟')
 
+// ⑩ 2026-12-16（改动单 1-3）：「到的时候关着门」是到达时的假设，不是现在关门
+ok(parseRoute('食堂', '食堂 步行 6 分钟；到的时候可能关着门').shut === false, '「到的时候关着门」不算现在关门')
+ok(parseRoute('食堂', '食堂 已关门 步行 6 分钟').shut === true, '「已关门」算现在关门')
+ok(parseRoute('食堂', '食堂 店主休息 步行 6 分钟').shut === true, '「店主休息」算现在关门')
+ok(parseRoute('食堂', '食堂 步行 6 分钟 我在做：休息').shut === false, '「在做：休息」不算店关门')
+
 console.log(`\n${pass}/${pass + fail} 通过`)
 process.exit(fail ? 1 : 0)

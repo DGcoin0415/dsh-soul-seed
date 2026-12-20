@@ -68,3 +68,18 @@ export function marketOrder(candidates) {
     .filter((id) => rank[id] !== undefined)
     .sort((a, b) => rank[a] - rank[b])
 }
+
+// ⑧ 上工闸（2026-12-12 master 定）：外卖窗口内、单还没满，却先上零工 → 拦。
+// 例外：最近 10 分钟内刚看过贴单店（记录在 orderSpotMissed），说明确实没单，放行。
+export const WORK_GATE_LOOKBACK_MS = 10 * 60e3
+export function shouldWorkNow({ nowMin, delivered = 0, orderTarget = 6, lastSpotMissedAt = 0, inWindow = null, battery = 100, bikeUnavailable = false } = {}) {
+  const win = inWindow === null ? true : Boolean(inWindow)
+  if (!win) return null                      // 不在外卖窗口，随便上工
+  if (Number(delivered) >= Number(orderTarget)) return null  // 单跑满了
+  // 2026-12-16 master 定（治「车在车行充电，还让人去贴单店看外卖单」）：车不在身边/在充电/电不到六成 → 没车送不了外卖，别拦上工，先就近打工/充电
+  if (bikeUnavailable) return null
+  if (Number(battery) < 60) return null
+  const last = Number(lastSpotMissedAt) || 0
+  if (last && Date.now() - last < WORK_GATE_LOOKBACK_MS) return null // 刚看过单，确实没单
+  return `外卖窗口内、今天才送 ${Number(delivered)}/${orderTarget} 单——先去看贴单店，别直接上工`
+}

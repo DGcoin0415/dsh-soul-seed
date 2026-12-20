@@ -9,10 +9,10 @@ function ok(cond, name) {
 }
 
 // ① 外卖贴单店 > 回家（12:57 那次就是回家把看单顶掉了）
-ok(goPriority('wanli-home').p > goPriority('home').p, '外卖店 > 回家')
+ok(goPriority('wanli').p > goPriority('home').p, '外卖店 > 回家')
 
 // ② 外卖贴单店 > 取车（有单先跑，取车可以让一让）
-ok(goPriority('cafe-corner').p > goPriority('bike-shop').p, '外卖店 > 取车')
+ok(goPriority('street-coffee').p > goPriority('bike-shop').p, '外卖店 > 取车')
 
 // ③ 取车 > 菜园（没车跑不了单）
 ok(goPriority('bike-shop').p > goPriority('garden').p, '取车 > 菜园')
@@ -21,7 +21,7 @@ ok(goPriority('bike-shop').p > goPriority('garden').p, '取车 > 菜园')
 ok(goPriority('garden').p > goPriority('home').p, '菜园 > 回家')
 
 // ⑤ 回家是最低的
-const all = ['laojie-noodle', 'seafood-stall', 'cafe-corner', 'wanli-home', 'yuhuo-bbq', 'qiantan-tea', 'canteen', 'beimen-snack', 'rongxia-noodle', 'baozi-shop', 'bike-shop', 'garden', 'home', 'somewhere']
+const all = ['oldtown-noodles', 'seafood', 'street-coffee', 'wanli', 'yuhuo', 'milk-tea', 'canteen', 'snack-street', 'rongxia-rice', 'zaochun-buns', 'bike-shop', 'garden', 'home', 'somewhere']
 ok(all.every((x) => goPriority('home').p <= goPriority(x).p), '回家优先级最低')
 
 // ⑥ 每个都带得出理由（不能只说分数）

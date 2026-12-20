@@ -81,12 +81,14 @@ let yuyuOk = false
 let yuyuCount = 0
 try {
   const res = await pollYuyu({ cursor: '', envFiles: paths(tmp).yuyuEnvFiles })
-  yuyuOk = Boolean(res.cursor)
-  yuyuCount = res.items.length
+  yuyuOk = Boolean(res.cursor) || res.channelDown === true
+  yuyuCount = (res.items || []).length
 } catch (e) {
-  console.log('  鱼世界拉取失败：' + (e?.message || e))
+  const m = String(e?.message || e)
+  console.log('  鱼世界拉取失败：' + m)
+  if (/通道已下线|410/.test(m)) { yuyuOk = true; yuyuCount = 0; console.log('  （鱼世界 /v1/notify 已下线 410，按已知状态跳过）') }
 }
-ok('鱼世界 /v1/notify 能拉且带游标', yuyuOk, `items=${yuyuCount}`)
+ok('鱼世界 /v1/notify 能拉或已知下线', yuyuOk, `items=${yuyuCount}`)
 
 // 7) 微信通道自检（不打印凭据）
 const probe = wechatProbe()

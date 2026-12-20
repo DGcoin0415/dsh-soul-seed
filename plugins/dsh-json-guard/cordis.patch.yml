@@ -1,0 +1,4 @@
+# dsh-json-guard bundle patch: one additive insert row.
+- insert:
+    - id: json-guard
+      name: 'dsh-json-guard'

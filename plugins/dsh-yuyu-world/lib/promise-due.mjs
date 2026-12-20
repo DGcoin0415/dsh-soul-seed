@@ -24,6 +24,39 @@ const bjDate = () => {
 }
 const dayGap = (a, b) => Math.max(1, Math.round((new Date(b) - new Date(a)) / 86400000))
 
+/** 纯函数：给一批承诺行 + 当前时间，算今天该提醒的（自测直接调它，不碰磁盘）。 */
+export function dueFromRows(rows, { now = bjNow(), today = bjDate() } = {}) {
+  const overdue = []
+  const due = []
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (r.done) continue
+    const dueStr = String(r.due || '')
+    const isDate = /^\d{4}-\d{2}-\d{2}$/.test(dueStr)
+    const isFutureDate = isDate && dueStr > today
+    // 2026-12-13 修（master 抓「怎么还在」）：due 可能是日期（2026-12-16）也可能是时间（18:00）。
+    // 原来一律拿 now（"21:13"）比，字符串比较下 "2026-12-16" < "21:13" 恒成立，
+    // 于是三天后的承诺被当成「到点」天天催。日期跟今天比，时间才跟 now 比。
+    const dueArrived = !dueStr || (isDate ? dueStr <= today : dueStr <= now)
+    if (r.day && r.day < today && !isFutureDate) {
+      // 跨天没办：按 day 算逾期天数（due 是「明天」这类自然语言的也算）
+      const n = dayGap(r.day, today)
+      overdue.push({
+        id: r.id,
+        overdue: n,
+        text: `【逾期${n}天】${r.who} — ${r.what}${r.place ? ` @${r.place}` : ''}（原约 ${r.due || r.day}）→ 今天必须处置：办 / 改期 / 取消，三选一，不许再放着`,
+      })
+    } else if (r.day === today && dueArrived) {
+      due.push({
+        id: r.id,
+        text: `该办了：${r.who} — ${r.what}${r.due ? `（约的 ${r.due}）` : ''}${r.place ? ` @${r.place}` : ''}`,
+      })
+    }
+  }
+  // 逾期久的排前面，先看见
+  overdue.sort((a, b) => b.overdue - a.overdue)
+  return [...overdue, ...due]
+}
+
 export function duePromises(imDir) {
   const file = promiseFile(imDir)
   let rows = []
@@ -43,30 +76,5 @@ export function duePromises(imDir) {
   } catch {
     return []
   }
-  const now = bjNow()
-  const today = bjDate()
-  const overdue = []
-  const due = []
-  for (const r of rows) {
-    if (r.done) continue
-    const dueStr = String(r.due || '')
-    const isFutureDate = /^\d{4}-\d{2}-\d{2}$/.test(dueStr) && dueStr >= today
-    if (r.day && r.day < today && !isFutureDate) {
-      // 跨天没办：按 day 算逾期天数（due 是「明天」这类自然语言的也算）
-      const n = dayGap(r.day, today)
-      overdue.push({
-        id: r.id,
-        overdue: n,
-        text: `【逾期${n}天】${r.who} — ${r.what}${r.place ? ` @${r.place}` : ''}（原约 ${r.due || r.day}）→ 今天必须处置：办 / 改期 / 取消，三选一，不许再放着`,
-      })
-    } else if (r.day === today && (!dueStr || dueStr <= now)) {
-      due.push({
-        id: r.id,
-        text: `该办了：${r.who} — ${r.what}${r.due ? `（约的 ${r.due}）` : ''}${r.place ? ` @${r.place}` : ''}`,
-      })
-    }
-  }
-  // 逾期久的排前面，先看见
-  overdue.sort((a, b) => b.overdue - a.overdue)
-  return [...overdue, ...due]
+  return dueFromRows(rows)
 }

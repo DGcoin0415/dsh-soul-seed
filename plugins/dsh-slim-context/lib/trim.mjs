@@ -59,7 +59,12 @@ function hitHashOfMessage(message) {
 }
 
 // 2026-12-10 master 定：dsh-tool-cache 说「最近读过、还没变」的文件，工具结果别剪。
+// 2026-12-12 master 定：窗口从 15 分钟放到 30 分钟——30 分钟内读过的都别剪。
+// 2026-12-13 master 定：读得多的（≥6 次）不吃时间窗，留到会话结束；读得少的还是 30 分钟。
+//   文件自己变过的（mtime 对不上）一律不保护——留着的是旧版本，下次读反正要重读。
 // 清单由 dsh-tool-cache 写 state/tool-cache-keep.json；这里 30 秒缓一次，读不到就当没有。
+const KEEP_TTL_MS = 30 * 60 * 1000
+const KEEP_HOT_READS = 6
 let _keepCache = { at: 0, paths: [] }
 export function loadProtectedPaths() {
   const now = Date.now()
@@ -68,10 +73,20 @@ export function loadProtectedPaths() {
   try {
     const file = path.join(os.homedir(), '.dsh', 'im', 'state', 'tool-cache-keep.json')
     const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
-    paths = (Array.isArray(j?.files) ? j.files : [])
-      .filter((f) => now - Number(f?.at || 0) < 15 * 60 * 1000)
-      .map((f) => String(f?.path || ''))
-      .filter(Boolean)
+    for (const f of (Array.isArray(j?.files) ? j.files : [])) {
+      const p = String(f?.path || '')
+      if (!p) continue
+      const hot = Number(f?.count) >= KEEP_HOT_READS
+      if (!hot && now - Number(f?.at || 0) >= KEEP_TTL_MS) continue
+      const mt = Number(f?.mtime || 0)
+      if (mt > 0) {
+        try {
+          const st = fs.statSync(p)
+          if (!st.isFile() || Math.abs(st.mtimeMs - mt) >= 1) continue
+        } catch { continue }
+      }
+      paths.push(p)
+    }
   } catch { /* 文件还没写出来是正常情况，不当错误 */ }
   _keepCache = { at: now, paths }
   return paths

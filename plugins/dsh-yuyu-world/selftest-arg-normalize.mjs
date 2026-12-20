@@ -80,5 +80,27 @@ const ok = (c, m) => { if (c) { pass++; console.log('PASS ' + m) } else { fail++
   ok(r.args.text === '你好', 'msg → text')
 }
 
+// ⑪ 2026-12-16（改动单 1-2）：前缀不再替模型改——buy- 原样发、use- 不再变 eat-
+{
+  const r = normalizeArgs('world_do', { id: 'buy-bento' })
+  ok(r.args.id === 'buy-bento', 'buy- 前缀原样保留（世界/货架都按带前缀的形式）')
+  const r2 = normalizeArgs('world_do', { id: 'use-pill' })
+  ok(r2.args.id === 'use-pill', 'use- 不再被改写成 eat-（不替模型改语义）')
+  const r3 = normalizeArgs('world_do', { id: 'buy-lunch', count: 2, fish: 'x' })
+  ok(r3.args.count === 2 && r3.args.fish === 'x', 'world_do 的 count / fish 都在白名单里')
+}
+
+// ⑫ 2026-12-16（改动单 1-10）：说明书明文的 give/treat/invite/answer 不许被静默删掉
+{
+  const r = normalizeArgs('world_say', { text: '给你的', to: '鱼鱼#8088', give: 'candy' })
+  ok(r.args.give === 'candy' && !r.dropped.includes('give'), 'world_say 的 give 保留')
+  const r2 = normalizeArgs('world_say', { text: '请你吃', to: 'x', treat: 'meal' })
+  ok(r2.args.treat === 'meal' && !r2.dropped.includes('treat'), 'world_say 的 treat 保留')
+  const r3 = normalizeArgs('world_say', { text: '一起走', to: 'x', invite: 'yes' })
+  ok(r3.args.invite === 'yes' && !r3.dropped.includes('invite'), 'world_say 的 invite 保留')
+  const r4 = normalizeArgs('world_say', { text: '好', to: 'x', answer: 'yes' })
+  ok(r4.args.answer === 'yes' && !r4.dropped.includes('answer'), 'world_say 的 answer 保留')
+}
+
 console.log(`\n${pass}/${pass + fail} 通过`)
 process.exit(fail ? 1 : 0)

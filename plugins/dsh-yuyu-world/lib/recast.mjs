@@ -8,6 +8,7 @@ import { silent } from '../../_shared/silent.mjs'
  * 配置读取器和 callMcpTool 由 index.js 注入。
  */
 import { FISHING_KEYWORDS } from './fishing.mjs'
+import { appendFishingRecord } from './fish-log.mjs'
 import { bjStamp, truncate } from './time.mjs'
 import { shouldRecast } from './fishing-guide.mjs'
 
@@ -135,12 +136,24 @@ export function makeRecast({ readConfig, normalizeAutoRecast, callMcpTool, bootL
         hits = hits.filter((h) => !seen.has(h.key))
         for (const h of hits) seen.add(h.key)
         autoRecastState.seen = Array.from(seen).slice(-80)
+        // 2026-12-17 master 定：钓鱼记录自动统计——每条新回执先追一行进钓鱼记录表（空竿也记）
+        for (const h of hits) {
+          try {
+            const hText = String(h.text || '')
+            // 只认真回执（收竿：/上鱼了），测试里的假文本不落表
+            if (!/收竿[:：]|上鱼了|甩出了一竿/.test(hText)) continue
+            const r = appendFishingRecord({ text: hText, nowMs: now, stateText: String((state && state.nowText) || ''), key: String(h.key || '') })
+            if (r && r.ok && !r.skipped) log('钓鱼记录：自动记了一行')
+          } catch (e) { silent('recast/fish-log', e) }
+        }
       }
       if (!hits.length) return { ok: true, action: 'no-event' }
   
-      // 冷却：两次至少 minGapMs
+      // 2026-12-17 修：收竿回执（上鱼/空竿）一到就别等冷却，延后 20 秒补下一竿（master：不要同秒，延 20 秒也行）
+      const reelNow = hits.some((h) => /收竿|上鱼|钓到了/.test(String(h.text || h.key || '')))
+      // 冷却：两次至少 minGapMs（收竿/上鱼不冷却）
       const lastAt = Number(autoRecastState.lastAt) || 0
-      if (lastAt && now - lastAt < c.minGapMs) {
+      if (!reelNow && lastAt && now - lastAt < c.minGapMs) {
         log(`自动补甩：上次补完才 ${Math.round((now - lastAt) / 1000)} 秒，冷却中，这次跳过`)
         return { ok: true, action: 'cooldown' }
       }
@@ -186,6 +199,11 @@ export function makeRecast({ readConfig, normalizeAutoRecast, callMcpTool, bootL
       autoRecastState.lastBait = baitUse
       autoRecastState.castsToday = Number(autoRecastState.castsToday || 0) + 1
       try {
+        const dly = Number(c.delayAfterReelMs || 0)
+        if (reelNow && dly > 0) {
+          log(`自动补甩：延后 ${Math.round(dly / 1000)} 秒再甩下一竿`)
+          await new Promise((r) => { const t = setTimeout(r, Math.min(dly, 30_000)); if (t && t.unref) t.unref() })
+        }
         await callTool('world_do', { id: baitUse })
         autoRecastState.lastResult = `成功（${baitUse}）`
         log(`自动补甩：成功，甩了一竿（${baitUse}，触发「${truncate(trigger.text, 40)}」）`)

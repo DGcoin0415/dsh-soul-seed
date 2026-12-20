@@ -10,6 +10,7 @@ import { silent } from '../_shared/silent.mjs'
  * 4) 每次改分写一条因果边（触发 → 分数变化 → 行为倾向）
  */
 import path from 'node:path'
+import fs from 'node:fs'
 import { isYuyuWakeSession } from '../_shared/yuyu-session.mjs'
 import { loadPeople, savePeople, defaultPeopleFile, changeScore, decayByTime, personRecord } from './lib/store.mjs'
 import { shapeLine } from './lib/shape.mjs'
@@ -92,6 +93,16 @@ export function apply(ctx) {
           text: (context) => {
             recordHeartbeat('mood')
             try {
+              // 2026-12-15 master 定：客人号（老板）不套 master 的好感/心情档，跳过这段注入。
+              try {
+                const sid = String(context?.agent?.session?.id || '').trim()
+                const gp = 'C:/Users/Administrator/.dsh/im/state/guest-sessions.json'
+                if (sid && fs.existsSync(gp)) {
+                  const gd = JSON.parse(fs.readFileSync(gp, 'utf8').replace(/^\uFEFF/, ''))
+                  const gl = Array.isArray(gd) ? gd : gd && Array.isArray(gd.sessions) ? gd.sessions : []
+                  if (gl.some((x) => x && String(x.sessionId || x.id || '') === sid)) return ''
+                }
+              } catch { /* 读不到就按普通会话走 */ }
               const data = loadPeople(peopleFile)
               const { key, rec } = pickMaster(data)
               const a = rec?.affinity ?? data.global?.affinity ?? 55
